@@ -17,7 +17,7 @@ impl GameState {
         use Action::*;
         todo!()
     }
-    pub fn actions(&self) -> impl Iterator<Item=Action> + Clone {
+    pub fn actions(&self) -> impl Iterator<Item = Action> + Clone {
         let discards_iter = if self.discards_left > 0 {
             Some(self.hand.hands().map(Action::Discard))
         } else {
@@ -65,7 +65,7 @@ impl Searcher {
     pub fn search(&self, state: &GameState) -> SearchResult {
         use SearchResult::*;
         // Base cases.
-        if state.score > = state.target_score {
+        if state.score >= state.target_score {
             return AlreadyWon;
         }
 

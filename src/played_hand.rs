@@ -1,10 +1,9 @@
+use crate::low_level::CardSet;
+use crate::hand_lut;
 use crate::played_hand::HandType::{
     Flush, FourOfAKind, FullHouse, HighCard, Pair, Straight, StraightFlush, ThreeOfAKind, TwoPair,
 };
-use crate::card::Card;
-use arrayvec::ArrayVec;
 use strum::{EnumIter, IntoEnumIterator};
-use crate::low_level::CardSet;
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter)]
 pub enum HandType {
@@ -50,8 +49,209 @@ impl HandType {
         }
     }
 
+    /// Returns the set of cards that would make this hand type from the given cards,
+    /// or `None` if it's not possible.
+    /// We assume that the hand contains at most 5 cards.
     pub fn matching_cards(&self, cards: CardSet) -> Option<CardSet> {
-
+        use HandType::*;
+        match self {
+            HighCard => {
+                for set in cards.combinations::<1>() {
+                    if hand_lut::HIGH_CARDS.binary_search(&set.0).is_ok() {
+                        return Some(set);
+                    }
+                }
+                None
+            }
+            Pair => {
+                for set in cards.combinations::<2>() {
+                    if hand_lut::PAIRS.binary_search(&set.0).is_ok() {
+                        return Some(set);
+                    }
+                }
+                None
+            }
+            TwoPair => {
+                for set in cards.combinations::<4>() {
+                    if hand_lut::TWO_PAIRS.binary_search(&set.0).is_ok() {
+                        return Some(set);
+                    }
+                }
+                None
+            }
+            ThreeOfAKind => {
+                for set in cards.combinations::<3>() {
+                    if hand_lut::TRIPS.binary_search(&set.0).is_ok() {
+                        return Some(set);
+                    }
+                }
+                None
+            }
+            Straight => {
+                for set in cards.combinations::<5>() {
+                    if hand_lut::STRAIGHTS.binary_search(&set.0).is_ok() {
+                        return Some(set);
+                    }
+                }
+                None
+            }
+            Flush => {
+                for set in cards.combinations::<5>() {
+                    if hand_lut::FLUSHES.binary_search(&set.0).is_ok() {
+                        return Some(set);
+                    }
+                }
+                None
+            }
+            FullHouse => {
+                for set in cards.combinations::<5>() {
+                    if hand_lut::FULL_HOUSES.binary_search(&set.0).is_ok() {
+                        return Some(set);
+                    }
+                }
+                None
+            }
+            FourOfAKind => {
+                for set in cards.combinations::<4>() {
+                    if hand_lut::QUADS.binary_search(&set.0).is_ok() {
+                        return Some(set);
+                    }
+                }
+                None
+            }
+            StraightFlush => {
+                for set in cards.combinations::<5>() {
+                    if hand_lut::STRAIGHT_FLUSHES.binary_search(&set.0).is_ok() {
+                        return Some(set);
+                    }
+                }
+                None
+            }
+        }
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::{Card, Rank::*, Suit::*};
+
+    fn cs(v: &[(crate::card::Suit, crate::card::Rank)]) -> CardSet {
+        let mut s = CardSet::empty();
+        for &(su, ra) in v {
+            s = s.insert(Card::new(su, ra));
+        }
+        s
+    }
+
+    #[test]
+    fn high_card_single() {
+        let hand = cs(&[(Spades, Two)]);
+        let got = HandType::HighCard.matching_cards(hand);
+        assert_eq!(got, Some(hand));
+    }
+
+    #[test]
+    fn pair_exact() {
+        let hand = cs(&[(Spades, Two), (Hearts, Two)]);
+        let got = HandType::Pair.matching_cards(hand).unwrap();
+        assert_eq!(got, hand);
+        assert_eq!(HandType::TwoPair.matching_cards(hand), None);
+    }
+
+    #[test]
+    fn two_pair_exact() {
+        let hand = cs(&[(Spades, Two), (Hearts, Two), (Spades, Three), (Hearts, Three)]);
+        let got = HandType::TwoPair.matching_cards(hand).unwrap();
+        assert_eq!(got, hand);
+        assert_eq!(HandType::FullHouse.matching_cards(hand), None);
+    }
+
+    #[test]
+    fn pair_with_kicker() {
+        let all = cs(&[(Spades, Two), (Hearts, Two), (Diamonds, Five)]);
+        let pair = cs(&[(Spades, Two), (Hearts, Two)]);
+        let got = HandType::Pair.matching_cards(all).unwrap();
+        assert_eq!(got, pair);
+    }
+
+    #[test]
+    fn two_pair_with_kicker() {
+        let all = cs(&[(Spades, Two), (Hearts, Two), (Spades, Three), (Hearts, Three), (Clubs, Four)]);
+        let twop = cs(&[(Spades, Two), (Hearts, Two), (Spades, Three), (Hearts, Three)]);
+        let got = HandType::TwoPair.matching_cards(all).unwrap();
+        assert_eq!(got, twop);
+    }
+
+    #[test]
+    fn trips_exact() {
+        let hand = cs(&[(Spades, Four), (Hearts, Four), (Clubs, Four)]);
+        let got = HandType::ThreeOfAKind.matching_cards(hand).unwrap();
+        assert_eq!(got, hand);
+    }
+
+    #[test]
+    fn trips_with_kickers() {
+        let all = cs(&[(Spades, Four), (Hearts, Four), (Clubs, Four), (Diamonds, Seven), (Spades, Eight)]);
+        let trips = cs(&[(Spades, Four), (Hearts, Four), (Clubs, Four)]);
+        let got = HandType::ThreeOfAKind.matching_cards(all).unwrap();
+        assert_eq!(got, trips);
+    }
+
+    #[test]
+    fn quads_exact() {
+        let hand = cs(&[(Spades, Five), (Hearts, Five), (Clubs, Five), (Diamonds, Five)]);
+        let got = HandType::FourOfAKind.matching_cards(hand).unwrap();
+        assert_eq!(got, hand);
+    }
+
+    #[test]
+    fn full_house_exact() {
+        let hand = cs(&[(Spades, Six), (Hearts, Six), (Clubs, Six), (Spades, Seven), (Hearts, Seven)]);
+        let got = HandType::FullHouse.matching_cards(hand).unwrap();
+        assert_eq!(got, hand);
+    }
+
+    #[test]
+    fn straight_mixed() {
+        let hand = cs(&[(Spades, Five), (Clubs, Six), (Hearts, Seven), (Spades, Eight), (Diamonds, Nine)]);
+        assert!(HandType::Straight.matching_cards(hand).is_some());
+        assert!(HandType::StraightFlush.matching_cards(hand).is_none());
+    }
+
+    #[test]
+    fn straight_ten_to_ace() {
+        let hand = cs(&[(Clubs, Ten), (Spades, Jack), (Hearts, Queen), (Clubs, King), (Diamonds, Ace)]);
+        assert!(HandType::Straight.matching_cards(hand).is_some());
+    }
+
+    #[test]
+    fn flush_exact() {
+        let hand = cs(&[(Hearts, Two), (Hearts, Five), (Hearts, Nine), (Hearts, Jack), (Hearts, King)]);
+        assert!(HandType::Flush.matching_cards(hand).is_some());
+        assert!(HandType::StraightFlush.matching_cards(hand).is_none());
+    }
+
+    #[test]
+    fn straight_flush_exact() {
+        let hand = cs(&[(Hearts, Two), (Hearts, Three), (Hearts, Four), (Hearts, Five), (Hearts, Six)]);
+        let got = HandType::StraightFlush.matching_cards(hand);
+        assert!(got.is_some());
+        assert_eq!(got.unwrap(), hand);
+    }
+
+    #[test]
+    fn impossibles() {
+        let not_pair = cs(&[(Spades, Two), (Hearts, Three)]);
+        assert!(HandType::Pair.matching_cards(not_pair).is_none());
+
+        let not_straight = cs(&[(Spades, Two), (Clubs, Three), (Hearts, Four), (Spades, Five), (Diamonds, Seven)]);
+        assert!(HandType::Straight.matching_cards(not_straight).is_none());
+
+        let not_flush = cs(&[(Hearts, Two), (Clubs, Five), (Hearts, Nine), (Hearts, Jack), (Hearts, King)]);
+        assert!(HandType::Flush.matching_cards(not_flush).is_none());
+
+        let not_full_house = cs(&[(Spades, Two), (Hearts, Two), (Clubs, Two), (Spades, Three), (Clubs, Four)]);
+        assert!(HandType::FullHouse.matching_cards(not_full_house).is_none());
+    }
+}

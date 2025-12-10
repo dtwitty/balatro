@@ -101,14 +101,6 @@ impl CardSet {
     }
 }
 
-#[allow(dead_code)]
-pub struct CombinationsIterator<const N: usize> {
-    base_set: CardSet,
-    n: usize,
-    stack: ArrayVec<(CardSet, usize), N>,
-    current_combination: Option<CardSet>,
-}
-
 fn index_to_card(index: u32) -> Card {
     let suit = Suit::VARIANTS[index as usize % 4];
     let rank = Rank::VARIANTS[index as usize / 4];

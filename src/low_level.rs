@@ -76,6 +76,8 @@ impl CardSet {
         let mut drawn = CardSet::empty();
         for _ in 0..n {
             let (card, new_remaining) = remaining.draw(rng)?;
+            drawn = drawn.insert(card);
+            remaining = new_remaining;
         }
         Some((drawn, remaining))
     }
@@ -99,6 +101,7 @@ impl CardSet {
     }
 }
 
+#[allow(dead_code)]
 pub struct CombinationsIterator<const N: usize> {
     base_set: CardSet,
     n: usize,

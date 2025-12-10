@@ -1,9 +1,6 @@
 use crate::low_level::CardSet;
 use crate::hand_lut;
-use crate::played_hand::HandType::{
-    Flush, FourOfAKind, FullHouse, HighCard, Pair, Straight, StraightFlush, ThreeOfAKind, TwoPair,
-};
-use strum::{EnumIter, IntoEnumIterator};
+use strum::EnumIter;
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter)]
 pub enum HandType {
@@ -56,72 +53,81 @@ impl HandType {
         use HandType::*;
         match self {
             HighCard => {
+                let lut = hand_lut::high_cards();
                 for set in cards.combinations::<1>() {
-                    if hand_lut::HIGH_CARDS.binary_search(&set.0).is_ok() {
+                    if lut.contains(&set.0) {
                         return Some(set);
                     }
                 }
                 None
             }
             Pair => {
+                let lut = hand_lut::pairs();
                 for set in cards.combinations::<2>() {
-                    if hand_lut::PAIRS.binary_search(&set.0).is_ok() {
+                    if lut.contains(&set.0) {
                         return Some(set);
                     }
                 }
                 None
             }
             TwoPair => {
+                let lut = hand_lut::two_pairs();
                 for set in cards.combinations::<4>() {
-                    if hand_lut::TWO_PAIRS.binary_search(&set.0).is_ok() {
+                    if lut.contains(&set.0) {
                         return Some(set);
                     }
                 }
                 None
             }
             ThreeOfAKind => {
+                let lut = hand_lut::trips();
                 for set in cards.combinations::<3>() {
-                    if hand_lut::TRIPS.binary_search(&set.0).is_ok() {
+                    if lut.contains(&set.0) {
                         return Some(set);
                     }
                 }
                 None
             }
             Straight => {
+                let lut = hand_lut::straights();
                 for set in cards.combinations::<5>() {
-                    if hand_lut::STRAIGHTS.binary_search(&set.0).is_ok() {
+                    if lut.contains(&set.0) {
                         return Some(set);
                     }
                 }
                 None
             }
             Flush => {
+                let lut = hand_lut::flushes();
                 for set in cards.combinations::<5>() {
-                    if hand_lut::FLUSHES.binary_search(&set.0).is_ok() {
+                    if lut.contains(&set.0) {
                         return Some(set);
                     }
                 }
                 None
             }
             FullHouse => {
+                let lut = hand_lut::full_houses();
                 for set in cards.combinations::<5>() {
-                    if hand_lut::FULL_HOUSES.binary_search(&set.0).is_ok() {
+                    if lut.contains(&set.0) {
                         return Some(set);
                     }
                 }
                 None
             }
             FourOfAKind => {
+                let lut = hand_lut::quads();
                 for set in cards.combinations::<4>() {
-                    if hand_lut::QUADS.binary_search(&set.0).is_ok() {
+                    if lut.contains(&set.0) {
                         return Some(set);
                     }
                 }
                 None
             }
             StraightFlush => {
+                let lut = hand_lut::straight_flushes();
                 for set in cards.combinations::<5>() {
-                    if hand_lut::STRAIGHT_FLUSHES.binary_search(&set.0).is_ok() {
+                    if lut.contains(&set.0) {
                         return Some(set);
                     }
                 }

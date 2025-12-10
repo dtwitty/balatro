@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use crate::low_level::CardSet;
 
 const TRIALS_PER_ACTION: usize = 10;

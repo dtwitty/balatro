@@ -6,6 +6,14 @@ fn bit(rank: usize, suit: usize) -> u64 {
     1u64 << (rank * 4 + suit)
 }
 
+fn emit_set(name: &str, data: &[u64], file: &mut String) {
+    file.push_str(&format!("pub static {}_SET: ::phf::Set<u64> = ::phf::phf_set!{{\n", name));
+    for &x in data {
+        file.push_str(&format!("    0x{:016x}u64,\n", x));
+    }
+    file.push_str("};\n\n");
+}
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let dest_path = out_dir.join("hand_lut.rs");
@@ -164,32 +172,18 @@ fn main() {
     dedup_sort(&mut flushes);
 
     let mut file = String::new();
+    file.push_str("// Auto-generated PHF sets for hand lookups.\n");
+    file.push_str("// Do not edit manually.\n\n");
 
-    fn emit_array(name: &str, data: &[u64], file: &mut String) {
-        file.push_str(&format!("pub const {}: &[u64] = &[\n", name));
-        // chunk lines for readability
-        for chunk in data.chunks(8) {
-            let line = chunk
-                .iter()
-                .map(|x| format!("0x{:016x}", x))
-                .collect::<Vec<_>>()
-                .join(", ");
-            file.push_str("    ");
-            file.push_str(&line);
-            file.push_str(",\n");
-        }
-        file.push_str("];\n\n");
-    }
-
-    emit_array("HIGH_CARDS", &high_cards, &mut file);
-    emit_array("PAIRS", &pairs, &mut file);
-    emit_array("TRIPS", &trips, &mut file);
-    emit_array("QUADS", &quads, &mut file);
-    emit_array("TWO_PAIRS", &two_pairs, &mut file);
-    emit_array("FULL_HOUSES", &full_houses, &mut file);
-    emit_array("STRAIGHTS", &straights, &mut file);
-    emit_array("STRAIGHT_FLUSHES", &straight_flushes, &mut file);
-    emit_array("FLUSHES", &flushes, &mut file);
+    emit_set("HIGH_CARDS", &high_cards, &mut file);
+    emit_set("PAIRS", &pairs, &mut file);
+    emit_set("TRIPS", &trips, &mut file);
+    emit_set("QUADS", &quads, &mut file);
+    emit_set("TWO_PAIRS", &two_pairs, &mut file);
+    emit_set("FULL_HOUSES", &full_houses, &mut file);
+    emit_set("STRAIGHTS", &straights, &mut file);
+    emit_set("STRAIGHT_FLUSHES", &straight_flushes, &mut file);
+    emit_set("FLUSHES", &flushes, &mut file);
 
     fs::write(&dest_path, file).unwrap();
 

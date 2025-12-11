@@ -12,5 +12,7 @@ roaring = "0.11.2"
 strum = { version = "0.27.2", features = ["derive"] }
 phf = { version = "0.11", features = ["macros"] }
 ordered-float = "5.1.0"
+rayon = "1.11.0"
+dashmap = "5.5.3"
 
  

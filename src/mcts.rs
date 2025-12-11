@@ -1,7 +1,7 @@
 use dashmap::DashMap;
 use ordered_float::OrderedFloat;
 use rand::RngCore;
-use rand::prelude::IteratorRandom;
+use rand::prelude::IndexedRandom;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::collections::HashMap;
@@ -134,28 +134,25 @@ where
             let mut rng = WyRand::new(rng.next_u64());
             let total_visits = node.visits as f64;
 
-            let moves_and_scores = state.legal_moves().map(|m| {
-                let stats = node.children.get(&m).cloned().unwrap_or(NodeStats::new());
+            let mut moves_and_scores = state
+                .legal_moves()
+                .map(|m| {
+                    let stats = node.children.get(&m).cloned().unwrap_or(NodeStats::new());
 
-                let visits = stats.visits.max(1) as f64; // Avoid division by zero
-                let win_rate = stats.wins as f64 / visits;
-                let f = win_rate + (self.exploration_constant * total_visits.ln() / visits).sqrt();
-                (m, OrderedFloat(f))
-            });
-
-            // Get the max score.
-            let max_score = moves_and_scores
-                .clone()
-                .map(|(_, score)| score)
-                .max()
-                .unwrap();
+                    let visits = stats.visits.max(1) as f64; // Avoid division by zero
+                    let win_rate = stats.wins as f64 / visits;
+                    let f =
+                        win_rate + (self.exploration_constant * total_visits.ln() / visits).sqrt();
+                    (m, OrderedFloat(f))
+                })
+                .collect::<Vec<_>>();
 
             // Randomly select an element with that max score.
-            moves_and_scores
-                .filter(|(_, score)| *score == max_score)
-                .map(|(m, _)| m)
-                .choose(&mut rng)
-                .unwrap()
+            moves_and_scores.sort_by_key(|&(_, score)| score);
+            let best_score = moves_and_scores.last().unwrap().1;
+            // Find the lowest index with the best score using binary search.
+            let lo = moves_and_scores.partition_point(|&(_, score)| score < best_score);
+            moves_and_scores[lo..].choose(&mut rng).cloned().unwrap().0
         };
 
         // Apply the move (stochastic)

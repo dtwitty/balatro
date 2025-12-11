@@ -1,6 +1,6 @@
 use dashmap::DashMap;
 use ordered_float::OrderedFloat;
-use rand::Rng;
+use rand::prelude::IteratorRandom;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -23,7 +23,7 @@ pub trait GameState<G: Game>: Hash + Eq + Clone {
     fn outcome(&self) -> Outcome;
 
     /// Returns an iterator over all legal moves from this state.
-    fn legal_moves(&self) -> impl Iterator<Item = G::Move>;
+    fn legal_moves(&self) -> impl Iterator<Item = G::Move> + Clone;
 
     /// Applies a move to the current state and returns the resulting state.
     /// This does not need to be deterministic.
@@ -88,11 +88,9 @@ where
 
     /// Run MCTS starting from `state` for `num_simulations`
     pub fn best_move(&self, state: &G::State, num_simulations: usize) -> G::Move {
-        (0..num_simulations)
-            .into_par_iter()
-            .for_each(|_| {
-                self.simulate(state.clone());
-            });
+        (0..num_simulations).into_par_iter().for_each(|_| {
+            self.simulate(state.clone());
+        });
 
         // Pick the move with the highest average value.
         self.tree
@@ -121,48 +119,36 @@ where
             _ => return outcome,
         }
 
-        let legal_moves: Vec<G::Move> = state.legal_moves().collect();
-
         // Select a move using UCT
         let selected_move = {
-            let mut node = self
-                .tree
-                .entry(state.clone())
-                .or_insert_with(TreeNode::new);
+            let mut node = self.tree.entry(state.clone()).or_insert_with(TreeNode::new);
             node.visits += 1;
 
             let mut rng = rand::rng();
             let total_visits = node.visits as f64;
-            legal_moves
-                .iter()
-                .map(|m| {
-                    let stats = node
-                        .children
-                        .entry((*m).clone())
-                        .or_insert(NodeStats::new());
 
-                    let visits = stats.visits.max(1) as f64; // Avoid division by zero
-                    let win_rate = stats.wins as f64 / visits;
-                    let f =
-                        win_rate + (self.exploration_constant * total_visits.ln() / visits).sqrt();
-                    (m, OrderedFloat(f))
-                })
-                .max_by(|(_m1, s1), (_m2, s2)| {
-                    use std::cmp::Ordering;
-                    match s1.cmp(s2) {
-                        Ordering::Equal => {
-                            if rng.random_bool(0.5) {
-                                Ordering::Equal
-                            } else {
-                                Ordering::Less
-                            }
-                        }
-                        other => other,
-                    }
-                })
-                .unwrap()
-                .0
+            let moves_and_scores = state.legal_moves().map(|m| {
+                let stats = node.children.get(&m).cloned().unwrap_or(NodeStats::new());
+
+                let visits = stats.visits.max(1) as f64; // Avoid division by zero
+                let win_rate = stats.wins as f64 / visits;
+                let f = win_rate + (self.exploration_constant * total_visits.ln() / visits).sqrt();
+                (m, OrderedFloat(f))
+            });
+
+            // Get the max score.
+            let max_score = moves_and_scores
                 .clone()
+                .map(|(_, score)| score)
+                .max()
+                .unwrap();
+
+            // Randomly select an element with that max score.
+            moves_and_scores
+                .filter(|(_, score)| *score == max_score)
+                .map(|(m, _)| m)
+                .choose(&mut rng)
+                .unwrap()
         };
 
         // Apply the move (stochastic)
@@ -172,10 +158,7 @@ where
         let outcome = self.simulate(next_state);
 
         // Update stats
-        let mut node = self
-            .tree
-            .entry(state.clone())
-            .or_insert_with(TreeNode::new);
+        let mut node = self.tree.entry(state.clone()).or_insert_with(TreeNode::new);
         let stats = node
             .children
             .entry(selected_move)
@@ -187,5 +170,18 @@ where
         }
 
         outcome
+    }
+
+    pub fn win_probability(&self, state: &G::State, mv: &G::Move) -> Option<f64> {
+        self.tree.get(state).and_then(|node_ref| {
+            let node = node_ref.value();
+            node.children.get(mv).and_then(|stats| {
+                if stats.visits == 0 {
+                    None
+                } else {
+                    Some(stats.wins as f64 / stats.visits as f64)
+                }
+            })
+        })
     }
 }

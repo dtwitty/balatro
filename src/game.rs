@@ -40,7 +40,7 @@ impl GameState<Balatro> for BalatroState {
         }
     }
 
-    fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> {
+    fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
         let discards_iter = if self.discards_left > 0 {
             Some(self.hand.hands().map(BalatroMove::Discard))
         } else {

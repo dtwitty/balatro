@@ -16,7 +16,7 @@ fn main() {
     let (hand, deck) = deck.draw_multiple(8, &mut rand::rng()).unwrap();
 
     let mut state = BalatroState {
-        target_score: 600,
+        target_score: 300,
         score: 0,
         discards_left: 3,
         hands_left: 4,
@@ -43,10 +43,22 @@ fn main() {
         }
 
         println!("Current hand: {}", state.hand.iter().join(", "));
-        let mut mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(1.4);
+        let mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(1.4);
         let best_move = mcts.best_move(&state, 1 << 15);
 
         use game::BalatroMove::*;
+
+        let print_prob = || {
+            if let Some(wp) = mcts.win_probability(&state, &best_move) {
+                println!(
+                    "Estimated win probability after this move: {:.2}%",
+                    wp * 100.0
+                );
+            } else {
+                println!("Unknown win probability for playing this move");
+            }
+        };
+
         match &best_move {
             Play(hand) => {
                 println!("AI chooses to play hand: {}", hand.iter().join(", "));
@@ -59,11 +71,13 @@ fn main() {
                     "This is a {:?} worth {} points: ({} + {}) * {} ",
                     ht, hand_score, base_chips, bonus, mult
                 );
+                print_prob();
                 state = state.apply_move(best_move);
             }
 
             Discard(hand) => {
                 println!("AI chooses to discard hand: {}", hand.iter().join(", "));
+                print_prob();
                 state = state.apply_move(best_move);
             }
         }

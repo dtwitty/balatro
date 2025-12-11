@@ -1,9 +1,14 @@
 #![allow(dead_code)]
+
 use crate::low_level::CardSet;
+use crate::mcts::{Game, GameMove, GameState, Outcome};
+use crate::played_hand::HandType;
+use strum::IntoEnumIterator;
 
 const TRIALS_PER_ACTION: usize = 10;
 
-struct GameState {
+#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+struct BalatroState {
     target_score: u32,
     score: u32,
     discards_left: u8,
@@ -13,67 +18,87 @@ struct GameState {
     deck: CardSet,
 }
 
-impl GameState {
-    pub fn play(&self, action: Action) -> GameState {
-        use Action::*;
-        todo!()
-    }
-    pub fn actions(&self) -> impl Iterator<Item = Action> + Clone {
-        let discards_iter = if self.discards_left > 0 {
-            Some(self.hand.hands().map(Action::Discard))
-        } else {
-            None
-        };
-
-        let plays_iter = self.hand.hands().map(Action::Play);
-        discards_iter.into_iter().flatten().chain(plays_iter)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Action {
+enum BalatroMove {
     Play(CardSet),
     Discard(CardSet),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-struct Evaluation {
-    trials: usize,
-    wins: usize,
+struct Balatro {}
+impl Game for Balatro {
+    type State = BalatroState;
+    type Move = BalatroMove;
 }
 
-enum SearchResult {
-    // There is no need to do anything because we've already won.
-    AlreadyWon,
-
-    // There is no need to do anything because we've already lost.
-    AlreadyLost,
-
-    // The searcher could not find a path to victory.
-    DestinedToLose,
-
-    // The searcher thinks this is the best action.
-    BestAction(Action),
-}
-
-pub struct Searcher {}
-
-impl Searcher {
-    pub fn new() -> Self {
-        Searcher {}
+impl GameState<Balatro> for BalatroState {
+    fn outcome(&self) -> Outcome {
+        if self.score >= self.target_score {
+            Outcome::Win
+        } else if self.hands_left == 0 {
+            Outcome::Loss
+        } else {
+            Outcome::Undecided
+        }
     }
 
-    pub fn search(&self, state: &GameState) -> SearchResult {
-        use SearchResult::*;
-        // Base cases.
-        if state.score >= state.target_score {
-            return AlreadyWon;
-        }
+    fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> {
+        let discards_iter = if self.discards_left > 0 {
+            Some(self.hand.hands().map(BalatroMove::Discard))
+        } else {
+            None
+        };
 
-        if state.hands_left == 0 {
-            return AlreadyLost;
-        }
+        let plays_iter = self.hand.hands().map(BalatroMove::Play);
+        discards_iter.into_iter().flatten().chain(plays_iter)
+    }
 
-        todo!()
+    fn apply_move(&self, mv: BalatroMove) -> BalatroState {
+        use BalatroMove::*;
+        match mv {
+            Play(hand) => {
+                let score = self.score + score_hand(hand);
+                let hands_left = self.hands_left - 1;
+                let (new_cards, new_deck) = self
+                    .deck
+                    .draw_multiple(hand.len(), &mut rand::rng())
+                    .unwrap();
+                let new_hand = self.hand.remove_all(hand).insert_all(new_cards);
+                BalatroState {
+                    target_score: self.target_score,
+                    score,
+                    discards_left: self.discards_left,
+                    hands_left,
+                    hand: new_hand,
+                    deck: new_deck,
+                }
+            }
+
+            Discard(hand) => {
+                let discards_left = self.discards_left - 1;
+                let (new_cards, new_deck) = self
+                    .deck
+                    .draw_multiple(hand.len(), &mut rand::rng())
+                    .unwrap();
+                let new_hand = self.hand.remove_all(hand).insert_all(new_cards);
+                BalatroState {
+                    target_score: self.target_score,
+                    score: self.score,
+                    discards_left,
+                    hands_left: self.hands_left,
+                    hand: new_hand,
+                    deck: new_deck,
+                }
+            }
+        }
     }
 }
+
+fn score_hand(hand: CardSet) -> u32 {
+    HandType::iter()
+        .filter_map(|ht| ht.matching_cards(hand))
+        .map(|cards| cards.iter().map(|c| c.value() as u32).sum())
+        .next()
+        .unwrap()
+}
+
+impl GameMove<Balatro> for BalatroMove {}

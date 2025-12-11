@@ -1,18 +1,18 @@
-use crate::low_level::CardSet;
 use crate::hand_lut;
+use crate::low_level::CardSet;
 use strum::EnumIter;
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter)]
 pub enum HandType {
-    HighCard,
-    Pair,
-    TwoPair,
-    ThreeOfAKind,
-    Straight,
-    Flush,
-    FullHouse,
-    FourOfAKind,
     StraightFlush,
+    FourOfAKind,
+    FullHouse,
+    Flush,
+    Straight,
+    ThreeOfAKind,
+    TwoPair,
+    Pair,
+    HighCard,
 }
 
 impl HandType {
@@ -167,7 +167,12 @@ mod tests {
 
     #[test]
     fn two_pair_exact() {
-        let hand = cs(&[(Spades, Two), (Hearts, Two), (Spades, Three), (Hearts, Three)]);
+        let hand = cs(&[
+            (Spades, Two),
+            (Hearts, Two),
+            (Spades, Three),
+            (Hearts, Three),
+        ]);
         let got = HandType::TwoPair.matching_cards(hand).unwrap();
         assert_eq!(got, hand);
         assert_eq!(HandType::FullHouse.matching_cards(hand), None);
@@ -183,8 +188,19 @@ mod tests {
 
     #[test]
     fn two_pair_with_kicker() {
-        let all = cs(&[(Spades, Two), (Hearts, Two), (Spades, Three), (Hearts, Three), (Clubs, Four)]);
-        let twop = cs(&[(Spades, Two), (Hearts, Two), (Spades, Three), (Hearts, Three)]);
+        let all = cs(&[
+            (Spades, Two),
+            (Hearts, Two),
+            (Spades, Three),
+            (Hearts, Three),
+            (Clubs, Four),
+        ]);
+        let twop = cs(&[
+            (Spades, Two),
+            (Hearts, Two),
+            (Spades, Three),
+            (Hearts, Three),
+        ]);
         let got = HandType::TwoPair.matching_cards(all).unwrap();
         assert_eq!(got, twop);
     }
@@ -198,7 +214,13 @@ mod tests {
 
     #[test]
     fn trips_with_kickers() {
-        let all = cs(&[(Spades, Four), (Hearts, Four), (Clubs, Four), (Diamonds, Seven), (Spades, Eight)]);
+        let all = cs(&[
+            (Spades, Four),
+            (Hearts, Four),
+            (Clubs, Four),
+            (Diamonds, Seven),
+            (Spades, Eight),
+        ]);
         let trips = cs(&[(Spades, Four), (Hearts, Four), (Clubs, Four)]);
         let got = HandType::ThreeOfAKind.matching_cards(all).unwrap();
         assert_eq!(got, trips);
@@ -206,41 +228,76 @@ mod tests {
 
     #[test]
     fn quads_exact() {
-        let hand = cs(&[(Spades, Five), (Hearts, Five), (Clubs, Five), (Diamonds, Five)]);
+        let hand = cs(&[
+            (Spades, Five),
+            (Hearts, Five),
+            (Clubs, Five),
+            (Diamonds, Five),
+        ]);
         let got = HandType::FourOfAKind.matching_cards(hand).unwrap();
         assert_eq!(got, hand);
     }
 
     #[test]
     fn full_house_exact() {
-        let hand = cs(&[(Spades, Six), (Hearts, Six), (Clubs, Six), (Spades, Seven), (Hearts, Seven)]);
+        let hand = cs(&[
+            (Spades, Six),
+            (Hearts, Six),
+            (Clubs, Six),
+            (Spades, Seven),
+            (Hearts, Seven),
+        ]);
         let got = HandType::FullHouse.matching_cards(hand).unwrap();
         assert_eq!(got, hand);
     }
 
     #[test]
     fn straight_mixed() {
-        let hand = cs(&[(Spades, Five), (Clubs, Six), (Hearts, Seven), (Spades, Eight), (Diamonds, Nine)]);
+        let hand = cs(&[
+            (Spades, Five),
+            (Clubs, Six),
+            (Hearts, Seven),
+            (Spades, Eight),
+            (Diamonds, Nine),
+        ]);
         assert!(HandType::Straight.matching_cards(hand).is_some());
         assert!(HandType::StraightFlush.matching_cards(hand).is_none());
     }
 
     #[test]
     fn straight_ten_to_ace() {
-        let hand = cs(&[(Clubs, Ten), (Spades, Jack), (Hearts, Queen), (Clubs, King), (Diamonds, Ace)]);
+        let hand = cs(&[
+            (Clubs, Ten),
+            (Spades, Jack),
+            (Hearts, Queen),
+            (Clubs, King),
+            (Diamonds, Ace),
+        ]);
         assert!(HandType::Straight.matching_cards(hand).is_some());
     }
 
     #[test]
     fn flush_exact() {
-        let hand = cs(&[(Hearts, Two), (Hearts, Five), (Hearts, Nine), (Hearts, Jack), (Hearts, King)]);
+        let hand = cs(&[
+            (Hearts, Two),
+            (Hearts, Five),
+            (Hearts, Nine),
+            (Hearts, Jack),
+            (Hearts, King),
+        ]);
         assert!(HandType::Flush.matching_cards(hand).is_some());
         assert!(HandType::StraightFlush.matching_cards(hand).is_none());
     }
 
     #[test]
     fn straight_flush_exact() {
-        let hand = cs(&[(Hearts, Two), (Hearts, Three), (Hearts, Four), (Hearts, Five), (Hearts, Six)]);
+        let hand = cs(&[
+            (Hearts, Two),
+            (Hearts, Three),
+            (Hearts, Four),
+            (Hearts, Five),
+            (Hearts, Six),
+        ]);
         let got = HandType::StraightFlush.matching_cards(hand);
         assert!(got.is_some());
         assert_eq!(got.unwrap(), hand);
@@ -251,13 +308,31 @@ mod tests {
         let not_pair = cs(&[(Spades, Two), (Hearts, Three)]);
         assert!(HandType::Pair.matching_cards(not_pair).is_none());
 
-        let not_straight = cs(&[(Spades, Two), (Clubs, Three), (Hearts, Four), (Spades, Five), (Diamonds, Seven)]);
+        let not_straight = cs(&[
+            (Spades, Two),
+            (Clubs, Three),
+            (Hearts, Four),
+            (Spades, Five),
+            (Diamonds, Seven),
+        ]);
         assert!(HandType::Straight.matching_cards(not_straight).is_none());
 
-        let not_flush = cs(&[(Hearts, Two), (Clubs, Five), (Hearts, Nine), (Hearts, Jack), (Hearts, King)]);
+        let not_flush = cs(&[
+            (Hearts, Two),
+            (Clubs, Five),
+            (Hearts, Nine),
+            (Hearts, Jack),
+            (Hearts, King),
+        ]);
         assert!(HandType::Flush.matching_cards(not_flush).is_none());
 
-        let not_full_house = cs(&[(Spades, Two), (Hearts, Two), (Clubs, Two), (Spades, Three), (Clubs, Four)]);
+        let not_full_house = cs(&[
+            (Spades, Two),
+            (Hearts, Two),
+            (Clubs, Two),
+            (Spades, Three),
+            (Clubs, Four),
+        ]);
         assert!(HandType::FullHouse.matching_cards(not_full_house).is_none());
     }
 }

@@ -11,5 +11,6 @@ rand = "0.9.2"
 roaring = "0.11.2"
 strum = { version = "0.27.2", features = ["derive"] }
 phf = { version = "0.11", features = ["macros"] }
+ordered-float = "5.1.0"
 
  

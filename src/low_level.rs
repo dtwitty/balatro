@@ -99,6 +99,13 @@ impl CardSet {
             .chain(self.combinations::<4>())
             .chain(self.combinations::<5>())
     }
+
+    // Returns a random hand of up to 5 cards from the set.
+    pub fn random_hand(&self, rng: &mut impl Rng) -> Option<CardSet> {
+        let hand_size = rng.random_range(1..=5).min(self.len());
+        let (hand, _) = self.draw_multiple(hand_size, rng)?;
+        Some(hand)
+    }
 }
 
 fn index_to_card(index: u32) -> Card {

@@ -16,7 +16,7 @@ fn main() {
     let (hand, deck) = deck.draw_multiple(8, &mut rand::rng()).unwrap();
 
     let mut state = BalatroState {
-        target_score: 500,
+        target_score: 600,
         score: 0,
         discards_left: 3,
         hands_left: 4,
@@ -44,18 +44,18 @@ fn main() {
 
         println!("Current hand: {}", state.hand.iter().join(", "));
         let mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(1.4);
-        let best_move = mcts.best_move(&state, 1 << 15);
+        let best_move = mcts.best_move(&state, 1 << 17);
 
         use game::BalatroMove::*;
 
         let print_prob = || {
-            if let Some(wp) = mcts.win_probability(&state, &best_move) {
+            if let Some(value) = mcts.estimated_value(&state, &best_move) {
                 println!(
-                    "Estimated win probability after this move: {:.2}%",
-                    wp * 100.0
+                    "Estimated value after this move: {:.2}%",
+                    value * 100.0
                 );
             } else {
-                println!("Unknown win probability for playing this move");
+                println!("Unknown estimated value for playing this move");
             }
         };
 

@@ -90,6 +90,25 @@ impl GameState<Balatro> for BalatroState {
             }
         }
     }
+
+    fn terminal_reward(&self) -> f64 {
+        let score_ratio = self.score as f64 / self.target_score as f64;
+
+        if score_ratio >= 1.0 {
+            // Win: full reward
+            1.0
+        } else {
+            // This is a loss.
+            // It is always better to discard than lose with unused resources.
+            if self.discards_left > 0 {
+                // No reward if resources are left
+                return 0.0;
+            }
+
+            // No resources left: reward proportional to score achieved
+            score_ratio
+        }
+    }
 }
 
 pub fn score_hand(hand: CardSet) -> u32 {

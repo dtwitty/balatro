@@ -30,6 +30,10 @@ pub trait GameState<G: Game>: Hash + Eq + Clone {
     /// Applies a move to the current state and returns the resulting state.
     /// This does not need to be deterministic.
     fn apply_move(&self, mv: G::Move) -> G::State;
+
+    /// Returns a reward value for terminal states (used for reward shaping).
+    /// This is called when outcome() returns Win or Loss.
+    fn terminal_reward(&self) -> f64;
 }
 
 pub trait Game: Sized {
@@ -43,13 +47,14 @@ struct NodeStats {
     // The total number of times this node was visited in some rollout.
     visits: u32,
 
-    // The number of times this node was visited in a winning rollout.
-    wins: u32,
+    // The cumulative reward from all rollouts through this node.
+    // Reward is shaped as: final_score / target_score (capped at 1.0)
+    total_reward: f64,
 }
 
 impl NodeStats {
     fn new() -> Self {
-        Self { visits: 0, wins: 0 }
+        Self { visits: 0, total_reward: 0.0 }
     }
 }
 
@@ -97,7 +102,7 @@ where
                 self.simulate(state.clone());
             });
 
-        // Pick the move with the highest average value.
+        // Pick the move with the highest average reward.
         self.tree
             .get(state)
             .and_then(|node_ref| {
@@ -108,20 +113,20 @@ where
                         if stats.visits == 0 {
                             return OrderedFloat(0.0);
                         }
-                        let win_rate = stats.wins as f64 / stats.visits as f64;
-                        OrderedFloat(win_rate)
+                        let avg_reward = stats.total_reward / stats.visits as f64;
+                        OrderedFloat(avg_reward)
                     })
                     .map(|(mv, _)| mv.clone())
             })
             .unwrap()
     }
 
-    fn simulate(&self, state: G::State) -> Outcome {
-        // Return if the game is over.
+    fn simulate(&self, state: G::State) -> f64 {
+        // Return reward if the game is over.
         let outcome = state.outcome();
         match outcome {
             Outcome::Undecided => {}
-            _ => return outcome,
+            _ => return state.terminal_reward(),
         }
 
         // Select a move using UCT
@@ -139,9 +144,9 @@ where
                     let stats = node.children.get(&m).cloned().unwrap_or(NodeStats::new());
 
                     let visits = stats.visits.max(1) as f64; // Avoid division by zero
-                    let win_rate = stats.wins as f64 / visits;
+                    let avg_reward = stats.total_reward / visits;
                     let f =
-                        win_rate + (self.exploration_constant * total_visits.ln() / visits).sqrt();
+                        avg_reward + (self.exploration_constant * total_visits.ln() / visits).sqrt();
                     (m, OrderedFloat(f))
                 })
                 .collect::<Vec<_>>();
@@ -158,7 +163,7 @@ where
         let next_state = state.apply_move(selected_move.clone());
 
         // Recursively simulate
-        let outcome = self.simulate(next_state);
+        let reward = self.simulate(next_state);
 
         // Update stats
         let mut node = self.tree.entry(state.clone()).or_insert_with(TreeNode::new);
@@ -167,22 +172,19 @@ where
             .entry(selected_move)
             .or_insert_with(NodeStats::new);
         stats.visits += 1;
+        stats.total_reward += reward;
 
-        if matches!(outcome, Outcome::Win) {
-            stats.wins += 1;
-        }
-
-        outcome
+        reward
     }
 
-    pub fn win_probability(&self, state: &G::State, mv: &G::Move) -> Option<f64> {
+    pub fn estimated_value(&self, state: &G::State, mv: &G::Move) -> Option<f64> {
         self.tree.get(state).and_then(|node_ref| {
             let node = node_ref.value();
             node.children.get(mv).and_then(|stats| {
                 if stats.visits == 0 {
                     None
                 } else {
-                    Some(stats.wins as f64 / stats.visits as f64)
+                    Some(stats.total_reward / stats.visits as f64)
                 }
             })
         })

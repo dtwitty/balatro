@@ -3,7 +3,14 @@
 use crate::low_level::CardSet;
 use crate::mcts::{Game, GameMove, GameState, Outcome};
 use crate::played_hand::HandType;
+use rand::RngCore;
+use std::cell::RefCell;
 use strum::IntoEnumIterator;
+use wyrand::WyRand;
+
+thread_local! {
+    static THREAD_RNG: RefCell<WyRand> = RefCell::new(WyRand::new(rand::rng().next_u64()));
+}
 
 const TRIALS_PER_ACTION: usize = 10;
 
@@ -57,10 +64,11 @@ impl GameState<Balatro> for BalatroState {
             Play(hand) => {
                 let score = self.score + score_hand(hand);
                 let hands_left = self.hands_left - 1;
-                let (new_cards, new_deck) = self
-                    .deck
-                    .draw_multiple(hand.len(), &mut rand::rng())
-                    .unwrap();
+                let (new_cards, new_deck) = THREAD_RNG.with(|rng| {
+                    self.deck
+                        .draw_multiple(hand.len(), &mut *rng.borrow_mut())
+                        .unwrap()
+                });
                 let new_hand = self.hand.remove_all(hand).insert_all(new_cards);
                 BalatroState {
                     target_score: self.target_score,
@@ -74,10 +82,11 @@ impl GameState<Balatro> for BalatroState {
 
             Discard(hand) => {
                 let discards_left = self.discards_left - 1;
-                let (new_cards, new_deck) = self
-                    .deck
-                    .draw_multiple(hand.len(), &mut rand::rng())
-                    .unwrap();
+                let (new_cards, new_deck) = THREAD_RNG.with(|rng| {
+                    self.deck
+                        .draw_multiple(hand.len(), &mut *rng.borrow_mut())
+                        .unwrap()
+                });
                 let new_hand = self.hand.remove_all(hand).insert_all(new_cards);
                 BalatroState {
                     target_score: self.target_score,

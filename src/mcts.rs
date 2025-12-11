@@ -1,7 +1,6 @@
 use dashmap::DashMap;
 use ordered_float::OrderedFloat;
 use rand::RngCore;
-use rand::prelude::IndexedRandom;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::cell::RefCell;
@@ -140,31 +139,38 @@ where
             node.visits += 1;
 
             let total_visits = node.visits as f64;
+            let ln_total = total_visits.ln();
+            let exploration = self.exploration_constant;
 
-            let moves_and_scores = state
-                .legal_moves()
-                .map(|m| {
-                    let stats = node.children.get(&m).cloned().unwrap_or(NodeStats::new());
-
-                    let visits = stats.visits.max(1) as f64; // Avoid division by zero
-                    let avg_reward = stats.total_reward / visits;
-                    let f =
-                        avg_reward + (self.exploration_constant * total_visits.ln() / visits).sqrt();
-                    (m, OrderedFloat(f))
-                })
-                .collect::<Vec<_>>();
-
-            // Find max score and randomly select from moves with that score
-            let best_score = moves_and_scores.iter().map(|(_, s)| *s).max().unwrap();
-            let best_moves: Vec<_> = moves_and_scores
-                .into_iter()
-                .filter(|(_, s)| *s == best_score)
-                .map(|(m, _)| m)
-                .collect();
+            // Single-pass reservoir sampling with max tracking
+            let mut best_score = OrderedFloat(f64::NEG_INFINITY);
+            let mut best_count = 0u32;
+            let mut selected = None;
             
             THREAD_RNG.with(|rng| {
-                best_moves.choose(&mut *rng.borrow_mut()).unwrap().clone()
-            })
+                let mut rng = rng.borrow_mut();
+                for m in state.legal_moves() {
+                    let stats = node.children.get(&m).cloned().unwrap_or(NodeStats::new());
+                    let visits = stats.visits.max(1) as f64;
+                    let avg_reward = stats.total_reward / visits;
+                    let score = OrderedFloat(avg_reward + (exploration * ln_total / visits).sqrt());
+                    
+                    if score > best_score {
+                        // New best: restart reservoir sampling
+                        best_score = score;
+                        best_count = 1;
+                        selected = Some(m);
+                    } else if score == best_score {
+                        // Tied with best: continue reservoir sampling
+                        best_count += 1;
+                        if rng.next_u32() % best_count == 0 {
+                            selected = Some(m);
+                        }
+                    }
+                }
+            });
+            
+            selected.unwrap()
         };
 
         // Apply the move (stochastic)

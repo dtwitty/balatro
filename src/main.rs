@@ -44,7 +44,7 @@ fn main() {
 
         println!("Current hand: {}", state.hand.iter().join(", "));
         let mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(1.4);
-        let best_move = mcts.best_move(&state, 1 << 17);
+        let best_move = mcts.best_move(&state, 1 << 18);
 
         use game::BalatroMove::*;
 

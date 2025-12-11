@@ -3,6 +3,8 @@ use crate::low_level::CardSet;
 use crate::mcts::GameState;
 use crate::played_hand::HandType;
 use itertools::Itertools;
+use rand::RngCore;
+use wyrand::WyRand;
 
 mod card;
 mod game;
@@ -12,11 +14,12 @@ mod mcts;
 mod played_hand;
 
 fn main() {
+    let mut rng = WyRand::new(rand::rng().next_u64());
     let deck = CardSet::new_deck();
-    let (hand, deck) = deck.draw_multiple(8, &mut rand::rng()).unwrap();
+    let (hand, deck) = deck.draw_multiple(8, &mut rng).unwrap();
 
     let mut state = BalatroState {
-        target_score: 600,
+        target_score: 800,
         score: 0,
         discards_left: 3,
         hands_left: 4,
@@ -44,7 +47,7 @@ fn main() {
 
         println!("Current hand: {}", state.hand.iter().join(", "));
         let mut mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(1.4);
-        let best_move = mcts.best_move(&state, 1 << 20);
+        let best_move = mcts.best_move(&state, 1 << 21);
 
         use game::BalatroMove::*;
 
@@ -72,13 +75,13 @@ fn main() {
                     ht, hand_score, base_chips, bonus, mult
                 );
                 print_prob();
-                state = state.apply_move(best_move);
+                state = state.apply_move(best_move, &mut rng);
             }
 
             Discard(hand) => {
                 println!("AI chooses to discard hand: {}", hand.iter().join(", "));
                 print_prob();
-                state = state.apply_move(best_move);
+                state = state.apply_move(best_move, &mut rng);
             }
         }
     }

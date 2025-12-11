@@ -2,13 +2,8 @@ use ordered_float::OrderedFloat;
 use rand::RngCore;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::cell::RefCell;
 use std::hash::Hash;
 use wyrand::WyRand;
-
-thread_local! {
-    static THREAD_RNG: RefCell<WyRand> = RefCell::new(WyRand::new(rand::rng().next_u64()));
-}
 
 pub enum Outcome {
     // The player has won.
@@ -32,7 +27,7 @@ pub trait GameState<G: Game>: Hash + Eq + Clone {
 
     /// Applies a move to the current state and returns the resulting state.
     /// This does not need to be deterministic.
-    fn apply_move(&self, mv: G::Move) -> G::State;
+    fn apply_move(&self, mv: G::Move, rng: &mut WyRand) -> G::State;
 
     /// Returns a reward value for terminal states (used for reward shaping).
     /// This is called when outcome() returns Win or Loss.
@@ -82,6 +77,7 @@ impl<G: Game> TreeNode<G> {
 struct Worker<G: Game> {
     tree: FxHashMap<G::State, TreeNode<G>>,
     exploration_constant: f64,
+    rng: WyRand,
 }
 
 impl<G: Game> Worker<G>
@@ -93,6 +89,7 @@ where
         Self {
             tree: FxHashMap::default(),
             exploration_constant,
+            rng: WyRand::new(rand::rng().next_u64()),
         }
     }
 
@@ -115,31 +112,28 @@ where
             let mut best_count = 0u32;
             let mut selected = None;
             
-            THREAD_RNG.with(|rng| {
-                let mut rng = rng.borrow_mut();
-                for m in state.legal_moves() {
-                    let stats = node.children.get(&m).cloned().unwrap_or(NodeStats::new());
-                    let visits = stats.visits.max(1) as f64;
-                    let avg_reward = stats.total_reward / visits;
-                    let score = OrderedFloat(avg_reward + (exploration * ln_total / visits).sqrt());
-                    
-                    if score > best_score {
-                        best_score = score;
-                        best_count = 1;
+            for m in state.legal_moves() {
+                let stats = node.children.get(&m).cloned().unwrap_or(NodeStats::new());
+                let visits = stats.visits.max(1) as f64;
+                let avg_reward = stats.total_reward / visits;
+                let score = OrderedFloat(avg_reward + (exploration * ln_total / visits).sqrt());
+                
+                if score > best_score {
+                    best_score = score;
+                    best_count = 1;
+                    selected = Some(m);
+                } else if score == best_score {
+                    best_count += 1;
+                    if self.rng.next_u32() % best_count == 0 {
                         selected = Some(m);
-                    } else if score == best_score {
-                        best_count += 1;
-                        if rng.next_u32() % best_count == 0 {
-                            selected = Some(m);
-                        }
                     }
                 }
-            });
+            }
             
             selected.unwrap()
         };
 
-        let next_state = state.apply_move(selected_move.clone());
+        let next_state = state.apply_move(selected_move.clone(), &mut self.rng);
         let reward = self.simulate(next_state);
 
         let node = self.tree.get_mut(&state).unwrap();

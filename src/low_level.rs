@@ -12,6 +12,17 @@ impl CardSet {
         CardSet(0)
     }
 
+    pub fn new_deck() -> Self {
+        let mut set = CardSet::empty();
+        for suit in Suit::VARIANTS {
+            for rank in Rank::VARIANTS {
+                let card = Card::new(*suit, *rank);
+                set = set.insert(card);
+            }
+        }
+        set
+    }
+
     pub fn insert(self, card: Card) -> Self {
         let index = card_to_index(card);
         let x = self.0 | 1 << index;
@@ -58,7 +69,7 @@ impl CardSet {
         }
 
         let idx = rng.random_range(0..num_cards);
-        let bit_pos = select(self.0, idx);
+        let bit_pos = select(self.0, idx)?;
         let card = index_to_card(bit_pos);
         let x = self.0 & !(1 << bit_pos);
         Some((card, CardSet(x)))
@@ -120,56 +131,20 @@ fn card_to_index(card: Card) -> u32 {
     rank_index * 4 + suit_index
 }
 
-pub fn select(x: u64, mut n: u64) -> u32 {
-    // Masks used for parallel prefix sums
-    const M1: u64 = 0x5555_5555_5555_5555;
-    const M2: u64 = 0x3333_3333_3333_3333;
-    const M4: u64 = 0x0f0f_0f0f_0f0f_0f0f;
-    const M8: u64 = 0x00ff_00ff_00ff_00ff;
-    const M16: u64 = 0x0000_ffff_0000_ffff;
+pub fn select(x: u64, n: u64) -> Option<u32> {
+    if n >= x.count_ones() as u64 {
+        return None;
+    }
 
-    let v = x;
+    let mut count = 0;
+    for i in 0..64 {
+        if (x & (1 << i)) != 0 {
+            if count == n {
+                return Some(i as u32);
+            }
+            count += 1;
+        }
+    }
 
-    // Parallel bitcount tree
-    let c1 = v - ((v >> 1) & M1);
-    let c2 = (c1 & M2) + ((c1 >> 2) & M2);
-    let c4 = (c2 + (c2 >> 4)) & M4;
-    let c8 = (c4 + (c4 >> 8)) & M8;
-    let c16 = (c8 + (c8 >> 16)) & M16;
-    let c32 = c16 + (c16 >> 32); // full prefix popcount per bit position
-
-    // Now do a branchless binary search to find the bit where prefix > n
-    let mut pos = 0u64;
-
-    // test 32-bit half
-    let t = ((c32 >> pos) & 0xFFFF_FFFF) as u64;
-    let step = ((t <= n) as u64) * 32;
-    pos += step;
-
-    // test 16-bit quarter
-    let t = ((c16 >> pos) & 0xFFFF) as u64;
-    let step = ((t <= n) as u64) * 16;
-    pos += step;
-
-    // test 8-bit block
-    let t = ((c8 >> pos) & 0xFF) as u64;
-    let step = ((t <= n) as u64) * 8;
-    pos += step;
-
-    // test 4-bit block
-    let t = ((c4 >> pos) & 0xF) as u64;
-    let step = ((t <= n) as u64) * 4;
-    pos += step;
-
-    // test 2-bit block
-    let t = ((c2 >> pos) & 0x3) as u64;
-    let step = ((t <= n) as u64) * 2;
-    pos += step;
-
-    // final bit
-    let t = ((v >> pos) & 1) as u64;
-    let step = ((t <= n) as u64);
-    pos += step;
-
-    pos as u32
+    None
 }

@@ -8,23 +8,22 @@ use strum::IntoEnumIterator;
 const TRIALS_PER_ACTION: usize = 10;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
-struct BalatroState {
-    target_score: u32,
-    score: u32,
-    discards_left: u8,
-    hands_left: u8,
-
-    hand: CardSet,
-    deck: CardSet,
+pub struct BalatroState {
+    pub target_score: u32,
+    pub score: u32,
+    pub discards_left: u8,
+    pub hands_left: u8,
+    pub hand: CardSet,
+    pub deck: CardSet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum BalatroMove {
+pub enum BalatroMove {
     Play(CardSet),
     Discard(CardSet),
 }
 
-struct Balatro {}
+pub struct Balatro {}
 impl Game for Balatro {
     type State = BalatroState;
     type Move = BalatroMove;
@@ -95,8 +94,13 @@ impl GameState<Balatro> for BalatroState {
 
 fn score_hand(hand: CardSet) -> u32 {
     HandType::iter()
-        .filter_map(|ht| ht.matching_cards(hand))
-        .map(|cards| cards.iter().map(|c| c.value() as u32).sum())
+        .filter_map(|ht| {
+            let cards = ht.matching_cards(hand)?;
+            let mult = ht.base_mult();
+            let mut chips = ht.base_chips();
+            chips += cards.iter().map(|c| c.value()).sum::<u32>();
+            Some(chips * mult)
+        })
         .next()
         .unwrap()
 }

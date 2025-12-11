@@ -7,7 +7,10 @@ fn bit(rank: usize, suit: usize) -> u64 {
 }
 
 fn emit_set(name: &str, data: &[u64], file: &mut String) {
-    file.push_str(&format!("pub static {}_SET: ::phf::Set<u64> = ::phf::phf_set!{{\n", name));
+    file.push_str(&format!(
+        "pub static {}_SET: ::phf::Set<u64> = ::phf::phf_set!{{\n",
+        name
+    ));
     for &x in data {
         file.push_str(&format!("    0x{:016x}u64,\n", x));
     }
@@ -52,7 +55,9 @@ fn main() {
     let mut quads: Vec<u64> = Vec::with_capacity(13);
     for r in 0..13 {
         let mut m = 0u64;
-        for s in 0..4 { m |= bit(r, s); }
+        for s in 0..4 {
+            m |= bit(r, s);
+        }
         quads.push(m);
     }
 
@@ -78,7 +83,9 @@ fn main() {
     let mut full_houses: Vec<u64> = Vec::new();
     for r3 in 0..13 {
         for r2 in 0..13 {
-            if r2 == r3 { continue; }
+            if r2 == r3 {
+                continue;
+            }
             for a in 0..4 {
                 for b in (a + 1)..4 {
                     for c in (b + 1)..4 {
@@ -97,9 +104,10 @@ fn main() {
 
     // STRAIGHTS sequences (indices):
     // 2-6, 3-7, 4-8, 5-9, 6-10, 7-11, 8-12, 9-13(K) and Ten..Ace (0,9,10,11,12)
-    let mut straight_seqs: Vec<[usize;5]> = Vec::new();
-    for start in 1..=8 { // 1..8 inclusive -> 2..6 through 9..K
-        straight_seqs.push([start, start+1, start+2, start+3, start+4]);
+    let mut straight_seqs: Vec<[usize; 5]> = Vec::new();
+    for start in 1..=8 {
+        // 1..8 inclusive -> 2..6 through 9..K
+        straight_seqs.push([start, start + 1, start + 2, start + 3, start + 4]);
     }
     straight_seqs.push([0, 9, 10, 11, 12]); // Ten..Ace
 
@@ -130,7 +138,9 @@ fn main() {
     for seq in &straight_seqs {
         for s in 0..4 {
             let mut m = 0u64;
-            for i in 0..5 { m |= bit(seq[i], s); }
+            for i in 0..5 {
+                m |= bit(seq[i], s);
+            }
             straight_flushes.push(m);
         }
     }
@@ -138,16 +148,13 @@ fn main() {
     // FLUSHES (any 5 ranks in same suit)
     let mut flushes: Vec<u64> = Vec::new();
     for s in 0..4 {
-        for r0 in 0..(13 - 4) {           // choose 5 ranks in increasing order
+        for r0 in 0..(13 - 4) {
+            // choose 5 ranks in increasing order
             for r1 in (r0 + 1)..(13 - 3) {
                 for r2 in (r1 + 1)..(13 - 2) {
                     for r3 in (r2 + 1)..(13 - 1) {
                         for r4 in (r3 + 1)..13 {
-                            let m = bit(r0, s)
-                                | bit(r1, s)
-                                | bit(r2, s)
-                                | bit(r3, s)
-                                | bit(r4, s);
+                            let m = bit(r0, s) | bit(r1, s) | bit(r2, s) | bit(r3, s) | bit(r4, s);
                             flushes.push(m);
                         }
                     }
@@ -157,7 +164,7 @@ fn main() {
     }
 
     // sort and dedup for deterministic output
-    let mut dedup_sort = |v: &mut Vec<u64>| {
+    let dedup_sort = |v: &mut Vec<u64>| {
         v.sort_unstable();
         v.dedup();
     };

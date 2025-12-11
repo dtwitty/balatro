@@ -1,10 +1,63 @@
+use crate::card::Card;
+use crate::game::BalatroState;
+use crate::low_level::CardSet;
+use crate::mcts::GameState;
+use crate::mcts::Outcome::Win;
+use itertools::Itertools;
+
 mod card;
-mod played_hand;
-mod search;
-mod low_level;
+mod game;
 pub mod hand_lut;
+mod low_level;
 mod mcts;
+mod played_hand;
 
 fn main() {
-    println!("Hello, world!");
+    let deck = CardSet::new_deck();
+    let (hand, deck) = deck.draw_multiple(8, &mut rand::rng()).unwrap();
+
+    let mut state = BalatroState {
+        target_score: 300,
+        score: 0,
+        discards_left: 3,
+        hands_left: 4,
+        hand,
+        deck,
+    };
+
+    loop {
+        use mcts::Outcome::*;
+        println!(
+            "\nTarget: {}, Score: {}, hands left: {}, discards left: {}",
+            state.target_score, state.score, state.hands_left, state.discards_left
+        );
+        match state.outcome() {
+            Win => {
+                println!("You win!");
+                return;
+            }
+            Loss => {
+                println!("You lose!");
+                break;
+            }
+            Undecided => {}
+        }
+
+        println!("Current hand: {}", state.hand.iter().join(", "));
+        let mut mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(1.4);
+        let best_move = mcts.best_move(&state, 1000);
+
+        use game::BalatroMove::*;
+        match &best_move {
+            Play(hand) => {
+                println!("AI chooses to play hand: {}", hand.iter().join(", "));
+                state = state.apply_move(best_move);
+            }
+
+            Discard(hand) => {
+                println!("AI chooses to discard hand: {}", hand.iter().join(", "));
+                state = state.apply_move(best_move);
+            }
+        }
+    }
 }

@@ -85,24 +85,27 @@ where
     }
 
     /// Run MCTS starting from `state` for `num_simulations`
-    pub fn best_move(&mut self, state: &G::State, num_simulations: usize) -> Option<G::Move> {
+    pub fn best_move(&mut self, state: &G::State, num_simulations: usize) -> G::Move {
         for _ in 0..num_simulations {
             self.simulate(state.clone());
         }
 
         // Pick the move with the highest average value.
-        self.tree.get(state).and_then(|node| {
-            node.children
-                .iter()
-                .max_by_key(|(_, stats)| {
-                    if stats.visits == 0 {
-                        return OrderedFloat(0.0);
-                    }
-                    let win_rate = stats.wins as f64 / stats.visits as f64;
-                    OrderedFloat(win_rate)
-                })
-                .map(|(mv, _)| mv.clone())
-        })
+        self.tree
+            .get(state)
+            .and_then(|node| {
+                node.children
+                    .iter()
+                    .max_by_key(|(_, stats)| {
+                        if stats.visits == 0 {
+                            return OrderedFloat(0.0);
+                        }
+                        let win_rate = stats.wins as f64 / stats.visits as f64;
+                        OrderedFloat(win_rate)
+                    })
+                    .map(|(mv, _)| mv.clone())
+            })
+            .unwrap()
     }
 
     fn simulate(&mut self, state: G::State) -> Outcome {

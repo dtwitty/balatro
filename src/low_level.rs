@@ -113,6 +113,9 @@ impl CardSet {
 
     // Returns a random hand of up to 5 cards from the set.
     pub fn random_hand(&self, rng: &mut impl Rng) -> Option<CardSet> {
+        if self.len() == 0 {
+            return None;
+        }
         let hand_size = rng.random_range(1..=5).min(self.len());
         let (hand, _) = self.draw_multiple(hand_size, rng)?;
         Some(hand)
@@ -147,4 +150,305 @@ pub fn select(x: u64, n: u64) -> Option<u32> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::{Rank::*, Suit::*};
+    use rand::SeedableRng;
+
+    #[test]
+    fn empty_set() {
+        let set = CardSet::empty();
+        assert_eq!(set.len(), 0);
+        assert_eq!(set.0, 0);
+    }
+
+    #[test]
+    fn new_deck_has_52_cards() {
+        let deck = CardSet::new_deck();
+        assert_eq!(deck.len(), 52);
+    }
+
+    #[test]
+    fn new_deck_has_all_cards() {
+        let deck = CardSet::new_deck();
+        let mut count = 0;
+        for suit in Suit::VARIANTS {
+            for rank in Rank::VARIANTS {
+                let card = Card::new(*suit, *rank);
+                let idx = card_to_index(card);
+                assert_eq!(deck.0 & (1 << idx), 1 << idx);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 52);
+    }
+
+    #[test]
+    fn insert_single_card() {
+        let set = CardSet::empty();
+        let card = Card::new(Spades, Ace);
+        let set = set.insert(card);
+        assert_eq!(set.len(), 1);
+    }
+
+    #[test]
+    fn insert_idempotent() {
+        let set = CardSet::empty();
+        let card = Card::new(Hearts, King);
+        let set = set.insert(card).insert(card).insert(card);
+        assert_eq!(set.len(), 1);
+    }
+
+    #[test]
+    fn insert_multiple_cards() {
+        let set = CardSet::empty();
+        let set = set
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four));
+        assert_eq!(set.len(), 3);
+    }
+
+    #[test]
+    fn insert_all() {
+        let set1 = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three));
+        let set2 = CardSet::empty()
+            .insert(Card::new(Diamonds, Four))
+            .insert(Card::new(Clubs, Five));
+        let combined = set1.insert_all(set2);
+        assert_eq!(combined.len(), 4);
+    }
+
+    #[test]
+    fn insert_all_overlapping() {
+        let set1 = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three));
+        let set2 = CardSet::empty()
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Clubs, Five));
+        let combined = set1.insert_all(set2);
+        assert_eq!(combined.len(), 3);
+    }
+
+    #[test]
+    fn remove_card() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three));
+        let set = set.remove(Card::new(Spades, Two));
+        assert_eq!(set.len(), 1);
+    }
+
+    #[test]
+    fn remove_nonexistent_card() {
+        let set = CardSet::empty().insert(Card::new(Spades, Two));
+        let set = set.remove(Card::new(Hearts, Three));
+        assert_eq!(set.len(), 1);
+    }
+
+    #[test]
+    fn remove_all() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four));
+        let to_remove = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three));
+        let result = set.remove_all(to_remove);
+        assert_eq!(result.len(), 1);
+    }
+
+    #[test]
+    fn iter_empty() {
+        let set = CardSet::empty();
+        let cards: Vec<Card> = set.iter().collect();
+        assert_eq!(cards.len(), 0);
+    }
+
+    #[test]
+    fn iter_multiple_cards() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, King))
+            .insert(Card::new(Diamonds, Ace));
+        let cards: Vec<Card> = set.iter().collect();
+        assert_eq!(cards.len(), 3);
+        assert!(cards.contains(&Card::new(Spades, Two)));
+        assert!(cards.contains(&Card::new(Hearts, King)));
+        assert!(cards.contains(&Card::new(Diamonds, Ace)));
+    }
+
+    #[test]
+    fn draw_from_empty_set() {
+        let set = CardSet::empty();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let result = set.draw(&mut rng);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn draw_single_card() {
+        let card = Card::new(Spades, Ace);
+        let set = CardSet::empty().insert(card);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let result = set.draw(&mut rng);
+        assert!(result.is_some());
+        let (drawn, remaining) = result.unwrap();
+        assert_eq!(drawn, card);
+        assert_eq!(remaining.len(), 0);
+    }
+
+    #[test]
+    fn draw_reduces_set_size() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let (_drawn, remaining) = set.draw(&mut rng).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(set.len(), 3);
+    }
+
+    #[test]
+    fn draw_multiple_success() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four))
+            .insert(Card::new(Clubs, Five));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let result = set.draw_multiple(2, &mut rng);
+        assert!(result.is_some());
+        let (drawn, remaining) = result.unwrap();
+        assert_eq!(drawn.len(), 2);
+        assert_eq!(remaining.len(), 2);
+    }
+
+    #[test]
+    fn draw_multiple_not_enough_cards() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let result = set.draw_multiple(5, &mut rng);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn draw_multiple_all_cards() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let result = set.draw_multiple(3, &mut rng);
+        assert!(result.is_some());
+        let (drawn, remaining) = result.unwrap();
+        assert_eq!(drawn.len(), 3);
+        assert_eq!(remaining.len(), 0);
+    }
+
+    #[test]
+    fn combinations_two_from_three() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four));
+        let combos: Vec<CardSet> = set.combinations::<2>().collect();
+        assert_eq!(combos.len(), 3);
+        for combo in combos {
+            assert_eq!(combo.len(), 2);
+        }
+    }
+
+    #[test]
+    fn combinations_one_from_five() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four))
+            .insert(Card::new(Clubs, Five))
+            .insert(Card::new(Spades, Six));
+        let combos: Vec<CardSet> = set.combinations::<1>().collect();
+        assert_eq!(combos.len(), 5);
+    }
+
+    #[test]
+    fn hands_from_three_cards() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four));
+        let all_hands: Vec<CardSet> = set.hands().collect();
+        assert_eq!(all_hands.len(), 3 + 3 + 1);
+    }
+
+    #[test]
+    fn random_hand_from_deck() {
+        let deck = CardSet::new_deck();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let hand = deck.random_hand(&mut rng);
+        assert!(hand.is_some());
+        let hand = hand.unwrap();
+        assert!(hand.len() >= 1);
+        assert!(hand.len() <= 5);
+    }
+
+    #[test]
+    fn random_hand_from_small_set() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let hand = set.random_hand(&mut rng);
+        assert!(hand.is_some());
+        let hand = hand.unwrap();
+        assert!(hand.len() >= 1);
+        assert!(hand.len() <= 2);
+    }
+
+    #[test]
+    fn random_hand_from_empty() {
+        let set = CardSet::empty();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let hand = set.random_hand(&mut rng);
+        assert!(hand.is_none());
+    }
+
+    #[test]
+    fn card_index_roundtrip() {
+        for suit in Suit::VARIANTS {
+            for rank in Rank::VARIANTS {
+                let card = Card::new(*suit, *rank);
+                let idx = card_to_index(card);
+                let recovered = index_to_card(idx);
+                assert_eq!(card, recovered);
+            }
+        }
+    }
+
+    #[test]
+    fn select_function() {
+        let bits = 0b1010101u64;
+        assert_eq!(select(bits, 0), Some(0));
+        assert_eq!(select(bits, 1), Some(2));
+        assert_eq!(select(bits, 2), Some(4));
+        assert_eq!(select(bits, 3), Some(6));
+        assert_eq!(select(bits, 4), None);
+    }
+
+    #[test]
+    fn select_out_of_bounds() {
+        let bits = 0b111u64;
+        assert_eq!(select(bits, 3), None);
+        assert_eq!(select(bits, 100), None);
+    }
 }

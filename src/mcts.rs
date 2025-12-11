@@ -4,7 +4,6 @@ use rand::RngCore;
 use rand::prelude::IndexedRandom;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use std::collections::HashMap;
 use std::hash::Hash;
 use wyrand::WyRand;
 

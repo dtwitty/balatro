@@ -89,12 +89,11 @@ fn main() {
     }
 
     // STRAIGHTS sequences (indices):
-    // 2-6, 3-7, 4-8, 5-9, 6-10, 7-11, 8-12, 9-13(K) and Ten..Ace (0,9,10,11,12)
+    // 2-6, 3-7, 4-8, 5-9, 6-10, 7-11, 8-12, 9-K, 10-A
     let mut straight_seqs: Vec<[usize;5]> = Vec::new();
-    for start in 1..=8 { // 1..8 inclusive -> 2..6 through 9..K
+    for start in 0..=8 { // 0..8 inclusive -> 2..6 through 10..A
         straight_seqs.push([start, start+1, start+2, start+3, start+4]);
     }
-    straight_seqs.push([0, 9, 10, 11, 12]); // Ten..Ace
 
     // STRAIGHTS (any suits)
     let mut straights: Vec<u64> = Vec::new();

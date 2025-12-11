@@ -162,6 +162,59 @@ mod tests {
     }
 
     #[test]
+    fn high_card_multiple_cards() {
+        let all = cs(&[(Spades, Two), (Hearts, Five), (Diamonds, Nine)]);
+        let expected = cs(&[(Diamonds, Nine)]);
+        let got = HandType::HighCard.matching_cards(all).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn high_card_with_ace() {
+        let all = cs(&[(Clubs, Seven), (Hearts, Ace), (Spades, Three)]);
+        let expected = cs(&[(Hearts, Ace)]);
+        let got = HandType::HighCard.matching_cards(all).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn high_card_with_king() {
+        let all = cs(&[(Diamonds, King), (Spades, Ten), (Hearts, Four)]);
+        let expected = cs(&[(Diamonds, King)]);
+        let got = HandType::HighCard.matching_cards(all).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn high_card_five_cards() {
+        let all = cs(&[
+            (Spades, Two),
+            (Hearts, Four),
+            (Clubs, Six),
+            (Diamonds, Eight),
+            (Spades, Jack),
+        ]);
+        let expected = cs(&[(Spades, Jack)]);
+        let got = HandType::HighCard.matching_cards(all).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn high_card_face_cards() {
+        let all = cs(&[(Hearts, Jack), (Clubs, Queen), (Diamonds, Ten)]);
+        let expected = cs(&[(Clubs, Queen)]);
+        let got = HandType::HighCard.matching_cards(all).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn high_card_classify() {
+        let hand = cs(&[(Spades, Two), (Hearts, Five), (Diamonds, Nine)]);
+        let hand_type = HandType::classify_hand(hand);
+        assert_eq!(hand_type, HandType::HighCard);
+    }
+
+    #[test]
     fn pair_exact() {
         let hand = cs(&[(Spades, Two), (Hearts, Two)]);
         let got = HandType::Pair.matching_cards(hand).unwrap();

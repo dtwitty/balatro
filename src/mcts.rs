@@ -1,8 +1,7 @@
-use dashmap::DashMap;
 use ordered_float::OrderedFloat;
 use rand::RngCore;
 use rayon::prelude::*;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::hash::Hash;
 use wyrand::WyRand;
@@ -79,70 +78,39 @@ impl<G: Game> TreeNode<G> {
     }
 }
 
-/// Monte Carlo Tree Search using UCT
-pub struct MonteCarloTreeSearch<G: Game> {
-    tree: DashMap<G::State, TreeNode<G>, FxBuildHasher>,
+/// Worker that builds its own independent tree (no thread synchronization needed)
+struct Worker<G: Game> {
+    tree: FxHashMap<G::State, TreeNode<G>>,
     exploration_constant: f64,
 }
 
-impl<G: Game> MonteCarloTreeSearch<G>
+impl<G: Game> Worker<G>
 where
-    G::State: Eq + Hash + Clone + Send + Sync,
-    G::Move: Eq + Hash + Clone + Send + Sync,
+    G::State: Eq + Hash + Clone,
+    G::Move: Eq + Hash + Clone,
 {
-    pub fn new(exploration_constant: f64) -> Self {
+    fn new(exploration_constant: f64) -> Self {
         Self {
-            tree: DashMap::default(),
+            tree: FxHashMap::default(),
             exploration_constant,
         }
     }
 
-    /// Run MCTS starting from `state` for `num_simulations`
-    pub fn best_move(&self, state: &G::State, num_simulations: usize) -> G::Move {
-        (0..num_simulations)
-            .into_par_iter()
-            .with_min_len(1 << 13)  // Larger batches = less thread overhead
-            .for_each(|_| {
-                self.simulate(state.clone());
-            });
-
-        // Pick the move with the highest average reward.
-        self.tree
-            .get(state)
-            .and_then(|node_ref| {
-                let node = node_ref.value();
-                node.children
-                    .iter()
-                    .max_by_key(|(_, stats)| {
-                        if stats.visits == 0 {
-                            return OrderedFloat(0.0);
-                        }
-                        let avg_reward = stats.total_reward / stats.visits as f64;
-                        OrderedFloat(avg_reward)
-                    })
-                    .map(|(mv, _)| mv.clone())
-            })
-            .unwrap()
-    }
-
-    fn simulate(&self, state: G::State) -> f64 {
-        // Return reward if the game is over.
+    fn simulate(&mut self, state: G::State) -> f64 {
         let outcome = state.outcome();
         match outcome {
             Outcome::Undecided => {}
             _ => return state.terminal_reward(),
         }
 
-        // Select a move using UCT
         let selected_move = {
-            let mut node = self.tree.entry(state.clone()).or_insert_with(TreeNode::new);
+            let node = self.tree.entry(state.clone()).or_insert_with(TreeNode::new);
             node.visits += 1;
 
             let total_visits = node.visits as f64;
             let ln_total = total_visits.ln();
             let exploration = self.exploration_constant;
 
-            // Single-pass reservoir sampling with max tracking
             let mut best_score = OrderedFloat(f64::NEG_INFINITY);
             let mut best_count = 0u32;
             let mut selected = None;
@@ -156,12 +124,10 @@ where
                     let score = OrderedFloat(avg_reward + (exploration * ln_total / visits).sqrt());
                     
                     if score > best_score {
-                        // New best: restart reservoir sampling
                         best_score = score;
                         best_count = 1;
                         selected = Some(m);
                     } else if score == best_score {
-                        // Tied with best: continue reservoir sampling
                         best_count += 1;
                         if rng.next_u32() % best_count == 0 {
                             selected = Some(m);
@@ -173,14 +139,10 @@ where
             selected.unwrap()
         };
 
-        // Apply the move (stochastic)
         let next_state = state.apply_move(selected_move.clone());
-
-        // Recursively simulate
         let reward = self.simulate(next_state);
 
-        // Update stats
-        let mut node = self.tree.entry(state.clone()).or_insert_with(TreeNode::new);
+        let node = self.tree.get_mut(&state).unwrap();
         let stats = node
             .children
             .entry(selected_move)
@@ -191,16 +153,83 @@ where
         reward
     }
 
-    pub fn estimated_value(&self, state: &G::State, mv: &G::Move) -> Option<f64> {
-        self.tree.get(state).and_then(|node_ref| {
-            let node = node_ref.value();
-            node.children.get(mv).and_then(|stats| {
+    fn get_root_stats(&self, state: &G::State) -> Option<&FxHashMap<G::Move, NodeStats>> {
+        self.tree.get(state).map(|node| &node.children)
+    }
+}
+
+/// Monte Carlo Tree Search using root parallelization
+pub struct MonteCarloTreeSearch<G: Game> {
+    exploration_constant: f64,
+    merged_stats: FxHashMap<G::Move, NodeStats>,
+}
+
+impl<G: Game> MonteCarloTreeSearch<G>
+where
+    G::State: Eq + Hash + Clone + Send + Sync,
+    G::Move: Eq + Hash + Clone + Send + Sync,
+{
+    pub fn new(exploration_constant: f64) -> Self {
+        Self {
+            exploration_constant,
+            merged_stats: FxHashMap::default(),
+        }
+    }
+
+    /// Run MCTS starting from `state` for `num_simulations` using root parallelization
+    pub fn best_move(&mut self, state: &G::State, num_simulations: usize) -> G::Move {
+        let num_threads = rayon::current_num_threads();
+        let sims_per_thread = num_simulations / num_threads;
+        let remainder = num_simulations % num_threads;
+
+        // Run workers in parallel, each building their own tree
+        let workers: Vec<Worker<G>> = (0..num_threads)
+            .into_par_iter()
+            .map(|i| {
+                let mut worker = Worker::new(self.exploration_constant);
+                let sims = sims_per_thread + if i < remainder { 1 } else { 0 };
+                for _ in 0..sims {
+                    worker.simulate(state.clone());
+                }
+                worker
+            })
+            .collect();
+
+        // Merge statistics from all workers at the root
+        self.merged_stats.clear();
+        for worker in &workers {
+            if let Some(stats) = worker.get_root_stats(state) {
+                for (mv, worker_stats) in stats {
+                    let entry = self.merged_stats
+                        .entry(mv.clone())
+                        .or_insert_with(NodeStats::new);
+                    entry.visits += worker_stats.visits;
+                    entry.total_reward += worker_stats.total_reward;
+                }
+            }
+        }
+
+        // Pick the move with the highest average reward
+        self.merged_stats
+            .iter()
+            .max_by_key(|(_, stats)| {
                 if stats.visits == 0 {
-                    None
+                    OrderedFloat(0.0)
                 } else {
-                    Some(stats.total_reward / stats.visits as f64)
+                    OrderedFloat(stats.total_reward / stats.visits as f64)
                 }
             })
+            .map(|(mv, _)| mv.clone())
+            .unwrap()
+    }
+
+    pub fn estimated_value(&self, _state: &G::State, mv: &G::Move) -> Option<f64> {
+        self.merged_stats.get(mv).and_then(|stats| {
+            if stats.visits == 0 {
+                None
+            } else {
+                Some(stats.total_reward / stats.visits as f64)
+            }
         })
     }
 }

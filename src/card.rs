@@ -11,7 +11,6 @@ pub enum Suit {
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter, VariantArray)]
 pub enum Rank {
-    Ace,
     Two,
     Three,
     Four,
@@ -24,6 +23,7 @@ pub enum Rank {
     Jack,
     Queen,
     King,
+    Ace,
 }
 
 impl Rank {

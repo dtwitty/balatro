@@ -18,13 +18,6 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let dest_path = out_dir.join("hand_lut.rs");
 
-    // HIGH CARDS
-    let mut high_cards: Vec<u64> = Vec::with_capacity(52);
-    for r in 0..13 {
-        for s in 0..4 {
-            high_cards.push(bit(r, s));
-        }
-    }
 
     // PAIRS (2 of same rank)
     let mut pairs: Vec<u64> = Vec::with_capacity(13 * 6);
@@ -161,7 +154,6 @@ fn main() {
         v.sort_unstable();
         v.dedup();
     };
-    dedup_sort(&mut high_cards);
     dedup_sort(&mut pairs);
     dedup_sort(&mut trips);
     dedup_sort(&mut quads);
@@ -175,7 +167,6 @@ fn main() {
     file.push_str("// Auto-generated PHF sets for hand lookups.\n");
     file.push_str("// Do not edit manually.\n\n");
 
-    emit_set("HIGH_CARDS", &high_cards, &mut file);
     emit_set("PAIRS", &pairs, &mut file);
     emit_set("TRIPS", &trips, &mut file);
     emit_set("QUADS", &quads, &mut file);

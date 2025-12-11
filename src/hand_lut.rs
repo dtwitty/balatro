@@ -4,10 +4,6 @@
 include!(concat!(env!("OUT_DIR"), "/hand_lut.rs"));
 
 #[inline]
-pub fn high_cards() -> &'static ::phf::Set<u64> {
-    &HIGH_CARDS_SET
-}
-#[inline]
 pub fn pairs() -> &'static ::phf::Set<u64> {
     &PAIRS_SET
 }

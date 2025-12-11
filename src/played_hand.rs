@@ -52,15 +52,12 @@ impl HandType {
     pub fn matching_cards(&self, cards: CardSet) -> Option<CardSet> {
         use HandType::*;
         match self {
-            HighCard => {
-                let lut = hand_lut::high_cards();
-                for set in cards.combinations::<1>() {
-                    if lut.contains(&set.0) {
-                        return Some(set);
-                    }
-                }
-                None
-            }
+            HighCard => cards.iter().max_by_key(|c| c.rank()).map(|c| {
+                let mut s = CardSet::empty();
+                s = s.insert(c);
+                s
+            }),
+
             Pair => {
                 let lut = hand_lut::pairs();
                 for set in cards.combinations::<2>() {

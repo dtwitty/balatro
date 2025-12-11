@@ -4,8 +4,13 @@ use rand::RngCore;
 use rand::prelude::IndexedRandom;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
+use std::cell::RefCell;
 use std::hash::Hash;
 use wyrand::WyRand;
+
+thread_local! {
+    static THREAD_RNG: RefCell<WyRand> = RefCell::new(WyRand::new(rand::rng().next_u64()));
+}
 
 pub enum Outcome {
     // The player has won.
@@ -97,7 +102,7 @@ where
     pub fn best_move(&self, state: &G::State, num_simulations: usize) -> G::Move {
         (0..num_simulations)
             .into_par_iter()
-            .with_min_len(1 << 11)
+            .with_min_len(1 << 13)  // Larger batches = less thread overhead
             .for_each(|_| {
                 self.simulate(state.clone());
             });
@@ -134,11 +139,9 @@ where
             let mut node = self.tree.entry(state.clone()).or_insert_with(TreeNode::new);
             node.visits += 1;
 
-            let mut rng = rand::rng();
-            let mut rng = WyRand::new(rng.next_u64());
             let total_visits = node.visits as f64;
 
-            let mut moves_and_scores = state
+            let moves_and_scores = state
                 .legal_moves()
                 .map(|m| {
                     let stats = node.children.get(&m).cloned().unwrap_or(NodeStats::new());
@@ -151,12 +154,17 @@ where
                 })
                 .collect::<Vec<_>>();
 
-            // Randomly select an element with that max score.
-            moves_and_scores.sort_by_key(|&(_, score)| score);
-            let best_score = moves_and_scores.last().unwrap().1;
-            // Find the lowest index with the best score using binary search.
-            let lo = moves_and_scores.partition_point(|&(_, score)| score < best_score);
-            moves_and_scores[lo..].choose(&mut rng).cloned().unwrap().0
+            // Find max score and randomly select from moves with that score
+            let best_score = moves_and_scores.iter().map(|(_, s)| *s).max().unwrap();
+            let best_moves: Vec<_> = moves_and_scores
+                .into_iter()
+                .filter(|(_, s)| *s == best_score)
+                .map(|(m, _)| m)
+                .collect();
+            
+            THREAD_RNG.with(|rng| {
+                best_moves.choose(&mut *rng.borrow_mut()).unwrap().clone()
+            })
         };
 
         // Apply the move (stochastic)

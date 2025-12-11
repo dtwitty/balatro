@@ -1,6 +1,7 @@
 use crate::game::BalatroState;
 use crate::low_level::CardSet;
 use crate::mcts::GameState;
+use crate::played_hand::HandType;
 use itertools::Itertools;
 
 mod card;
@@ -43,12 +44,21 @@ fn main() {
 
         println!("Current hand: {}", state.hand.iter().join(", "));
         let mut mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(1.4);
-        let best_move = mcts.best_move(&state, 1000);
+        let best_move = mcts.best_move(&state, 10000);
 
         use game::BalatroMove::*;
         match &best_move {
             Play(hand) => {
                 println!("AI chooses to play hand: {}", hand.iter().join(", "));
+                let ht = HandType::classify_hand(*hand);
+                let hand_score = game::score_hand(*hand);
+                let base_chips = ht.base_chips();
+                let mult = ht.base_mult();
+                let bonus = hand_score / mult - base_chips;
+                println!(
+                    "This is a {:?} worth {} points: ({} + {}) * {} ",
+                    ht, hand_score, base_chips, bonus, mult
+                );
                 state = state.apply_move(best_move);
             }
 

@@ -1,6 +1,6 @@
 use crate::hand_lut;
 use crate::low_level::CardSet;
-use strum::EnumIter;
+use strum::{EnumIter, IntoEnumIterator};
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter)]
 pub enum HandType {
@@ -134,6 +134,13 @@ impl HandType {
                 None
             }
         }
+    }
+
+    pub fn classify_hand(cards: CardSet) -> HandType {
+        HandType::iter()
+            .filter(|ht| ht.matching_cards(cards).is_some())
+            .next()
+            .unwrap()
     }
 }
 

@@ -92,7 +92,7 @@ impl GameState<Balatro> for BalatroState {
     }
 }
 
-fn score_hand(hand: CardSet) -> u32 {
+pub fn score_hand(hand: CardSet) -> u32 {
     HandType::iter()
         .filter_map(|ht| {
             let cards = ht.matching_cards(hand)?;

@@ -1,7 +1,3 @@
-use crate::card::Rank::{
-    Ace, Eight, Five, Four, Jack, King, Nine, Queen, Seven, Six, Ten, Three, Two,
-};
-use crate::card::Suit::{Clubs, Diamonds, Hearts, Spades};
 use std::fmt::Display;
 use strum::{EnumIter, VariantArray};
 

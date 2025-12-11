@@ -1,5 +1,4 @@
 use crate::card::{Card, Rank, Suit};
-use arrayvec::ArrayVec;
 use itertools::Itertools;
 use rand::Rng;
 use strum::VariantArray;

@@ -1,8 +1,6 @@
-use crate::card::Card;
 use crate::game::BalatroState;
 use crate::low_level::CardSet;
 use crate::mcts::GameState;
-use crate::mcts::Outcome::Win;
 use itertools::Itertools;
 
 mod card;

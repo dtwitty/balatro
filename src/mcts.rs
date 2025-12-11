@@ -138,13 +138,16 @@ where
                 let f = win_rate + (self.exploration_constant * total_visits.ln() / visits).sqrt();
                 (m, OrderedFloat(f))
             })
-            .max_by(|(m1, s1), (m2, s2)| {
+            .max_by(|(_m1, s1), (_m2, s2)| {
                 use std::cmp::Ordering;
                 match s1.cmp(s2) {
-                    Ordering::Equal => rng
-                        .random_bool(0.5)
-                        .then_some(Ordering::Equal)
-                        .unwrap_or(Ordering::Less),
+                    Ordering::Equal => {
+                        if rng.random_bool(0.5) {
+                            Ordering::Equal
+                        } else {
+                            Ordering::Less
+                        }
+                    }
                     other => other,
                 }
             })

@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use crate::card::{Card, Rank, Suit};
 use itertools::Itertools;
 use rand::Rng;

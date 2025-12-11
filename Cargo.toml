@@ -14,5 +14,7 @@ phf = { version = "0.11", features = ["macros"] }
 ordered-float = "5.1.0"
 rayon = "1.11.0"
 dashmap = "5.5.3"
+wyrand = "0.3.2"
+rustc-hash = "2.1.1"
 
  

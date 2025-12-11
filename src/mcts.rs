@@ -1,9 +1,12 @@
 use dashmap::DashMap;
 use ordered_float::OrderedFloat;
+use rand::RngCore;
 use rand::prelude::IteratorRandom;
 use rayon::prelude::*;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::collections::HashMap;
 use std::hash::Hash;
+use wyrand::WyRand;
 
 pub enum Outcome {
     // The player has won.
@@ -56,21 +59,21 @@ struct TreeNode<G: Game> {
     visits: u32,
 
     /// Statistics for each move from this node
-    children: HashMap<G::Move, NodeStats>,
+    children: FxHashMap<G::Move, NodeStats>,
 }
 
 impl<G: Game> TreeNode<G> {
     fn new() -> Self {
         Self {
             visits: 0,
-            children: HashMap::new(),
+            children: FxHashMap::default(),
         }
     }
 }
 
 /// Monte Carlo Tree Search using UCT
 pub struct MonteCarloTreeSearch<G: Game> {
-    tree: DashMap<G::State, TreeNode<G>>,
+    tree: DashMap<G::State, TreeNode<G>, FxBuildHasher>,
     exploration_constant: f64,
 }
 
@@ -81,16 +84,19 @@ where
 {
     pub fn new(exploration_constant: f64) -> Self {
         Self {
-            tree: DashMap::new(),
+            tree: DashMap::default(),
             exploration_constant,
         }
     }
 
     /// Run MCTS starting from `state` for `num_simulations`
     pub fn best_move(&self, state: &G::State, num_simulations: usize) -> G::Move {
-        (0..num_simulations).into_par_iter().for_each(|_| {
-            self.simulate(state.clone());
-        });
+        (0..num_simulations)
+            .into_par_iter()
+            .with_min_len(1 << 11)
+            .for_each(|_| {
+                self.simulate(state.clone());
+            });
 
         // Pick the move with the highest average value.
         self.tree
@@ -125,6 +131,7 @@ where
             node.visits += 1;
 
             let mut rng = rand::rng();
+            let mut rng = WyRand::new(rng.next_u64());
             let total_visits = node.visits as f64;
 
             let moves_and_scores = state.legal_moves().map(|m| {

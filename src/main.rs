@@ -16,7 +16,7 @@ fn main() {
     let (hand, deck) = deck.draw_multiple(8, &mut rand::rng()).unwrap();
 
     let mut state = BalatroState {
-        target_score: 300,
+        target_score: 600,
         score: 0,
         discards_left: 3,
         hands_left: 4,

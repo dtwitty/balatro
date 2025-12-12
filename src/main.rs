@@ -19,7 +19,7 @@ fn main() {
     let (hand, deck) = deck.draw_multiple(8, &mut rng).unwrap();
 
     let mut state = BalatroState {
-        target_score: 800,
+        target_score: 1000,
         score: 0,
         discards_left: 3,
         hands_left: 4,
@@ -47,7 +47,7 @@ fn main() {
 
         println!("Current hand: {}", state.hand.iter().join(", "));
         let mut mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(1.4);
-        let best_move = mcts.best_move(&state, 1 << 21);
+        let best_move = mcts.best_move(&state, 1 << 20);
 
         use game::BalatroMove::*;
 

@@ -38,7 +38,6 @@ impl HandType {
 }
 
 const NUM_CARDS: usize = 52;
-const HAND_SIZE: usize = 5;
 
 const fn binomial(n: usize, k: usize) -> usize {
     if k > n {
@@ -57,35 +56,69 @@ const fn binomial(n: usize, k: usize) -> usize {
     result
 }
 
-fn mask_to_index(mask: u64) -> usize {
-    let mut cards = [0usize; HAND_SIZE];
+#[inline]
+fn mask_to_index(mask: u64, hand_size: usize) -> usize {
+    let mut cards = [0usize; 5];
     let mut count = 0;
     let mut bits = mask;
     
-    while bits != 0 && count < HAND_SIZE {
+    while bits != 0 && count < hand_size {
         let card_idx = bits.trailing_zeros() as usize;
         cards[count] = card_idx;
         bits &= bits - 1;
         count += 1;
     }
     
-    if count != HAND_SIZE {
+    if count != hand_size {
         return 0;
     }
     
     let mut index = 0;
-    for i in 0..HAND_SIZE {
+    for i in 0..hand_size {
         index += binomial(cards[i], i + 1);
     }
     index
 }
 
+#[inline]
 pub fn lookup_hand_type(cards: CardSet) -> HandType {
-    if cards.len() != HAND_SIZE {
+    let len = cards.len();
+    if len == 0 || len > 5 {
         return HandType::HighCard;
     }
     
-    let index = mask_to_index(cards.0);
-    let hand_type_val = HAND_TYPES[index];
+    let index = mask_to_index(cards.0, len);
+    let hand_type_val = match len {
+        1 => HAND_TYPES_1[index],
+        2 => HAND_TYPES_2[index],
+        3 => HAND_TYPES_3[index],
+        4 => HAND_TYPES_4[index],
+        5 => HAND_TYPES_5[index],
+        _ => unreachable!(),
+    };
     HandType::from_u8(hand_type_val)
+}
+
+#[inline]
+pub fn lookup_scoring_cards(cards: CardSet, _hand_type: HandType) -> Option<CardSet> {
+    let len = cards.len();
+    if len == 0 || len > 5 {
+        return None;
+    }
+    
+    let index = mask_to_index(cards.0, len);
+    let scoring_mask = match len {
+        1 => SCORING_MASKS_1[index],
+        2 => SCORING_MASKS_2[index],
+        3 => SCORING_MASKS_3[index],
+        4 => SCORING_MASKS_4[index],
+        5 => SCORING_MASKS_5[index],
+        _ => unreachable!(),
+    };
+    
+    if scoring_mask == 0 {
+        None
+    } else {
+        Some(CardSet(scoring_mask))
+    }
 }

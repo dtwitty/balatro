@@ -1,5 +1,4 @@
 use crate::low_level::CardSet;
-use strum::IntoEnumIterator;
 
 pub use crate::hand_lut::{self, HandType};
 
@@ -37,96 +36,23 @@ impl HandType {
     /// Returns the set of cards that would make this hand type from the given cards,
     /// or `None` if it's not possible.
     /// We assume that the hand contains at most 5 cards.
+    /// This is now an O(1) lookup using precomputed tables.
     pub fn matching_cards(&self, cards: CardSet) -> Option<CardSet> {
-        use HandType::*;
-        match self {
-            HighCard => cards.iter().max_by_key(|c| c.rank()).map(|c| {
-                let mut s = CardSet::empty();
-                s = s.insert(c);
-                s
-            }),
-
-            Pair => {
-                for set in cards.combinations::<2>() {
-                    let ranks: Vec<_> = set.iter().map(|c| c.rank()).collect();
-                    if ranks.len() == 2 && ranks[0] == ranks[1] {
-                        return Some(set);
-                    }
-                }
-                None
-            }
-            TwoPair => {
-                for set in cards.combinations::<4>() {
-                    let mut ranks: Vec<_> = set.iter().map(|c| c.rank()).collect();
-                    ranks.sort_unstable();
-                    if ranks.len() == 4 && ranks[0] == ranks[1] && ranks[2] == ranks[3] && ranks[1] != ranks[2] {
-                        return Some(set);
-                    }
-                }
-                None
-            }
-            ThreeOfAKind => {
-                for set in cards.combinations::<3>() {
-                    let ranks: Vec<_> = set.iter().map(|c| c.rank()).collect();
-                    if ranks.len() == 3 && ranks[0] == ranks[1] && ranks[1] == ranks[2] {
-                        return Some(set);
-                    }
-                }
-                None
-            }
-            Straight => {
-                for set in cards.combinations::<5>() {
-                    let hand_type = hand_lut::lookup_hand_type(set);
-                    if hand_type == HandType::Straight || hand_type == HandType::StraightFlush {
-                        return Some(set);
-                    }
-                }
-                None
-            }
-            Flush => {
-                for set in cards.combinations::<5>() {
-                    let hand_type = hand_lut::lookup_hand_type(set);
-                    if hand_type == HandType::Flush || hand_type == HandType::StraightFlush {
-                        return Some(set);
-                    }
-                }
-                None
-            }
-            FullHouse => {
-                for set in cards.combinations::<5>() {
-                    let hand_type = hand_lut::lookup_hand_type(set);
-                    if hand_type == HandType::FullHouse {
-                        return Some(set);
-                    }
-                }
-                None
-            }
-            FourOfAKind => {
-                for set in cards.combinations::<4>() {
-                    let ranks: Vec<_> = set.iter().map(|c| c.rank()).collect();
-                    if ranks.len() == 4 && ranks.iter().all(|&r| r == ranks[0]) {
-                        return Some(set);
-                    }
-                }
-                None
-            }
-            StraightFlush => {
-                for set in cards.combinations::<5>() {
-                    let hand_type = hand_lut::lookup_hand_type(set);
-                    if hand_type == HandType::StraightFlush {
-                        return Some(set);
-                    }
-                }
-                None
-            }
+        if cards.len() == 0 || cards.len() > 5 {
+            return None;
+        }
+        
+        let actual_hand_type = hand_lut::lookup_hand_type(cards);
+        
+        if actual_hand_type >= *self {
+            hand_lut::lookup_scoring_cards(cards, actual_hand_type)
+        } else {
+            None
         }
     }
 
     pub fn classify_hand(cards: CardSet) -> HandType {
-        HandType::iter()
-            .filter(|ht| ht.matching_cards(cards).is_some())
-            .next()
-            .unwrap()
+        hand_lut::lookup_hand_type(cards)
     }
 }
 

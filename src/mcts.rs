@@ -107,30 +107,17 @@ where
             let total_visits = node.visits as f64;
             let ln_total = total_visits.ln();
             let exploration = self.exploration_constant;
-
-            let mut best_score = OrderedFloat(f64::NEG_INFINITY);
-            let mut best_count = 0u32;
-            let mut selected = None;
             
-            for m in state.legal_moves() {
-                let stats = node.children.get(&m).cloned().unwrap_or(NodeStats::new());
-                let visits = stats.visits.max(1) as f64;
-                let avg_reward = stats.total_reward / visits;
-                let score = OrderedFloat(avg_reward + (exploration * ln_total / visits).sqrt());
-                
-                if score > best_score {
-                    best_score = score;
-                    best_count = 1;
-                    selected = Some(m);
-                } else if score == best_score {
-                    best_count += 1;
-                    if self.rng.next_u32() % best_count == 0 {
-                        selected = Some(m);
-                    }
-                }
-            }
-            
-            selected.unwrap()
+            state.legal_moves()
+                .max_by_key(|m| {
+                    let (visits, total_reward) = node.children.get(m)
+                        .map(|s| (s.visits as f64, s.total_reward))
+                        .unwrap_or((1.0, 0.0));
+                    let visits = visits.max(1.0);
+                    let avg_reward = total_reward / visits;
+                    OrderedFloat(avg_reward + (exploration * ln_total / visits).sqrt())
+                })
+                .unwrap()
         };
 
         let next_state = state.apply_move(selected_move.clone(), &mut self.rng);

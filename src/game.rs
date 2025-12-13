@@ -42,14 +42,19 @@ impl GameState<Balatro> for BalatroState {
     }
 
     fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
-        let discards_iter = if self.discards_left > 0 {
-            Some(self.hand.hands().map(BalatroMove::Discard))
-        } else {
-            None
-        };
-
-        let plays_iter = self.hand.hands().map(BalatroMove::Play);
-        discards_iter.into_iter().flatten().chain(plays_iter)
+        let hands = self.hand.hands();
+        hands.flat_map(|hand| {
+            [
+                Some(BalatroMove::Play(hand)),
+                if self.discards_left > 0 {
+                    Some(BalatroMove::Discard(hand))
+                } else {
+                    None
+                },
+            ]
+            .into_iter()
+            .flatten()
+        })
     }
 
     fn apply_move(&self, mv: BalatroMove, rng: &mut WyRand) -> BalatroState {

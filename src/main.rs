@@ -67,8 +67,8 @@ fn main() {
                 println!("AI chooses to play hand: {}", hand.iter().join(", "));
                 let ht = HandType::classify_hand(*hand);
                 let hand_score = game::score_hand(*hand);
-                let base_chips = ht.base_chips();
-                let mult = ht.base_mult();
+                let base_chips = ht.base_chips() as u16;
+                let mult = ht.base_mult() as u16;
                 let bonus = hand_score / mult - base_chips;
                 println!(
                     "This is a {:?} worth {} points: ({} + {}) * {} ",

@@ -10,8 +10,8 @@ const TRIALS_PER_ACTION: usize = 10;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct BalatroState {
-    pub target_score: u32,
-    pub score: u32,
+    pub target_score: u16,
+    pub score: u16,
     pub discards_left: u8,
     pub hands_left: u8,
     pub hand: CardSet,
@@ -61,7 +61,7 @@ impl GameState<Balatro> for BalatroState {
         use BalatroMove::*;
         match mv {
             Play(hand) => {
-                let score = self.score + score_hand(hand);
+                let score = self.score.saturating_add(score_hand(hand));
                 let hands_left = self.hands_left - 1;
                 let (new_cards, new_deck) = self.deck.draw_multiple(hand.len(), rng).unwrap();
                 let new_hand = self.hand.remove_all(hand).insert_all(new_cards);
@@ -112,14 +112,13 @@ impl GameState<Balatro> for BalatroState {
     }
 }
 
-pub fn score_hand(hand: CardSet) -> u32 {
+pub fn score_hand(hand: CardSet) -> u16 {
     HandType::iter()
         .filter_map(|ht| {
             let cards = ht.matching_cards(hand)?;
-            let mult = ht.base_mult();
-            let mut chips = ht.base_chips();
-            chips += cards.iter().map(|c| c.value()).sum::<u32>();
-            Some(chips * mult)
+            let mult = ht.base_mult() as u32;
+            let chips = ht.base_chips() as u32 + cards.iter().map(|c| c.value()).sum::<u32>();
+            Some((chips * mult).min(u16::MAX as u32) as u16)
         })
         .next()
         .unwrap()

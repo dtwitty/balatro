@@ -122,3 +122,21 @@ pub fn lookup_scoring_cards(cards: CardSet, _hand_type: HandType) -> Option<Card
         Some(CardSet(scoring_mask))
     }
 }
+
+#[inline]
+pub fn lookup_score(cards: CardSet) -> u16 {
+    let len = cards.len();
+    if len == 0 || len > 5 {
+        return 0;
+    }
+    
+    let index = mask_to_index(cards.0, len);
+    match len {
+        1 => SCORES_1[index],
+        2 => SCORES_2[index],
+        3 => SCORES_3[index],
+        4 => SCORES_4[index],
+        5 => SCORES_5[index],
+        _ => unreachable!(),
+    }
+}

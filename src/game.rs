@@ -2,8 +2,7 @@
 
 use crate::low_level::CardSet;
 use crate::mcts::{Game, GameMove, GameState, Outcome};
-use crate::played_hand::HandType;
-use strum::IntoEnumIterator;
+use crate::hand_lut;
 use wyrand::WyRand;
 
 const TRIALS_PER_ACTION: usize = 10;
@@ -113,15 +112,7 @@ impl GameState<Balatro> for BalatroState {
 }
 
 pub fn score_hand(hand: CardSet) -> u16 {
-    HandType::iter()
-        .filter_map(|ht| {
-            let cards = ht.matching_cards(hand)?;
-            let mult = ht.base_mult() as u32;
-            let chips = ht.base_chips() as u32 + cards.iter().map(|c| c.value()).sum::<u32>();
-            Some((chips * mult).min(u16::MAX as u32) as u16)
-        })
-        .next()
-        .unwrap()
+    hand_lut::lookup_score(hand)
 }
 
 impl GameMove<Balatro> for BalatroMove {}

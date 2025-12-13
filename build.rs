@@ -36,6 +36,50 @@ fn mask_to_cards(mask: u64) -> Vec<usize> {
     cards
 }
 
+fn get_card_value(card_idx: usize) -> u32 {
+    let rank = get_rank(card_idx);
+    match rank {
+        12 => 11, // Ace
+        0 => 2,   // Two
+        1 => 3,   // Three
+        2 => 4,   // Four
+        3 => 5,   // Five
+        4 => 6,   // Six
+        5 => 7,   // Seven
+        6 => 8,   // Eight
+        7 => 9,   // Nine
+        _ => 10,  // Ten, Jack, Queen, King
+    }
+}
+
+fn get_base_chips(hand_type: HandType) -> u32 {
+    match hand_type {
+        HandType::HighCard => 5,
+        HandType::Pair => 10,
+        HandType::TwoPair => 20,
+        HandType::ThreeOfAKind => 30,
+        HandType::Straight => 30,
+        HandType::Flush => 35,
+        HandType::FullHouse => 40,
+        HandType::FourOfAKind => 60,
+        HandType::StraightFlush => 100,
+    }
+}
+
+fn get_base_mult(hand_type: HandType) -> u32 {
+    match hand_type {
+        HandType::HighCard => 1,
+        HandType::Pair => 2,
+        HandType::TwoPair => 2,
+        HandType::ThreeOfAKind => 3,
+        HandType::Straight => 4,
+        HandType::Flush => 4,
+        HandType::FullHouse => 4,
+        HandType::FourOfAKind => 7,
+        HandType::StraightFlush => 8,
+    }
+}
+
 fn classify_and_find_scoring_cards(mask: u64) -> (HandType, u64) {
     let cards = mask_to_cards(mask);
     let num_cards = cards.len();
@@ -183,14 +227,24 @@ fn combination_to_index(cards: &[usize], _k: usize) -> usize {
     index
 }
 
-fn generate_combinations_for_size(k: usize) -> Vec<(usize, Vec<usize>, HandType, u64)> {
+fn calculate_score(hand_type: HandType, scoring_mask: u64) -> u16 {
+    let scoring_cards = mask_to_cards(scoring_mask);
+    let base_chips = get_base_chips(hand_type);
+    let card_chips: u32 = scoring_cards.iter().map(|&c| get_card_value(c)).sum();
+    let total_chips = base_chips + card_chips;
+    let mult = get_base_mult(hand_type);
+    let score = total_chips * mult;
+    score.min(u16::MAX as u32) as u16
+}
+
+fn generate_combinations_for_size(k: usize) -> Vec<(usize, Vec<usize>, HandType, u64, u16)> {
     let mut results = Vec::new();
     
     fn recurse(
         cards: &mut Vec<usize>,
         start: usize,
         k: usize,
-        results: &mut Vec<(usize, Vec<usize>, HandType, u64)>,
+        results: &mut Vec<(usize, Vec<usize>, HandType, u64, u16)>,
     ) {
         if cards.len() == k {
             let mut mask = 0u64;
@@ -198,8 +252,9 @@ fn generate_combinations_for_size(k: usize) -> Vec<(usize, Vec<usize>, HandType,
                 mask |= 1u64 << card;
             }
             let (hand_type, scoring_mask) = classify_and_find_scoring_cards(mask);
+            let score = calculate_score(hand_type, scoring_mask);
             let index = combination_to_index(cards, k);
-            results.push((index, cards.clone(), hand_type, scoring_mask));
+            results.push((index, cards.clone(), hand_type, scoring_mask, score));
             return;
         }
         
@@ -228,7 +283,7 @@ fn main() {
     for hand_size in 1..=5 {
         println!("Generating {}-card combinations...", hand_size);
         let mut combinations = generate_combinations_for_size(hand_size);
-        combinations.sort_by_key(|(idx, _, _, _)| *idx);
+        combinations.sort_by_key(|(idx, _, _, _, _)| *idx);
         
         let num_combinations = binomial(NUM_CARDS, hand_size);
         assert_eq!(combinations.len(), num_combinations);
@@ -236,10 +291,12 @@ fn main() {
         
         let mut hand_types = vec![0u8; num_combinations];
         let mut scoring_masks = vec![0u64; num_combinations];
+        let mut scores = vec![0u16; num_combinations];
         
-        for (idx, _, hand_type, scoring_mask) in combinations.iter() {
+        for (idx, _, hand_type, scoring_mask, score) in combinations.iter() {
             hand_types[*idx] = *hand_type as u8;
             scoring_masks[*idx] = *scoring_mask;
+            scores[*idx] = *score;
         }
         
         file.push_str(&format!("// {}-card hands: {} combinations\n", hand_size, num_combinations));
@@ -261,6 +318,17 @@ fn main() {
                 file.push_str("\n    ");
             }
             file.push_str(&format!("0x{:016x}", mask));
+            file.push(',');
+        }
+        file.push_str("\n];\n\n");
+        
+        file.push_str(&format!("pub static SCORES_{}: &[u16; {}] = &[", hand_size, num_combinations));
+        
+        for (i, &score) in scores.iter().enumerate() {
+            if i % 16 == 0 {
+                file.push_str("\n    ");
+            }
+            file.push_str(&score.to_string());
             file.push(',');
         }
         file.push_str("\n];\n\n");

@@ -2,8 +2,10 @@ use crate::game::BalatroState;
 use crate::low_level::CardSet;
 use crate::mcts::GameState;
 use crate::played_hand::HandType;
+use clap::Parser;
 use itertools::Itertools;
 use rand::RngCore;
+use std::time::Duration;
 use wyrand::WyRand;
 
 mod card;
@@ -13,16 +15,73 @@ mod low_level;
 mod mcts;
 mod played_hand;
 
+#[derive(Parser, Debug)]
+#[command(name = "balatro")]
+#[command(about = "Monte Carlo Tree Search AI for Balatro", long_about = None)]
+struct Args {
+    #[arg(long, default_value_t = 1000, help = "Target score to win")]
+    target_score: u16,
+
+    #[arg(long, default_value_t = 8, help = "Initial number of cards in hand")]
+    initial_hand_size: u8,
+
+    #[arg(long, default_value_t = 4, help = "Initial number of hands allowed")]
+    initial_hands: u8,
+
+    #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
+    initial_discards: u8,
+
+    #[arg(long, help = "Number of MCTS simulations per move (conflicts with max-thinking-time)")]
+    num_simulations: Option<usize>,
+
+    #[arg(long, help = "Max thinking time in seconds per move (conflicts with num-simulations)")]
+    max_thinking_time: Option<f64>,
+
+    #[arg(long, default_value_t = 1.4, help = "MCTS exploration constant")]
+    exploration_constant: f64,
+
+    #[arg(long, help = "Random seed for reproducibility")]
+    seed: Option<u64>,
+}
+
 fn main() {
-    let mut rng = WyRand::new(rand::rng().next_u64());
+    let args = Args::parse();
+
+    if args.num_simulations.is_none() && args.max_thinking_time.is_none() {
+        eprintln!("Error: Must specify either --num-simulations or --max-thinking-time");
+        std::process::exit(1);
+    }
+
+    if args.num_simulations.is_some() && args.max_thinking_time.is_some() {
+        eprintln!("Error: Cannot specify both --num-simulations and --max-thinking-time");
+        std::process::exit(1);
+    }
+
+    let seed = args.seed.unwrap_or_else(|| rand::rng().next_u64());
+    let mut rng = WyRand::new(seed);
+    
+    println!("Configuration:");
+    println!("  Target score: {}", args.target_score);
+    println!("  Initial hand size: {}", args.initial_hand_size);
+    println!("  Initial hands: {}", args.initial_hands);
+    println!("  Initial discards: {}", args.initial_discards);
+    println!("  Exploration constant: {}", args.exploration_constant);
+    if let Some(sims) = args.num_simulations {
+        println!("  MCTS simulations: {}", sims);
+    }
+    if let Some(time) = args.max_thinking_time {
+        println!("  Max thinking time: {:.2}s", time);
+    }
+    println!("  Random seed: {}\n", seed);
+
     let deck = CardSet::new_deck();
-    let (hand, deck) = deck.draw_multiple(8, &mut rng).unwrap();
+    let (hand, deck) = deck.draw_multiple(args.initial_hand_size as usize, &mut rng).unwrap();
 
     let mut state = BalatroState {
-        target_score: 1000,
+        target_score: args.target_score,
         score: 0,
-        discards_left: 3,
-        hands_left: 4,
+        discards_left: args.initial_discards,
+        hands_left: args.initial_hands,
         hand,
         deck,
     };
@@ -46,8 +105,14 @@ fn main() {
         }
 
         println!("Current hand: {}", state.hand.iter().join(", "));
-        let mut mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(1.4);
-        let best_move = mcts.best_move(&state, 1 << 20);
+        let mut mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(args.exploration_constant);
+        let best_move = if let Some(num_sims) = args.num_simulations {
+            mcts.best_move(&state, num_sims)
+        } else if let Some(time_secs) = args.max_thinking_time {
+            mcts.best_move_timed(&state, Duration::from_secs_f64(time_secs))
+        } else {
+            unreachable!()
+        };
 
         use game::BalatroMove::*;
 

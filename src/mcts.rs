@@ -3,6 +3,7 @@ use rand::RngCore;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::hash::Hash;
+use std::time::{Duration, Instant};
 use wyrand::WyRand;
 
 pub enum Outcome {
@@ -139,6 +140,11 @@ where
     }
 }
 
+enum SearchLimit {
+    Simulations(usize),
+    Time(Duration),
+}
+
 /// Monte Carlo Tree Search using root parallelization
 pub struct MonteCarloTreeSearch<G: Game> {
     exploration_constant: f64,
@@ -159,22 +165,49 @@ where
 
     /// Run MCTS starting from `state` for `num_simulations` using root parallelization
     pub fn best_move(&mut self, state: &G::State, num_simulations: usize) -> G::Move {
-        let num_threads = rayon::current_num_threads();
-        let sims_per_thread = num_simulations / num_threads;
-        let remainder = num_simulations % num_threads;
+        self.best_move_impl(state, SearchLimit::Simulations(num_simulations))
+    }
 
-        // Run workers in parallel, each building their own tree
-        let workers: Vec<Worker<G>> = (0..num_threads)
-            .into_par_iter()
-            .map(|i| {
-                let mut worker = Worker::new(self.exploration_constant);
-                let sims = sims_per_thread + if i < remainder { 1 } else { 0 };
-                for _ in 0..sims {
-                    worker.simulate(state.clone());
-                }
-                worker
-            })
-            .collect();
+    /// Run MCTS starting from `state` for up to `max_duration` using root parallelization
+    pub fn best_move_timed(&mut self, state: &G::State, max_duration: Duration) -> G::Move {
+        self.best_move_impl(state, SearchLimit::Time(max_duration))
+    }
+
+    fn best_move_impl(&mut self, state: &G::State, limit: SearchLimit) -> G::Move {
+        let num_threads = rayon::current_num_threads();
+        
+        let workers: Vec<Worker<G>> = match limit {
+            SearchLimit::Simulations(num_simulations) => {
+                let sims_per_thread = num_simulations / num_threads;
+                let remainder = num_simulations % num_threads;
+
+                (0..num_threads)
+                    .into_par_iter()
+                    .map(|i| {
+                        let mut worker = Worker::new(self.exploration_constant);
+                        let sims = sims_per_thread + if i < remainder { 1 } else { 0 };
+                        for _ in 0..sims {
+                            worker.simulate(state.clone());
+                        }
+                        worker
+                    })
+                    .collect()
+            }
+            SearchLimit::Time(duration) => {
+                let start = Instant::now();
+                
+                (0..num_threads)
+                    .into_par_iter()
+                    .map(|_| {
+                        let mut worker = Worker::new(self.exploration_constant);
+                        while start.elapsed() < duration {
+                            worker.simulate(state.clone());
+                        }
+                        worker
+                    })
+                    .collect()
+            }
+        };
 
         // Merge statistics from all workers at the root
         self.merged_stats.clear();

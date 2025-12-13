@@ -1,19 +1,7 @@
-use crate::hand_lut;
 use crate::low_level::CardSet;
-use strum::{EnumIter, IntoEnumIterator};
+use strum::IntoEnumIterator;
 
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter)]
-pub enum HandType {
-    StraightFlush,
-    FourOfAKind,
-    FullHouse,
-    Flush,
-    Straight,
-    ThreeOfAKind,
-    TwoPair,
-    Pair,
-    HighCard,
-}
+pub use crate::hand_lut::{self, HandType};
 
 impl HandType {
     pub fn base_chips(&self) -> u32 {
@@ -59,72 +47,73 @@ impl HandType {
             }),
 
             Pair => {
-                let lut = hand_lut::pairs();
                 for set in cards.combinations::<2>() {
-                    if lut.contains(&set.0) {
+                    let ranks: Vec<_> = set.iter().map(|c| c.rank()).collect();
+                    if ranks.len() == 2 && ranks[0] == ranks[1] {
                         return Some(set);
                     }
                 }
                 None
             }
             TwoPair => {
-                let lut = hand_lut::two_pairs();
                 for set in cards.combinations::<4>() {
-                    if lut.contains(&set.0) {
+                    let mut ranks: Vec<_> = set.iter().map(|c| c.rank()).collect();
+                    ranks.sort_unstable();
+                    if ranks.len() == 4 && ranks[0] == ranks[1] && ranks[2] == ranks[3] && ranks[1] != ranks[2] {
                         return Some(set);
                     }
                 }
                 None
             }
             ThreeOfAKind => {
-                let lut = hand_lut::trips();
                 for set in cards.combinations::<3>() {
-                    if lut.contains(&set.0) {
+                    let ranks: Vec<_> = set.iter().map(|c| c.rank()).collect();
+                    if ranks.len() == 3 && ranks[0] == ranks[1] && ranks[1] == ranks[2] {
                         return Some(set);
                     }
                 }
                 None
             }
             Straight => {
-                let lut = hand_lut::straights();
                 for set in cards.combinations::<5>() {
-                    if lut.contains(&set.0) {
+                    let hand_type = hand_lut::lookup_hand_type(set);
+                    if hand_type == HandType::Straight || hand_type == HandType::StraightFlush {
                         return Some(set);
                     }
                 }
                 None
             }
             Flush => {
-                let lut = hand_lut::flushes();
                 for set in cards.combinations::<5>() {
-                    if lut.contains(&set.0) {
+                    let hand_type = hand_lut::lookup_hand_type(set);
+                    if hand_type == HandType::Flush || hand_type == HandType::StraightFlush {
                         return Some(set);
                     }
                 }
                 None
             }
             FullHouse => {
-                let lut = hand_lut::full_houses();
                 for set in cards.combinations::<5>() {
-                    if lut.contains(&set.0) {
+                    let hand_type = hand_lut::lookup_hand_type(set);
+                    if hand_type == HandType::FullHouse {
                         return Some(set);
                     }
                 }
                 None
             }
             FourOfAKind => {
-                let lut = hand_lut::quads();
                 for set in cards.combinations::<4>() {
-                    if lut.contains(&set.0) {
+                    let ranks: Vec<_> = set.iter().map(|c| c.rank()).collect();
+                    if ranks.len() == 4 && ranks.iter().all(|&r| r == ranks[0]) {
                         return Some(set);
                     }
                 }
                 None
             }
             StraightFlush => {
-                let lut = hand_lut::straight_flushes();
                 for set in cards.combinations::<5>() {
-                    if lut.contains(&set.0) {
+                    let hand_type = hand_lut::lookup_hand_type(set);
+                    if hand_type == HandType::StraightFlush {
                         return Some(set);
                     }
                 }

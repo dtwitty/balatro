@@ -36,6 +36,12 @@ pub trait GameState<G: Game>: Hash + Eq + Clone {
 
     /// Returns a downsampled version of the state for use as a tree key.
     fn downsample(&self) -> G::TreeKey;
+
+    /// Returns the best move if it can be determined without MCTS.
+    /// This is useful for terminal decision cases where enumeration is sufficient.
+    fn try_enumerate_best_move(&self) -> Option<G::Move> {
+        None
+    }
 }
 
 pub trait Game: Sized {
@@ -179,6 +185,10 @@ where
     }
 
     fn best_move_impl(&mut self, state: &G::State, limit: SearchLimit) -> G::Move {
+        if let Some(best_move) = state.try_enumerate_best_move() {
+            return best_move;
+        }
+
         let num_threads = rayon::current_num_threads();
         let tree_key = state.downsample();
         

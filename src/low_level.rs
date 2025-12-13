@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 use crate::card::{Card, Rank, Suit};
-use itertools::Itertools;
 use rand::Rng;
 use strum::VariantArray;
 
@@ -93,14 +92,8 @@ impl CardSet {
         Some((drawn, remaining))
     }
 
-    pub fn combinations<const N: usize>(self) -> impl Iterator<Item = CardSet> + Clone {
-        self.iter().array_combinations::<N>().map(|cards| {
-            let mut set = CardSet::empty();
-            for card in cards {
-                set = set.insert(card);
-            }
-            set
-        })
+    pub fn combinations<const N: usize>(self) -> CombinationIterator {
+        CombinationIterator::new(self.0, N)
     }
 
     pub fn hands(self) -> impl Iterator<Item = CardSet> + Clone {
@@ -122,6 +115,91 @@ impl CardSet {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CombinationIterator {
+    positions: [u32; 64],
+    n: usize,
+    k: usize,
+    combination: u64,
+    done: bool,
+}
+
+impl CombinationIterator {
+    fn new(mask: u64, k: usize) -> Self {
+        let n = mask.count_ones() as usize;
+        
+        if k == 0 || k > n {
+            return Self {
+                positions: [0; 64],
+                n,
+                k,
+                combination: 0,
+                done: true,
+            };
+        }
+
+        let mut positions = [0u32; 64];
+        let mut idx = 0;
+        let mut bits = mask;
+        while bits != 0 {
+            let bit_pos = bits.trailing_zeros();
+            positions[idx] = bit_pos;
+            bits &= bits - 1;
+            idx += 1;
+        }
+
+        let combination = (1u64 << k) - 1;
+
+        Self {
+            positions,
+            n,
+            k,
+            combination,
+            done: false,
+        }
+    }
+
+    fn to_cardset(&self) -> CardSet {
+        let mut result = 0u64;
+        let mut comb = self.combination;
+        let mut idx = 0;
+        while comb != 0 {
+            if comb & 1 != 0 {
+                result |= 1u64 << self.positions[idx];
+            }
+            comb >>= 1;
+            idx += 1;
+        }
+        CardSet(result)
+    }
+}
+
+impl Iterator for CombinationIterator {
+    type Item = CardSet;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+
+        let result = self.to_cardset();
+
+        let smallest = self.combination & self.combination.wrapping_neg();
+        let ripple = self.combination.wrapping_add(smallest);
+        let ones = self.combination ^ ripple;
+        let ones = (ones >> 2).wrapping_div(smallest);
+        let next = ripple | ones;
+
+        if next >= (1u64 << self.n) {
+            self.done = true;
+        } else {
+            self.combination = next;
+        }
+
+        Some(result)
+    }
+}
+
 fn index_to_card(index: u32) -> Card {
     let suit = Suit::VARIANTS[index as usize % 4];
     let rank = Rank::VARIANTS[index as usize / 4];
@@ -139,17 +217,52 @@ pub fn select(x: u64, n: u64) -> Option<u32> {
         return None;
     }
 
-    let mut count = 0;
-    for i in 0..64 {
-        if (x & (1 << i)) != 0 {
-            if count == n {
-                return Some(i as u32);
-            }
-            count += 1;
-        }
-    }
+    let mut bits = x;
+    let mut pos = 0u32;
+    let mut target = n;
 
-    None
+    // Binary search through bit positions using branchless selection
+    // Process 32-bit chunks
+    let lower32 = (bits & 0xFFFFFFFF).count_ones() as u64;
+    let use_upper = (target >= lower32) as u64;
+    pos += (use_upper * 32) as u32;
+    bits >>= use_upper * 32;
+    target -= use_upper * lower32;
+
+    // Process 16-bit chunks
+    let lower16 = (bits & 0xFFFF).count_ones() as u64;
+    let use_upper = (target >= lower16) as u64;
+    pos += (use_upper * 16) as u32;
+    bits >>= use_upper * 16;
+    target -= use_upper * lower16;
+
+    // Process 8-bit chunks
+    let lower8 = (bits & 0xFF).count_ones() as u64;
+    let use_upper = (target >= lower8) as u64;
+    pos += (use_upper * 8) as u32;
+    bits >>= use_upper * 8;
+    target -= use_upper * lower8;
+
+    // Process 4-bit chunks
+    let lower4 = (bits & 0xF).count_ones() as u64;
+    let use_upper = (target >= lower4) as u64;
+    pos += (use_upper * 4) as u32;
+    bits >>= use_upper * 4;
+    target -= use_upper * lower4;
+
+    // Process 2-bit chunks
+    let lower2 = (bits & 0x3).count_ones() as u64;
+    let use_upper = (target >= lower2) as u64;
+    pos += (use_upper * 2) as u32;
+    bits >>= use_upper * 2;
+    target -= use_upper * lower2;
+
+    // Process final 2 bits
+    let bit0 = (bits & 0x1) as u64;
+    let use_bit1 = (target >= bit0) as u64;
+    pos += use_bit1 as u32;
+
+    Some(pos)
 }
 
 #[cfg(test)]

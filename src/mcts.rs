@@ -33,11 +33,15 @@ pub trait GameState<G: Game>: Hash + Eq + Clone {
     /// Returns a reward value for terminal states (used for reward shaping).
     /// This is called when outcome() returns Win or Loss.
     fn terminal_reward(&self) -> f64;
+
+    /// Returns a downsampled version of the state for use as a tree key.
+    fn downsample(&self) -> G::TreeKey;
 }
 
 pub trait Game: Sized {
     type Move: GameMove<Self>;
     type State: GameState<Self>;
+    type TreeKey: Hash + Eq + Clone + Send + Sync;
 }
 
 /// The statistics we keep per node
@@ -76,7 +80,7 @@ impl<G: Game> TreeNode<G> {
 
 /// Worker that builds its own independent tree (no thread synchronization needed)
 struct Worker<G: Game> {
-    tree: FxHashMap<G::State, TreeNode<G>>,
+    tree: FxHashMap<G::TreeKey, TreeNode<G>>,
     exploration_constant: f64,
     rng: WyRand,
 }
@@ -101,8 +105,9 @@ where
             _ => return state.terminal_reward(),
         }
 
+        let tree_key = state.downsample();
         let selected_move = {
-            let node = self.tree.entry(state.clone()).or_insert_with(TreeNode::new);
+            let node = self.tree.entry(tree_key.clone()).or_insert_with(TreeNode::new);
             node.visits += 1;
 
             let total_visits = node.visits as f64;
@@ -124,7 +129,7 @@ where
         let next_state = state.apply_move(selected_move.clone(), &mut self.rng);
         let reward = self.simulate(next_state);
 
-        let node = self.tree.get_mut(&state).unwrap();
+        let node = self.tree.get_mut(&tree_key).unwrap();
         let stats = node
             .children
             .entry(selected_move)
@@ -135,8 +140,8 @@ where
         reward
     }
 
-    fn get_root_stats(&self, state: &G::State) -> Option<&FxHashMap<G::Move, NodeStats>> {
-        self.tree.get(state).map(|node| &node.children)
+    fn get_root_stats(&self, tree_key: &G::TreeKey) -> Option<&FxHashMap<G::Move, NodeStats>> {
+        self.tree.get(tree_key).map(|node| &node.children)
     }
 }
 
@@ -175,6 +180,7 @@ where
 
     fn best_move_impl(&mut self, state: &G::State, limit: SearchLimit) -> G::Move {
         let num_threads = rayon::current_num_threads();
+        let tree_key = state.downsample();
         
         let workers: Vec<Worker<G>> = match limit {
             SearchLimit::Simulations(num_simulations) => {
@@ -212,7 +218,7 @@ where
         // Merge statistics from all workers at the root
         self.merged_stats.clear();
         for worker in &workers {
-            if let Some(stats) = worker.get_root_stats(state) {
+            if let Some(stats) = worker.get_root_stats(&tree_key) {
                 for (mv, worker_stats) in stats {
                     let entry = self.merged_stats
                         .entry(mv.clone())

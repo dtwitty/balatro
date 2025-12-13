@@ -113,6 +113,24 @@ impl CardSet {
         let (hand, _) = self.draw_multiple(hand_size, rng)?;
         Some(hand)
     }
+
+    pub fn rank_histogram(self) -> [u8; 13] {
+        let mut histogram = [0u8; 13];
+        for card in self.iter() {
+            let rank_index = card.rank() as usize;
+            histogram[rank_index] += 1;
+        }
+        histogram
+    }
+
+    pub fn suit_histogram(self) -> [u8; 4] {
+        let mut histogram = [0u8; 4];
+        for card in self.iter() {
+            let suit_index = card.suit() as usize;
+            histogram[suit_index] += 1;
+        }
+        histogram
+    }
 }
 
 #[derive(Debug, Clone)]

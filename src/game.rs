@@ -17,6 +17,36 @@ pub struct BalatroState {
     pub deck: CardSet,
 }
 
+#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+pub struct DownsampledState {
+    pub target_score: u16,
+    pub score_bucket: u8,
+    pub discards_left: u8,
+    pub hands_left: u8,
+    pub hand_rank_histogram: [u8; 13],
+    pub hand_suit_histogram: [u8; 4],
+    pub deck_rank_histogram: [u8; 13],
+    pub deck_suit_histogram: [u8; 4],
+}
+
+impl BalatroState {
+    pub fn downsample(&self) -> DownsampledState {
+        let score_ratio = self.score as f64 / self.target_score as f64;
+        let score_bucket = ((score_ratio / 0.2).floor() * 5.0) as u8;
+        
+        DownsampledState {
+            target_score: self.target_score,
+            score_bucket,
+            discards_left: self.discards_left,
+            hands_left: self.hands_left,
+            hand_rank_histogram: self.hand.rank_histogram(),
+            hand_suit_histogram: self.hand.suit_histogram(),
+            deck_rank_histogram: self.deck.rank_histogram(),
+            deck_suit_histogram: self.deck.suit_histogram(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BalatroMove {
     Play(CardSet),
@@ -27,6 +57,7 @@ pub struct Balatro {}
 impl Game for Balatro {
     type State = BalatroState;
     type Move = BalatroMove;
+    type TreeKey = DownsampledState;
 }
 
 impl GameState<Balatro> for BalatroState {
@@ -108,6 +139,10 @@ impl GameState<Balatro> for BalatroState {
             // This will be less than 1.
             reward
         }
+    }
+
+    fn downsample(&self) -> DownsampledState {
+        self.downsample()
     }
 }
 

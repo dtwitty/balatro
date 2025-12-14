@@ -148,14 +148,6 @@ impl GameState<Balatro> for BalatroState {
     fn try_enumerate_best_move(&self) -> Option<BalatroMove> {
         let moves: Vec<_> = self.legal_moves().collect();
         
-        for mv in &moves {
-            if let BalatroMove::Play(hand) = mv {
-                if self.score.saturating_add(score_hand(*hand)) >= self.target_score {
-                    return Some(*mv);
-                }
-            }
-        }
-
         if self.hands_left == 1 && self.discards_left == 0 {
             moves.into_iter()
                 .max_by_key(|mv| {

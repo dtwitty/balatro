@@ -126,7 +126,11 @@ where
                         .map(|s| (s.visits as f64, s.total_reward))
                         .unwrap_or((1.0, 0.0));
                     let visits = visits.max(1.0);
-                    let avg_reward = total_reward / visits;
+                    let mut avg_reward = total_reward / visits;
+                    if visits == 1.0 {
+                        // Encourage exploration of unvisited nodes
+                        avg_reward += 1000000.0;
+                    }
                     OrderedFloat(avg_reward + (exploration * ln_total / visits).sqrt())
                 })
                 .unwrap()

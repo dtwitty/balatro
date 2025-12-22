@@ -63,7 +63,10 @@ struct NodeStats {
 
 impl NodeStats {
     fn new() -> Self {
-        Self { visits: 0, total_reward: 0.0 }
+        Self {
+            visits: 0,
+            total_reward: 0.0,
+        }
     }
 }
 
@@ -113,16 +116,22 @@ where
 
         let tree_key = state.downsample();
         let selected_move = {
-            let node = self.tree.entry(tree_key.clone()).or_insert_with(TreeNode::new);
+            let node = self
+                .tree
+                .entry(tree_key.clone())
+                .or_insert_with(TreeNode::new);
             node.visits += 1;
 
             let total_visits = node.visits as f64;
             let ln_total = total_visits.ln();
             let exploration = self.exploration_constant;
-            
-            state.legal_moves()
+
+            state
+                .legal_moves()
                 .max_by_key(|m| {
-                    let (visits, total_reward) = node.children.get(m)
+                    let (visits, total_reward) = node
+                        .children
+                        .get(m)
                         .map(|s| (s.visits as f64, s.total_reward))
                         .unwrap_or((1.0, 0.0));
                     let visits = visits.max(1.0);
@@ -195,7 +204,7 @@ where
 
         let num_threads = rayon::current_num_threads();
         let tree_key = state.downsample();
-        
+
         let workers: Vec<Worker<G>> = match limit {
             SearchLimit::Simulations(num_simulations) => {
                 let sims_per_thread = num_simulations / num_threads;
@@ -215,7 +224,7 @@ where
             }
             SearchLimit::Time(duration) => {
                 let start = Instant::now();
-                
+
                 (0..num_threads)
                     .into_par_iter()
                     .map(|_| {
@@ -234,7 +243,8 @@ where
         for worker in &workers {
             if let Some(stats) = worker.get_root_stats(&tree_key) {
                 for (mv, worker_stats) in stats {
-                    let entry = self.merged_stats
+                    let entry = self
+                        .merged_stats
                         .entry(mv.clone())
                         .or_insert_with(NodeStats::new);
                     entry.visits += worker_stats.visits;

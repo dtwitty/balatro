@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
+use crate::hand_lut;
 use crate::low_level::CardSet;
 use crate::mcts::{Game, GameMove, GameState, Outcome};
-use crate::hand_lut;
 use wyrand::WyRand;
 
 const TRIALS_PER_ACTION: usize = 10;
@@ -32,7 +32,7 @@ impl BalatroState {
     pub fn downsample(&self) -> DownsampledState {
         let remaining = self.target_score.saturating_sub(self.score);
         let remaining_score = ((remaining + 25) / 50) * 50;
-        
+
         DownsampledState {
             remaining_score,
             discards_left: self.discards_left,
@@ -121,7 +121,7 @@ impl GameState<Balatro> for BalatroState {
 
     fn terminal_reward(&self) -> f64 {
         let score_ratio = self.score as f64 / self.target_score as f64;
-        let reward = score_ratio * score_ratio;
+        let reward = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
 
         if score_ratio >= 1.0 {
             // This will be at least 1.
@@ -145,16 +145,15 @@ impl GameState<Balatro> for BalatroState {
 
     fn try_enumerate_best_move(&self) -> Option<BalatroMove> {
         let moves: Vec<_> = self.legal_moves().collect();
-        
+
         if self.hands_left == 1 && self.discards_left == 0 {
-            moves.into_iter()
-                .max_by_key(|mv| {
-                    if let BalatroMove::Play(hand) = mv {
-                        score_hand(*hand)
-                    } else {
-                        0
-                    }
-                })
+            moves.into_iter().max_by_key(|mv| {
+                if let BalatroMove::Play(hand) = mv {
+                    score_hand(*hand)
+                } else {
+                    0
+                }
+            })
         } else {
             None
         }
@@ -251,7 +250,12 @@ mod tests {
 
     #[test]
     fn test_score_two_pair_small() {
-        let hand = cs(&[(Spades, Two), (Hearts, Two), (Clubs, Three), (Diamonds, Three)]);
+        let hand = cs(&[
+            (Spades, Two),
+            (Hearts, Two),
+            (Clubs, Three),
+            (Diamonds, Three),
+        ]);
         let score = score_hand(hand);
         assert_eq!(score, 60);
     }
@@ -271,7 +275,12 @@ mod tests {
 
     #[test]
     fn test_score_two_pair_high() {
-        let hand = cs(&[(Spades, Queen), (Hearts, Queen), (Clubs, King), (Diamonds, King)]);
+        let hand = cs(&[
+            (Spades, Queen),
+            (Hearts, Queen),
+            (Clubs, King),
+            (Diamonds, King),
+        ]);
         let score = score_hand(hand);
         assert_eq!(score, 120);
     }
@@ -459,12 +468,7 @@ mod tests {
 
     #[test]
     fn test_score_four_of_kind_aces() {
-        let hand = cs(&[
-            (Spades, Ace),
-            (Hearts, Ace),
-            (Clubs, Ace),
-            (Diamonds, Ace),
-        ]);
+        let hand = cs(&[(Spades, Ace), (Hearts, Ace), (Clubs, Ace), (Diamonds, Ace)]);
         let score = score_hand(hand);
         assert_eq!(score, 728);
     }

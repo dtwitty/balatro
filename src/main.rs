@@ -1,6 +1,7 @@
 use crate::game::BalatroState;
 use crate::low_level::CardSet;
 use crate::mcts::GameState;
+use crate::mcts::Outcome::Undecided;
 use crate::played_hand::HandType;
 use clap::Parser;
 use itertools::Itertools;
@@ -14,12 +15,13 @@ pub mod hand_lut;
 mod low_level;
 mod mcts;
 mod played_hand;
+mod rl;
 
 #[derive(Parser, Debug)]
 #[command(name = "balatro")]
 #[command(about = "Monte Carlo Tree Search AI for Balatro", long_about = None)]
 struct Args {
-    #[arg(long, default_value_t = 1000, help = "Target score to win")]
+    #[arg(long, default_value_t = 300, help = "Target score to win")]
     target_score: u16,
 
     #[arg(long, default_value_t = 8, help = "Initial number of cards in hand")]
@@ -30,52 +32,24 @@ struct Args {
 
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
-
-    #[arg(long, help = "Number of MCTS simulations per move (conflicts with max-thinking-time)")]
-    num_simulations: Option<usize>,
-
-    #[arg(long, help = "Max thinking time in seconds per move (conflicts with num-simulations)")]
-    max_thinking_time: Option<f64>,
-
-    #[arg(long, default_value_t = 1.0, help = "MCTS exploration constant")]
-    exploration_constant: f64,
-
-    #[arg(long, help = "Random seed for reproducibility")]
-    seed: Option<u64>,
 }
+
+type MyBackend = burn::backend::Autodiff<burn::backend::NdArray>;
 
 fn main() {
     let args = Args::parse();
 
-    if args.num_simulations.is_none() && args.max_thinking_time.is_none() {
-        eprintln!("Error: Must specify either --num-simulations or --max-thinking-time");
-        std::process::exit(1);
-    }
-
-    if args.num_simulations.is_some() && args.max_thinking_time.is_some() {
-        eprintln!("Error: Cannot specify both --num-simulations and --max-thinking-time");
-        std::process::exit(1);
-    }
-
-    let seed = args.seed.unwrap_or_else(|| rand::rng().next_u64());
+    let seed = rand::rng().next_u64();
     let mut rng = WyRand::new(seed);
-    
-    println!("Configuration:");
-    println!("  Target score: {}", args.target_score);
-    println!("  Initial hand size: {}", args.initial_hand_size);
-    println!("  Initial hands: {}", args.initial_hands);
-    println!("  Initial discards: {}", args.initial_discards);
-    println!("  Exploration constant: {}", args.exploration_constant);
-    if let Some(sims) = args.num_simulations {
-        println!("  MCTS simulations: {}", sims);
-    }
-    if let Some(time) = args.max_thinking_time {
-        println!("  Max thinking time: {:.2}s", time);
-    }
-    println!("  Random seed: {}\n", seed);
+
+    let model_config = rl::ModelConfig { hidden_size: 128 };
+    let device = MyBackend::Device::default();
+    let model = model_config.init::<MyBackend>(&device);
 
     let deck = CardSet::new_deck();
-    let (hand, deck) = deck.draw_multiple(args.initial_hand_size as usize, &mut rng).unwrap();
+    let (hand, deck) = deck
+        .draw_multiple(args.initial_hand_size as usize, &mut rng)
+        .unwrap();
 
     let mut state = BalatroState {
         target_score: args.target_score,
@@ -85,69 +59,23 @@ fn main() {
         hand,
         deck,
     };
+}
 
+fn play_game<B: burn::Backend>(
+    mut state: BalatroState,
+    model: &rl::Model<B>,
+    device: &B::Device,
+    rng: &mut impl RngCore,
+) -> f64 {
     loop {
-        use mcts::Outcome::*;
-        println!(
-            "\nTarget: {}, Score: {}, hands left: {}, discards left: {}",
-            state.target_score, state.score, state.hands_left, state.discards_left
-        );
-        match state.outcome() {
-            Win => {
-                println!("You win!");
-                return;
-            }
-            Loss => {
-                println!("You lose!");
-                break;
-            }
-            Undecided => {}
+        if state.outcome() != Undecided {
+            return state.terminal_reward();
         }
 
-        println!("Current hand: {}", state.hand.iter().join(", "));
-        let mut mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(args.exploration_constant);
-        let best_move = if let Some(num_sims) = args.num_simulations {
-            mcts.best_move(&state, num_sims)
-        } else if let Some(time_secs) = args.max_thinking_time {
-            mcts.best_move_timed(&state, Duration::from_secs_f64(time_secs))
-        } else {
-            unreachable!()
-        };
-
-        use game::BalatroMove::*;
-
-        let print_prob = || {
-            if let Some(value) = mcts.estimated_value(&state, &best_move) {
-                println!(
-                    "Estimated value after this move: {:.2}%",
-                    value * 100.0
-                );
-            } else {
-                println!("Unknown estimated value for playing this move");
-            }
-        };
-
-        match &best_move {
-            Play(hand) => {
-                println!("AI chooses to play hand: {}", hand.iter().join(", "));
-                let ht = HandType::classify_hand(*hand);
-                let hand_score = game::score_hand(*hand);
-                let base_chips = ht.base_chips() as u16;
-                let mult = ht.base_mult() as u16;
-                let bonus = hand_score / mult - base_chips;
-                println!(
-                    "This is a {:?} worth {} points: ({} + {}) * {} ",
-                    ht, hand_score, base_chips, bonus, mult
-                );
-                print_prob();
-                state = state.apply_move(best_move, &mut rng);
-            }
-
-            Discard(hand) => {
-                println!("AI chooses to discard hand: {}", hand.iter().join(", "));
-                print_prob();
-                state = state.apply_move(best_move, &mut rng);
-            }
+        for m in state.legal_moves() {
+            todo!()
         }
+
+        let state = state.apply_move(best_action);
     }
 }

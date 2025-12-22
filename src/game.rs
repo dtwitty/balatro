@@ -19,8 +19,7 @@ pub struct BalatroState {
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct DownsampledState {
-    pub target_score: u16,
-    pub score_bucket: u8,
+    pub remaining_score: u16,
     pub discards_left: u8,
     pub hands_left: u8,
     pub hand_rank_histogram: [u8; 13],
@@ -31,12 +30,11 @@ pub struct DownsampledState {
 
 impl BalatroState {
     pub fn downsample(&self) -> DownsampledState {
-        let score_ratio = self.score as f64 / self.target_score as f64;
-        let score_bucket = ((score_ratio / 0.2).floor() * 5.0) as u8;
+        let remaining = self.target_score.saturating_sub(self.score);
+        let remaining_score = ((remaining + 25) / 50) * 50;
         
         DownsampledState {
-            target_score: self.target_score,
-            score_bucket,
+            remaining_score,
             discards_left: self.discards_left,
             hands_left: self.hands_left,
             hand_rank_histogram: self.hand.rank_histogram(),

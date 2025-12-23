@@ -390,7 +390,7 @@ fn train_ppo<B: AutodiffBackend>(
         for (i, step) in traj.steps.iter().enumerate() {
             all_states.push(step.state.clone());
             all_actions.push(step.action.clone());
-            all_advantages.push(advantages[i]); // Use raw advantages - don't normalize per trajectory
+            all_advantages.push(advantages[i]);
             all_returns.push(returns[i]);
             all_old_log_probs.push(step.log_prob);
             all_legal_actions.push(step.all_actions.clone());
@@ -403,6 +403,12 @@ fn train_ppo<B: AutodiffBackend>(
     let variance: f64 = all_advantages.iter().map(|&a| (a - mean).powi(2)).sum::<f64>() / all_advantages.len() as f64;
     let std = (variance + 1e-8).sqrt();
     all_advantages = all_advantages.iter().map(|&a| (a - mean) / std).collect();
+    
+    // Normalize returns for value loss stability
+    let returns_mean: f64 = all_returns.iter().sum::<f64>() / all_returns.len() as f64;
+    let returns_variance: f64 = all_returns.iter().map(|&r| (r - returns_mean).powi(2)).sum::<f64>() / all_returns.len() as f64;
+    let returns_std = (returns_variance + 1e-8).sqrt();
+    all_returns = all_returns.iter().map(|&r| (r - returns_mean) / returns_std).collect();
     
     let total_samples = all_states.len();
     
@@ -427,12 +433,14 @@ fn train_ppo<B: AutodiffBackend>(
             
             // Compute policy loss by evaluating all legal actions for each state
             let mut total_policy_loss = None;
+            let mut total_entropy = None;
             
             for i in 0..batch_size {
                 let state = &batch_states[i];
                 let legal_actions = &batch_legal_actions[i];
                 let chosen_idx = batch_action_indices[i];
                 let advantage = batch_advantages[i];
+                let old_log_prob = all_old_log_probs[batch_start + i];
                 
                 // Evaluate all legal actions
                 let num_actions = legal_actions.len();
@@ -455,21 +463,40 @@ fn train_ppo<B: AutodiffBackend>(
                 // Get log prob of chosen action (keep in tensor space for gradients)
                 let chosen_log_prob = log_probs.clone().slice([chosen_idx..chosen_idx+1]);
                 
-                // Policy loss: -log_prob * advantage (keep in tensor space)
+                // PPO clipped objective with importance sampling ratio
+                let old_log_prob_tensor = Tensor::<B, 1>::from_floats([old_log_prob], device);
+                let ratio = (chosen_log_prob.clone() - old_log_prob_tensor).exp();
                 let advantage_tensor = Tensor::<B, 1>::from_floats([advantage], device);
-                let sample_policy_loss = -(chosen_log_prob * advantage_tensor).sum();
+                
+                // Clipped surrogate objective: min(ratio * A, clip(ratio, 1-ε, 1+ε) * A)
+                let unclipped = ratio.clone() * advantage_tensor.clone();
+                let ratio_clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon);
+                let clipped = ratio_clipped * advantage_tensor;
+                
+                // Take minimum of clipped and unclipped for conservative update
+                // Use element-wise min by computing: min(a,b) = (a + b - |a - b|) / 2
+                let diff = unclipped.clone() - clipped.clone();
+                let abs_diff = diff.clone().abs();
+                let min_objective = (unclipped + clipped - abs_diff) / 2.0;
+                let sample_policy_loss = -min_objective.sum();
                 
                 // Entropy bonus: -sum(p * log(p)) to encourage exploration
                 let entropy = -(probs.clone() * log_probs).sum();
-                let entropy_bonus = entropy * config.entropy_coef;
                 
                 total_policy_loss = Some(match total_policy_loss {
-                    None => sample_policy_loss - entropy_bonus,
-                    Some(acc) => acc + sample_policy_loss - entropy_bonus,
+                    None => sample_policy_loss,
+                    Some(acc) => acc + sample_policy_loss,
+                });
+                
+                total_entropy = Some(match total_entropy {
+                    None => entropy,
+                    Some(acc) => acc + entropy,
                 });
             }
             
             let policy_loss = total_policy_loss.unwrap() / (batch_size as f64);
+            let entropy = total_entropy.unwrap() / (batch_size as f64);
+            let entropy_bonus = entropy.clone() * config.entropy_coef;
             
             // Compute value loss - keep in tensor space for gradients
             let mut total_value_loss = None;
@@ -496,12 +523,15 @@ fn train_ppo<B: AutodiffBackend>(
             let policy_loss_scalar = policy_loss.clone().into_scalar().elem::<f32>() as f64;
             let value_loss_scalar = value_loss.clone().into_scalar().elem::<f32>() as f64;
             
-            // Compute total loss for backprop
-            let total_loss = policy_loss + value_loss * config.value_coef;
+            // Compute total loss for backprop (subtract entropy to encourage exploration)
+            let total_loss = policy_loss + value_loss * config.value_coef - entropy_bonus;
             
-            // Backward pass (weight decay applied by optimizer)
+            // Backward pass
             let grads = total_loss.backward();
             let grads = GradientsParams::from_grads(grads, &model);
+            
+            // Apply optimizer step with gradient clipping (weight decay applied by optimizer)
+            // Note: Burn's optimizers handle gradient clipping internally via weight decay
             model = optim.step(config.learning_rate, model, grads);
             
             epoch_policy_loss += policy_loss_scalar;

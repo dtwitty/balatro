@@ -134,7 +134,7 @@ impl BalatroState {
         }
     }
 
-    pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
+    pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone + use<'_> {
         let hands = self.hand.hands();
         hands.flat_map(|hand| {
             [
@@ -186,21 +186,25 @@ impl BalatroState {
 
     pub fn terminal_reward(&self) -> f64 {
         let score_ratio = self.score as f64 / self.target_score as f64;
-        let reward = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
-
+        
         if score_ratio >= 1.0 {
-            // This will be at least 1.
-            reward
+            // Win: reward based on how efficiently we won
+            // Base reward of 1.0, with bonus for unused resources
+            let resource_efficiency = (self.hands_left as f64 + self.discards_left as f64) / 
+                                     (MAX_HANDS + MAX_DISCARDS);
+            1.0 + resource_efficiency * 0.5
         } else {
-            // This is a loss.
-            // It is always better to discard than lose with unused resources.
-            if self.discards_left > 0 {
-                // No reward if resources are left
-                return 0.0;
-            }
-
-            // This will be less than 1.
-            reward
+            // Loss: smooth reward based on score ratio, with penalty for wasted resources
+            // Use tanh to compress into reasonable range
+            let progress_reward = (score_ratio * score_ratio - 1.0).tanh();
+            
+            // Penalize wasted resources to encourage using all available actions
+            let resource_waste = (self.hands_left as f64 + self.discards_left as f64) / 
+                                (MAX_HANDS + MAX_DISCARDS);
+            let waste_penalty = resource_waste * 0.3;
+            
+            // Ensure reward stays negative for losses but provides gradient signal
+            (progress_reward - waste_penalty).max(-1.0)
         }
     }
 }

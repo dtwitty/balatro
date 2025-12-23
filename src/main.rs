@@ -1,7 +1,7 @@
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::low_level::CardSet;
 use burn::prelude::*;
-use burn::tensor::Tensor;
+use burn::tensor::{Tensor, TensorData};
 use burn::tensor::backend::AutodiffBackend;
 use burn::optim::{AdamConfig, GradientsParams, Optimizer};
 use clap::Parser;
@@ -181,15 +181,18 @@ fn collect_trajectory<B: Backend>(
         let value = model.forward_value(state_tensor);
         let value_estimate = value.into_scalar().elem::<f32>() as f64;
         
-        // Convert scores to probabilities using softmax
+        // Use softmax to get proper probabilities
         let max_score = action_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let exp_scores: Vec<f64> = action_scores.iter().map(|&s| (s - max_score).exp()).collect();
         let sum_exp: f64 = exp_scores.iter().sum();
         let probs: Vec<f64> = exp_scores.iter().map(|&e| e / sum_exp).collect();
         
-        // Sample action from probability distribution
+        // Sample from distribution
         let action_idx = sample_from_distribution(&probs, rng);
         let chosen_action = legal_moves[action_idx];
+        
+        // Store BOTH raw score and log prob for proper gradient computation
+        let raw_score = action_scores[action_idx];
         let log_prob = probs[action_idx].ln();
         
         // Record step
@@ -199,6 +202,8 @@ fn collect_trajectory<B: Backend>(
             reward: 0.0,
             value: value_estimate,
             log_prob,
+            all_actions: action_encodings,
+            action_index: action_idx,
         });
         
         // Apply action
@@ -238,6 +243,9 @@ fn train_ppo<B: AutodiffBackend>(
     let mut all_returns = Vec::new();
     let mut all_old_log_probs = Vec::new();
     
+    let mut all_legal_actions = Vec::new();
+    let mut all_action_indices = Vec::new();
+    
     for traj in trajectories {
         let advantages = rl::compute_gae(traj, config.gamma, config.lambda);
         let returns = rl::compute_returns(traj, config.gamma);
@@ -254,6 +262,8 @@ fn train_ppo<B: AutodiffBackend>(
             all_advantages.push(normalized_advantages[i]);
             all_returns.push(returns[i]);
             all_old_log_probs.push(step.log_prob);
+            all_legal_actions.push(step.all_actions.clone());
+            all_action_indices.push(step.action_index);
         }
     }
     
@@ -273,49 +283,90 @@ fn train_ppo<B: AutodiffBackend>(
             let batch_size = batch_end - batch_start;
             
             let batch_states: Vec<Vec<f64>> = all_states[batch_start..batch_end].to_vec();
-            let batch_actions: Vec<Vec<f64>> = all_actions[batch_start..batch_end].to_vec();
             let batch_advantages: Vec<f64> = all_advantages[batch_start..batch_end].to_vec();
             let batch_returns: Vec<f64> = all_returns[batch_start..batch_end].to_vec();
-            let batch_old_log_probs: Vec<f64> = all_old_log_probs[batch_start..batch_end].to_vec();
+            let batch_legal_actions: Vec<Vec<Vec<f64>>> = all_legal_actions[batch_start..batch_end].to_vec();
+            let batch_action_indices: Vec<usize> = all_action_indices[batch_start..batch_end].to_vec();
             
-            // Convert to tensors
-            let states_data: Vec<f64> = batch_states.iter().flatten().copied().collect();
-            let actions_data: Vec<f64> = batch_actions.iter().flatten().copied().collect();
-            
-            let states_tensor = Tensor::<B, 1>::from_floats(states_data.as_slice(), device).reshape([batch_size, rl::STATE_SIZE]);
-            let actions_tensor = Tensor::<B, 1>::from_floats(actions_data.as_slice(), device).reshape([batch_size, rl::ACTION_SIZE]);
             let advantages_tensor = Tensor::<B, 1>::from_floats(batch_advantages.as_slice(), device);
             let returns_tensor = Tensor::<B, 1>::from_floats(batch_returns.as_slice(), device);
-            let old_log_probs_tensor = Tensor::<B, 1>::from_floats(batch_old_log_probs.as_slice(), device);
             
-            // Forward pass
-            let action_scores = model.forward_policy(states_tensor.clone(), actions_tensor);
-            let values = model.forward_value(states_tensor);
+            // Compute policy loss by evaluating all legal actions for each state
+            let mut total_policy_loss = None;
             
-            // Compute policy loss (PPO clipped objective)
-            let log_probs = action_scores.flatten::<1>(0, 1);
-            let ratio = (log_probs.clone() - old_log_probs_tensor.clone()).exp();
+            for i in 0..batch_size {
+                let state = &batch_states[i];
+                let legal_actions = &batch_legal_actions[i];
+                let chosen_idx = batch_action_indices[i];
+                let advantage = batch_advantages[i];
+                
+                // Evaluate all legal actions
+                let num_actions = legal_actions.len();
+                let states_data: Vec<f64> = state.iter().copied().cycle().take(num_actions * rl::STATE_SIZE).collect();
+                let actions_data: Vec<f64> = legal_actions.iter().flatten().copied().collect();
+                
+                let states_tensor = Tensor::<B, 1>::from_floats(states_data.as_slice(), device).reshape([num_actions, rl::STATE_SIZE]);
+                let actions_tensor = Tensor::<B, 1>::from_floats(actions_data.as_slice(), device).reshape([num_actions, rl::ACTION_SIZE]);
+                
+                let scores = model.forward_policy(states_tensor, actions_tensor);
+                let scores_flat = scores.flatten::<1>(0, 1);
+                
+                // Compute log probability using softmax
+                let max_score = scores_flat.clone().max();
+                let exp_scores = (scores_flat.clone() - max_score.clone()).exp();
+                let sum_exp = exp_scores.clone().sum();
+                let log_probs = scores_flat - max_score - sum_exp.log();
+                
+                // Get log prob of chosen action (keep in tensor space for gradients)
+                let chosen_log_prob = log_probs.clone().slice([chosen_idx..chosen_idx+1]);
+                
+                // Policy loss: -log_prob * advantage (keep in tensor space)
+                let advantage_tensor = Tensor::<B, 1>::from_floats([advantage], device);
+                let sample_policy_loss = -(chosen_log_prob * advantage_tensor).sum();
+                
+                total_policy_loss = Some(match total_policy_loss {
+                    None => sample_policy_loss,
+                    Some(acc) => acc + sample_policy_loss,
+                });
+            }
             
-            let surr1 = ratio.clone() * advantages_tensor.clone();
-            let ratio_clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon);
-            let surr2 = ratio_clipped * advantages_tensor;
+            let policy_loss = total_policy_loss.unwrap() / (batch_size as f64);
             
-            let policy_loss = -surr1.min_pair(surr2).mean();
+            // Compute value loss - keep in tensor space for gradients
+            let mut total_value_loss = None;
+            for i in 0..batch_size {
+                let state = &batch_states[i];
+                let return_val = batch_returns[i];
+                
+                let state_data: Vec<f64> = state.iter().copied().collect();
+                let state_tensor = Tensor::<B, 1>::from_floats(state_data.as_slice(), device).reshape([1, rl::STATE_SIZE]);
+                let value_pred = model.forward_value(state_tensor).flatten::<1>(0, 1);
+                
+                // Compute error in tensor space
+                let return_tensor = Tensor::<B, 1>::from_floats([return_val], device);
+                let error = (value_pred - return_tensor).powf_scalar(2.0).sum();
+                
+                total_value_loss = Some(match total_value_loss {
+                    None => error,
+                    Some(acc) => acc + error,
+                });
+            }
+            let value_loss = total_value_loss.unwrap() / (batch_size as f64);
             
-            // Compute value loss
-            let values_flat = values.flatten::<1>(0, 1);
-            let value_loss = (values_flat - returns_tensor).powf_scalar(2.0).mean();
+            // Extract scalars for logging
+            let policy_loss_scalar = policy_loss.clone().into_scalar().elem::<f32>() as f64;
+            let value_loss_scalar = value_loss.clone().into_scalar().elem::<f32>() as f64;
             
-            // Total loss
-            let total_loss = policy_loss.clone() + value_loss.clone() * config.value_coef;
+            // Compute total loss for backprop
+            let total_loss = policy_loss + value_loss * config.value_coef;
             
             // Backward pass
             let grads = total_loss.backward();
             let grads = GradientsParams::from_grads(grads, &model);
             model = optim.step(config.learning_rate, model, grads);
             
-            epoch_policy_loss += policy_loss.into_scalar().elem::<f32>() as f64;
-            epoch_value_loss += value_loss.into_scalar().elem::<f32>() as f64;
+            epoch_policy_loss += policy_loss_scalar;
+            epoch_value_loss += value_loss_scalar;
             num_batches += 1;
             
             if num_batches % 5 == 0 {

@@ -92,6 +92,8 @@ pub struct Step {
     pub reward: f64,
     pub value: f64,
     pub log_prob: f64,
+    pub all_actions: Vec<Vec<f64>>, // All legal action encodings for recomputing probabilities
+    pub action_index: usize, // Which action was chosen
 }
 
 /// A complete game trajectory

@@ -173,8 +173,8 @@ fn collect_trajectory<B: Backend>(
         let actions_tensor = Tensor::<B, 1>::from_floats(actions_data.as_slice(), device).reshape([num_actions, rl::ACTION_SIZE]);
         
         let scores = model.forward_policy(states_tensor, actions_tensor);
-        let scores_data = scores.squeeze::<1>().into_data();
-        let action_scores: Vec<f64> = scores_data.to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect();
+        let scores_flat = scores.flatten::<1>(0, 1);
+        let action_scores: Vec<f64> = scores_flat.into_data().to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect();
         
         // Get value estimate for current state
         let state_tensor = Tensor::<B, 1>::from_floats(state_encoding.as_slice(), device).reshape([1, rl::STATE_SIZE]);
@@ -293,8 +293,7 @@ fn train_ppo<B: AutodiffBackend>(
             let values = model.forward_value(states_tensor);
             
             // Compute policy loss (PPO clipped objective)
-            let action_scores_squeezed = action_scores.squeeze::<1>();
-            let log_probs = action_scores_squeezed.clone();
+            let log_probs = action_scores.flatten::<1>(0, 1);
             let ratio = (log_probs.clone() - old_log_probs_tensor.clone()).exp();
             
             let surr1 = ratio.clone() * advantages_tensor.clone();
@@ -304,8 +303,8 @@ fn train_ppo<B: AutodiffBackend>(
             let policy_loss = -surr1.min_pair(surr2).mean();
             
             // Compute value loss
-            let values_squeezed = values.squeeze::<1>();
-            let value_loss = (values_squeezed - returns_tensor).powf_scalar(2.0).mean();
+            let values_flat = values.flatten::<1>(0, 1);
+            let value_loss = (values_flat - returns_tensor).powf_scalar(2.0).mean();
             
             // Total loss
             let total_loss = policy_loss.clone() + value_loss.clone() * config.value_coef;

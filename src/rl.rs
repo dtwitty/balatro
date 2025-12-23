@@ -178,7 +178,6 @@ pub struct PPOConfig {
     pub value_coef: f64,
     pub entropy_coef: f64,
     pub clip_epsilon: f64,
-    pub max_grad_norm: f64,
     pub epochs: usize,
     pub batch_size: usize,
     pub weight_decay: f64,
@@ -187,15 +186,14 @@ pub struct PPOConfig {
 impl Default for PPOConfig {
     fn default() -> Self {
         Self {
-            learning_rate: 3e-4,
+            learning_rate: 1e-3,
             gamma: 0.99,
             lambda: 0.95,
             value_coef: 0.5,
             entropy_coef: 0.01,
             clip_epsilon: 0.2,
-            max_grad_norm: 0.5,
-            epochs: 1,
-            batch_size: 32,
+            epochs: 4,
+            batch_size: 8,
             weight_decay: 1e-4,
         }
     }

@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::low_level::{CardSet, SuitPermutation};
 use burn::prelude::*;
@@ -31,7 +33,7 @@ struct Args {
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
 
-    #[arg(long, default_value_t = 512, help = "Number of games to collect per training iteration")]
+    #[arg(long, default_value_t = 128, help = "Number of games to collect per training iteration")]
     games_per_iteration: usize,
     
     #[arg(long, default_value_t = 100, help = "Starting target score for curriculum")]
@@ -51,31 +53,53 @@ struct Args {
 
     #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
     iterations: usize,
+    
+    // Model & Training Hyperparameters
+    #[arg(long, default_value_t = 64, help = "Model hidden layer size")]
+    hidden_size: usize,
+    
+    #[arg(long, default_value_t = 1e-3, help = "Learning rate for optimizer")]
+    learning_rate: f64,
+    
+    #[arg(long, default_value_t = 4, help = "Number of training epochs per iteration")]
+    epochs: usize,
+    
+    #[arg(long, default_value_t = 8, help = "Training batch size")]
+    batch_size: usize,
 }
 
-type MyBackend = burn::backend::Autodiff<burn::backend::NdArray>;
+type MyBackend = burn::backend::Autodiff<burn::backend::Wgpu>;
 
 fn main() {
     let args = Args::parse();
 
     let seed = rand::rng().next_u64();
     println!("Using seed: {}", seed);
+    
+    // Print configuration
+    println!("\n=== Configuration ===");
+    println!("Model: hidden_size={}", args.hidden_size);
+    println!("Training: lr={}, epochs={}, batch_size={}", args.learning_rate, args.epochs, args.batch_size);
+    println!("Data: games_per_iteration={} ({}x augmented)", args.games_per_iteration, args.games_per_iteration * 24);
+    println!("Curriculum: {} -> {} (step: {}, threshold: {:.1}%)", 
+        args.curriculum_start, args.curriculum_end, args.curriculum_step, args.curriculum_threshold * 100.0);
+    println!("====================\n");
 
-    let model_config = rl::ModelConfig { hidden_size: 128 };
+    let model_config = rl::ModelConfig { hidden_size: args.hidden_size };
     let device = <MyBackend as Backend>::Device::default();
     let mut model = model_config.init::<MyBackend>(&device);
     
-    let ppo_config = rl::PPOConfig::default();
+    let ppo_config = rl::PPOConfig {
+        learning_rate: args.learning_rate,
+        epochs: args.epochs,
+        batch_size: args.batch_size,
+        ..rl::PPOConfig::default()
+    };
     let mut optim = AdamConfig::new()
         .with_weight_decay(Some(burn::optim::decay::WeightDecayConfig::new(ppo_config.weight_decay as f32)))
         .init();
     
     println!("Starting PPO training with curriculum learning...");
-    println!("Curriculum: {} -> {} (step {}), Threshold: {:.1}%", 
-        args.curriculum_start, args.curriculum_end, args.curriculum_step, args.curriculum_threshold * 100.0);
-    println!("Initial hands: {}, Initial discards: {}", args.initial_hands, args.initial_discards);
-    println!("Games per iteration: {}, Total iterations: {}", 
-        args.games_per_iteration, args.iterations);
     
     // Curriculum state
     let mut current_target = args.curriculum_start;
@@ -418,7 +442,9 @@ fn train_ppo<B: AutodiffBackend>(
         let mut epoch_value_loss = 0.0;
         let mut num_batches = 0;
         
-        print!("  Epoch {}/{}: ", epoch + 1, config.epochs);
+        let total_batches = (total_samples + config.batch_size - 1) / config.batch_size;
+        print!("  Epoch {}/{} ({} batches): ", epoch + 1, config.epochs, total_batches);
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
         
         // Mini-batch training
         for batch_start in (0..total_samples).step_by(config.batch_size) {
@@ -538,8 +564,11 @@ fn train_ppo<B: AutodiffBackend>(
             epoch_value_loss += value_loss_scalar;
             num_batches += 1;
             
-            if num_batches % 5 == 0 {
+            // Print progress every 25% of batches
+            let total_batches = (total_samples + config.batch_size - 1) / config.batch_size;
+            if num_batches % (total_batches / 4).max(1) == 0 {
                 print!(".");
+                std::io::Write::flush(&mut std::io::stdout()).unwrap();
             }
         }
         

@@ -3,8 +3,8 @@ use burn::prelude::{Backend, Config, Module};
 const DECK_SIZE: usize = 52;
 // State: Deck cards + Hand cards + (score, hands left, discards left).
 pub const STATE_SIZE: usize = DECK_SIZE * 2 + 3;
-// Action: move type + cards (1 + 52)
-pub const ACTION_SIZE: usize = 53;
+// Action: move type + hand score + cards (1 + 1 + 52)
+pub const ACTION_SIZE: usize = 54;
 
 #[derive(Config, Debug)]
 pub struct ModelConfig {
@@ -194,7 +194,7 @@ impl Default for PPOConfig {
             entropy_coef: 0.01,
             clip_epsilon: 0.2,
             max_grad_norm: 0.5,
-            epochs: 4,
+            epochs: 1,
             batch_size: 32,
             weight_decay: 1e-4,
         }

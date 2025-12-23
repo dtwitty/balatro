@@ -61,7 +61,7 @@ fn main() {
     let seed = rand::rng().next_u64();
     println!("Using seed: {}", seed);
 
-    let model_config = rl::ModelConfig { hidden_size: 64 };
+    let model_config = rl::ModelConfig { hidden_size: 128 };
     let device = <MyBackend as Backend>::Device::default();
     let mut model = model_config.init::<MyBackend>(&device);
     
@@ -320,13 +320,13 @@ fn permute_state_encoding(state: &[f64], perm: &SuitPermutation) -> Vec<f64> {
 }
 
 /// Permute the card bits in an action encoding
-/// Action: [move_type, 52 card bits]
+/// Action: [move_type, hand_score, 52 card bits]
 fn permute_action_encoding(action: &[f64], perm: &SuitPermutation) -> Vec<f64> {
     let mut permuted = action.to_vec();
     
-    // Permute card bits (indices 1..53)
-    let card_bits = permute_card_bits(&action[1..53], perm);
-    permuted[1..53].copy_from_slice(&card_bits);
+    // Permute card bits (indices 2..54, hand score at index 1 stays unchanged)
+    let card_bits = permute_card_bits(&action[2..54], perm);
+    permuted[2..54].copy_from_slice(&card_bits);
     
     permuted
 }

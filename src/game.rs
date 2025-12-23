@@ -74,24 +74,30 @@ pub enum BalatroMove {
 
 impl BalatroMove {
     pub fn encode(&self) -> Vec<f64> {
-        let mut encoding = vec![0.0; 52 + 1]; // 52 for cards, 1 for move type
+        let mut encoding = vec![0.0; 54]; // 1 for move type, 1 for hand score, 52 for cards
+        
+        // Maximum expected score for normalization (royal flush ~1200, but allow some headroom)
+        const MAX_SCORE: f64 = 1500.0;
 
         match self {
             BalatroMove::Play(hand) => {
                 encoding[0] = 1.0; // Move type: Play
+                let score = score_hand(*hand) as f64;
+                encoding[1] = score / MAX_SCORE; // Normalized hand score
                 for c in 0..52 {
                     let card = index_to_card(c);
                     if hand.contains(card) {
-                        encoding[c as usize + 1] = 1.0;
+                        encoding[c as usize + 2] = 1.0;
                     }
                 }
             }
             BalatroMove::Discard(hand) => {
                 encoding[0] = 0.0; // Move type: Discard
+                encoding[1] = 0.0; // No score for discards
                 for c in 0..52 {
                     let card = index_to_card(c);
                     if hand.contains(card) {
-                        encoding[c as usize + 1] = 1.0;
+                        encoding[c as usize + 2] = 1.0;
                     }
                 }
             }

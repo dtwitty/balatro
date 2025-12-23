@@ -250,22 +250,22 @@ fn train_ppo<B: AutodiffBackend>(
         let advantages = rl::compute_gae(traj, config.gamma, config.lambda);
         let returns = rl::compute_returns(traj, config.gamma);
         
-        // Normalize advantages
-        let mean: f64 = advantages.iter().sum::<f64>() / advantages.len() as f64;
-        let variance: f64 = advantages.iter().map(|&a| (a - mean).powi(2)).sum::<f64>() / advantages.len() as f64;
-        let std = (variance + 1e-8).sqrt();
-        let normalized_advantages: Vec<f64> = advantages.iter().map(|&a| (a - mean) / std).collect();
-        
         for (i, step) in traj.steps.iter().enumerate() {
             all_states.push(step.state.clone());
             all_actions.push(step.action.clone());
-            all_advantages.push(normalized_advantages[i]);
+            all_advantages.push(advantages[i]); // Use raw advantages - don't normalize per trajectory
             all_returns.push(returns[i]);
             all_old_log_probs.push(step.log_prob);
             all_legal_actions.push(step.all_actions.clone());
             all_action_indices.push(step.action_index);
         }
     }
+    
+    // Normalize advantages across all trajectories for stability
+    let mean: f64 = all_advantages.iter().sum::<f64>() / all_advantages.len() as f64;
+    let variance: f64 = all_advantages.iter().map(|&a| (a - mean).powi(2)).sum::<f64>() / all_advantages.len() as f64;
+    let std = (variance + 1e-8).sqrt();
+    all_advantages = all_advantages.iter().map(|&a| (a - mean) / std).collect();
     
     let total_samples = all_states.len();
     

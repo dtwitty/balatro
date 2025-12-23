@@ -185,6 +185,7 @@ pub struct PPOConfig {
     pub entropy_coef: f64,
     pub epochs: usize,
     pub batch_size: usize,
+    pub weight_decay: f64,
 }
 
 impl Default for PPOConfig {
@@ -198,6 +199,7 @@ impl Default for PPOConfig {
             entropy_coef: 0.01,
             epochs: 4,
             batch_size: 32,
+            weight_decay: 1e-4,
         }
     }
 }

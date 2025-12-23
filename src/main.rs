@@ -47,12 +47,14 @@ fn main() {
     let seed = rand::rng().next_u64();
     println!("Using seed: {}", seed);
 
-    let model_config = rl::ModelConfig { hidden_size: 128 };
+    let model_config = rl::ModelConfig { hidden_size: 64 };
     let device = <MyBackend as Backend>::Device::default();
     let mut model = model_config.init::<MyBackend>(&device);
     
     let ppo_config = rl::PPOConfig::default();
-    let mut optim = AdamConfig::new().init();
+    let mut optim = AdamConfig::new()
+        .with_weight_decay(Some(burn::optim::decay::WeightDecayConfig::new(ppo_config.weight_decay as f32)))
+        .init();
     
     println!("Starting PPO training...");
     println!("Target score: {}, Initial hands: {}, Initial discards: {}", 
@@ -357,7 +359,7 @@ fn train_ppo<B: AutodiffBackend>(
             // Compute total loss for backprop
             let total_loss = policy_loss + value_loss * config.value_coef;
             
-            // Backward pass
+            // Backward pass (weight decay applied by optimizer)
             let grads = total_loss.backward();
             let grads = GradientsParams::from_grads(grads, &model);
             model = optim.step(config.learning_rate, model, grads);

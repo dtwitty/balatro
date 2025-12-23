@@ -1,13 +1,11 @@
-use crate::game::BalatroState;
+use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::low_level::CardSet;
-use crate::mcts::GameState;
-use crate::mcts::Outcome::Undecided;
-use crate::played_hand::HandType;
-use burn::prelude::Backend;
+use burn::prelude::*;
+use burn::tensor::Tensor;
+use burn::tensor::backend::AutodiffBackend;
+use burn::optim::{AdamConfig, GradientsParams, Optimizer};
 use clap::Parser;
-use itertools::Itertools;
 use rand::RngCore;
-use std::time::Duration;
 use wyrand::WyRand;
 
 mod card;
@@ -19,7 +17,7 @@ mod rl;
 
 #[derive(Parser, Debug)]
 #[command(name = "balatro")]
-#[command(about = "Monte Carlo Tree Search AI for Balatro", long_about = None)]
+#[command(about = "PPO Training for Balatro", long_about = None)]
 struct Args {
     #[arg(long, default_value_t = 300, help = "Target score to win")]
     target_score: u16,
@@ -32,6 +30,12 @@ struct Args {
 
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
+
+    #[arg(long, default_value_t = 32, help = "Number of games to collect per training iteration")]
+    games_per_iteration: usize,
+
+    #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
+    iterations: usize,
 }
 
 type MyBackend = burn::backend::Autodiff<burn::backend::NdArray>;
@@ -40,42 +44,286 @@ fn main() {
     let args = Args::parse();
 
     let seed = rand::rng().next_u64();
-    let mut rng = WyRand::new(seed);
+    println!("Using seed: {}", seed);
 
     let model_config = rl::ModelConfig { hidden_size: 128 };
-    let device = MyBackend::Device::default();
-    let model = model_config.init::<MyBackend>(&device);
+    let device = <MyBackend as Backend>::Device::default();
+    let mut model = model_config.init::<MyBackend>(&device);
+    
+    let ppo_config = rl::PPOConfig::default();
+    let mut optim = AdamConfig::new().init();
+    
+    println!("Starting PPO training...");
+    println!("Target score: {}, Initial hands: {}, Initial discards: {}", 
+        args.target_score, args.initial_hands, args.initial_discards);
+    println!("Games per iteration: {}, Total iterations: {}", 
+        args.games_per_iteration, args.iterations);
+    
+    for iteration in 0..args.iterations {
+        let mut rng = WyRand::new(seed + iteration as u64);
+        
+        println!("\n========== ITERATION {} ==========", iteration);
+        println!("Collecting {} games...", args.games_per_iteration);
+        
+        // Collect trajectories
+        let mut trajectories = Vec::new();
+        let mut total_reward = 0.0;
+        let mut total_score = 0;
+        let mut wins = 0;
+        let mut total_steps = 0;
+        
+        for game_idx in 0..args.games_per_iteration {
+            let initial_state = create_initial_state(&args, &mut rng);
+            let trajectory = collect_trajectory(initial_state, &model, &device, &mut rng);
+            
+            let won = trajectory.terminal_reward >= 1.0;
+            let final_score = trajectory.steps.last().map(|s| s.state[0] * args.target_score as f64).unwrap_or(0.0) as u16;
+            
+            total_reward += trajectory.terminal_reward;
+            total_score += final_score;
+            total_steps += trajectory.steps.len();
+            if won {
+                wins += 1;
+            }
+            
+            if (game_idx + 1) % 8 == 0 || game_idx == args.games_per_iteration - 1 {
+                println!("  Game {}/{}: Score={}, Steps={}, {}",
+                    game_idx + 1, args.games_per_iteration,
+                    final_score, trajectory.steps.len(),
+                    if won { "WIN" } else { "LOSS" }
+                );
+            }
+            
+            trajectories.push(trajectory);
+        }
+        
+        let avg_reward = total_reward / args.games_per_iteration as f64;
+        let avg_score = total_score as f64 / args.games_per_iteration as f64;
+        let avg_steps = total_steps as f64 / args.games_per_iteration as f64;
+        let win_rate = wins as f64 / args.games_per_iteration as f64;
+        
+        println!("\n--- Collection Summary ---");
+        println!("  Win Rate: {}/{} ({:.1}%)", wins, args.games_per_iteration, win_rate * 100.0);
+        println!("  Avg Reward: {:.4}", avg_reward);
+        println!("  Avg Score: {:.1}/{}", avg_score, args.target_score);
+        println!("  Avg Steps: {:.1}", avg_steps);
+        
+        // Train on collected trajectories
+        println!("\nTraining on {} total steps...", total_steps);
+        model = train_ppo(model, &trajectories, &ppo_config, &mut optim, &device);
+        println!("Training complete for iteration {}", iteration);
+    }
+    
+    println!("Training complete!");
+}
 
+fn create_initial_state(args: &Args, rng: &mut WyRand) -> BalatroState {
     let deck = CardSet::new_deck();
     let (hand, deck) = deck
-        .draw_multiple(args.initial_hand_size as usize, &mut rng)
+        .draw_multiple(args.initial_hand_size as usize, rng)
         .unwrap();
 
-    let mut state = BalatroState {
+    BalatroState {
         target_score: args.target_score,
         score: 0,
         discards_left: args.initial_discards,
         hands_left: args.initial_hands,
         hand,
         deck,
-    };
+    }
 }
 
-fn play_game<B: Backend>(
+fn collect_trajectory<B: Backend>(
     mut state: BalatroState,
     model: &rl::Model<B>,
     device: &B::Device,
-    rng: &mut impl RngCore,
-) -> f64 {
+    rng: &mut WyRand,
+) -> rl::Trajectory {
+    let mut trajectory = rl::Trajectory::new();
+    
     loop {
-        if state.outcome() != Undecided {
-            return state.terminal_reward();
+        if state.outcome() != Outcome::Undecided {
+            trajectory.terminal_reward = state.terminal_reward();
+            break;
         }
 
-        for m in state.legal_moves() {
-            todo!()
+        let state_encoding = state.encode();
+        let legal_moves: Vec<BalatroMove> = state.legal_moves().collect();
+        
+        if legal_moves.is_empty() {
+            trajectory.terminal_reward = state.terminal_reward();
+            break;
         }
-
-        let state = state.apply_move(best_action);
+        
+        // Evaluate all legal actions
+        let mut action_scores = Vec::new();
+        let mut action_encodings = Vec::new();
+        
+        for m in &legal_moves {
+            let action_encoding = m.encode();
+            action_encodings.push(action_encoding.clone());
+            
+            let state_tensor = Tensor::<B, 1>::from_floats(state_encoding.as_slice(), device).reshape([1, rl::STATE_SIZE]);
+            let action_tensor = Tensor::<B, 1>::from_floats(action_encoding.as_slice(), device).reshape([1, rl::ACTION_SIZE]);
+            
+            let score = model.forward_policy(state_tensor, action_tensor);
+            let score_val = score.into_scalar().elem::<f32>() as f64;
+            action_scores.push(score_val);
+        }
+        
+        // Get value estimate for current state
+        let state_tensor = Tensor::<B, 1>::from_floats(state_encoding.as_slice(), device).reshape([1, rl::STATE_SIZE]);
+        let value = model.forward_value(state_tensor);
+        let value_estimate = value.into_scalar().elem::<f32>() as f64;
+        
+        // Convert scores to probabilities using softmax
+        let max_score = action_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exp_scores: Vec<f64> = action_scores.iter().map(|&s| (s - max_score).exp()).collect();
+        let sum_exp: f64 = exp_scores.iter().sum();
+        let probs: Vec<f64> = exp_scores.iter().map(|&e| e / sum_exp).collect();
+        
+        // Sample action from probability distribution
+        let action_idx = sample_from_distribution(&probs, rng);
+        let chosen_action = legal_moves[action_idx];
+        let log_prob = probs[action_idx].ln();
+        
+        // Record step
+        trajectory.add_step(rl::Step {
+            state: state_encoding,
+            action: action_encodings[action_idx].clone(),
+            reward: 0.0,
+            value: value_estimate,
+            log_prob,
+        });
+        
+        // Apply action
+        state = state.apply_move(chosen_action, rng);
     }
+    
+    trajectory
+}
+
+fn sample_from_distribution(probs: &[f64], rng: &mut WyRand) -> usize {
+    let mut cumsum = 0.0;
+    let r = (rng.next_u64() as f64) / (u64::MAX as f64);
+    
+    for (i, &p) in probs.iter().enumerate() {
+        cumsum += p;
+        if r < cumsum {
+            return i;
+        }
+    }
+    
+    probs.len() - 1
+}
+
+fn train_ppo<B: AutodiffBackend>(
+    model: rl::Model<B>,
+    trajectories: &[rl::Trajectory],
+    config: &rl::PPOConfig,
+    optim: &mut impl Optimizer<rl::Model<B>, B>,
+    device: &B::Device,
+) -> rl::Model<B> {
+    let mut model = model;
+    
+    // Compute advantages and returns for all trajectories
+    let mut all_states = Vec::new();
+    let mut all_actions = Vec::new();
+    let mut all_advantages = Vec::new();
+    let mut all_returns = Vec::new();
+    let mut all_old_log_probs = Vec::new();
+    
+    for traj in trajectories {
+        let advantages = rl::compute_gae(traj, config.gamma, config.lambda);
+        let returns = rl::compute_returns(traj, config.gamma);
+        
+        // Normalize advantages
+        let mean: f64 = advantages.iter().sum::<f64>() / advantages.len() as f64;
+        let variance: f64 = advantages.iter().map(|&a| (a - mean).powi(2)).sum::<f64>() / advantages.len() as f64;
+        let std = (variance + 1e-8).sqrt();
+        let normalized_advantages: Vec<f64> = advantages.iter().map(|&a| (a - mean) / std).collect();
+        
+        for (i, step) in traj.steps.iter().enumerate() {
+            all_states.push(step.state.clone());
+            all_actions.push(step.action.clone());
+            all_advantages.push(normalized_advantages[i]);
+            all_returns.push(returns[i]);
+            all_old_log_probs.push(step.log_prob);
+        }
+    }
+    
+    let total_samples = all_states.len();
+    
+    // Train for multiple epochs
+    for epoch in 0..config.epochs {
+        let mut epoch_policy_loss = 0.0;
+        let mut epoch_value_loss = 0.0;
+        let mut num_batches = 0;
+        
+        print!("  Epoch {}/{}: ", epoch + 1, config.epochs);
+        
+        // Mini-batch training
+        for batch_start in (0..total_samples).step_by(config.batch_size) {
+            let batch_end = (batch_start + config.batch_size).min(total_samples);
+            let batch_size = batch_end - batch_start;
+            
+            let batch_states: Vec<Vec<f64>> = all_states[batch_start..batch_end].to_vec();
+            let batch_actions: Vec<Vec<f64>> = all_actions[batch_start..batch_end].to_vec();
+            let batch_advantages: Vec<f64> = all_advantages[batch_start..batch_end].to_vec();
+            let batch_returns: Vec<f64> = all_returns[batch_start..batch_end].to_vec();
+            let batch_old_log_probs: Vec<f64> = all_old_log_probs[batch_start..batch_end].to_vec();
+            
+            // Convert to tensors
+            let states_data: Vec<f64> = batch_states.iter().flatten().copied().collect();
+            let actions_data: Vec<f64> = batch_actions.iter().flatten().copied().collect();
+            
+            let states_tensor = Tensor::<B, 1>::from_floats(states_data.as_slice(), device).reshape([batch_size, rl::STATE_SIZE]);
+            let actions_tensor = Tensor::<B, 1>::from_floats(actions_data.as_slice(), device).reshape([batch_size, rl::ACTION_SIZE]);
+            let advantages_tensor = Tensor::<B, 1>::from_floats(batch_advantages.as_slice(), device);
+            let returns_tensor = Tensor::<B, 1>::from_floats(batch_returns.as_slice(), device);
+            let old_log_probs_tensor = Tensor::<B, 1>::from_floats(batch_old_log_probs.as_slice(), device);
+            
+            // Forward pass
+            let action_scores = model.forward_policy(states_tensor.clone(), actions_tensor);
+            let values = model.forward_value(states_tensor);
+            
+            // Compute policy loss (PPO clipped objective)
+            let action_scores_squeezed = action_scores.squeeze::<1>();
+            let log_probs = action_scores_squeezed.clone();
+            let ratio = (log_probs.clone() - old_log_probs_tensor.clone()).exp();
+            
+            let surr1 = ratio.clone() * advantages_tensor.clone();
+            let ratio_clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon);
+            let surr2 = ratio_clipped * advantages_tensor;
+            
+            let policy_loss = -surr1.min_pair(surr2).mean();
+            
+            // Compute value loss
+            let values_squeezed = values.squeeze::<1>();
+            let value_loss = (values_squeezed - returns_tensor).powf_scalar(2.0).mean();
+            
+            // Total loss
+            let total_loss = policy_loss.clone() + value_loss.clone() * config.value_coef;
+            
+            // Backward pass
+            let grads = total_loss.backward();
+            let grads = GradientsParams::from_grads(grads, &model);
+            model = optim.step(config.learning_rate, model, grads);
+            
+            epoch_policy_loss += policy_loss.into_scalar().elem::<f32>() as f64;
+            epoch_value_loss += value_loss.into_scalar().elem::<f32>() as f64;
+            num_batches += 1;
+            
+            if num_batches % 5 == 0 {
+                print!(".");
+            }
+        }
+        
+        println!(" Policy Loss: {:.4}, Value Loss: {:.4}", 
+            epoch_policy_loss / num_batches as f64,
+            epoch_value_loss / num_batches as f64
+        );
+    }
+    
+    model
 }

@@ -79,7 +79,7 @@ impl BalatroMove {
                 for c in 0..52 {
                     let card = index_to_card(c);
                     if hand.contains(card) {
-                        encoding[c + 1] = 1.0;
+                        encoding[c as usize + 1] = 1.0;
                     }
                 }
             }
@@ -88,7 +88,7 @@ impl BalatroMove {
                 for c in 0..52 {
                     let card = index_to_card(c);
                     if hand.contains(card) {
-                        encoding[c + 1] = 1.0;
+                        encoding[c as usize + 1] = 1.0;
                     }
                 }
             }

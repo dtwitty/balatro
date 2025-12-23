@@ -1,8 +1,13 @@
 use burn::prelude::{Backend, Config, Module};
+use burn::tensor::Tensor;
+use burn::optim::{AdamConfig, Optimizer};
+use burn::nn::loss::MseLoss;
 
 const DECK_SIZE: usize = 52;
-// Deck cards + Hand cards + (hands left, discards left, score).
-const INPUT_SIZE: usize = DECK_SIZE * 2 + 3;
+// State: Deck cards + Hand cards + (score, hands left, discards left).
+pub const STATE_SIZE: usize = DECK_SIZE * 2 + 3;
+// Action: move type + cards (1 + 52)
+pub const ACTION_SIZE: usize = 53;
 
 #[derive(Config, Debug)]
 pub struct ModelConfig {
@@ -11,33 +16,168 @@ pub struct ModelConfig {
 
 impl ModelConfig {
     pub fn init<B: Backend>(&self, device: &B::Device) -> Model<B> {
-        let hidden = burn::nn::LinearConfig::new(INPUT_SIZE, self.hidden_size).init(device);
-        let gelu = burn::nn::Gelu::new();
-        let output_layer = burn::nn::LinearConfig::new(self.hidden_size, 1).init(device);
-        let output = burn::nn::Sigmoid::new();
+        // Shared backbone for state encoding
+        let state_encoder = burn::nn::LinearConfig::new(STATE_SIZE, self.hidden_size).init(device);
+        let gelu1 = burn::nn::Gelu::new();
+        
+        // Policy head: takes state + action
+        let policy_hidden = burn::nn::LinearConfig::new(self.hidden_size + ACTION_SIZE, self.hidden_size).init(device);
+        let gelu2 = burn::nn::Gelu::new();
+        let policy_output = burn::nn::LinearConfig::new(self.hidden_size, 1).init(device);
+        
+        // Value head: takes only state
+        let value_hidden = burn::nn::LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
+        let gelu3 = burn::nn::Gelu::new();
+        let value_output = burn::nn::LinearConfig::new(self.hidden_size, 1).init(device);
 
         Model {
-            hidden,
-            gelu,
-            output_layer,
-            output,
+            state_encoder,
+            gelu1,
+            policy_hidden,
+            gelu2,
+            policy_output,
+            value_hidden,
+            gelu3,
+            value_output,
         }
     }
 }
 
 #[derive(Module, Debug)]
 pub struct Model<B: Backend> {
-    pub hidden: burn::nn::Linear<B>,
-    pub gelu: burn::nn::Gelu,
-    pub output_layer: burn::nn::Linear<B>,
-    pub output: burn::nn::Sigmoid,
+    // Shared state encoder
+    pub state_encoder: burn::nn::Linear<B>,
+    pub gelu1: burn::nn::Gelu,
+    
+    // Policy head
+    pub policy_hidden: burn::nn::Linear<B>,
+    pub gelu2: burn::nn::Gelu,
+    pub policy_output: burn::nn::Linear<B>,
+    
+    // Value head
+    pub value_hidden: burn::nn::Linear<B>,
+    pub gelu3: burn::nn::Gelu,
+    pub value_output: burn::nn::Linear<B>,
 }
 
 impl<B: Backend> Model<B> {
-    pub fn forward(&self, input: burn::tensor::Tensor<B, 2>) -> burn::tensor::Tensor<B, 2> {
-        let x = self.hidden.forward(input);
-        let x = self.gelu.forward(x);
-        let x = self.output_layer.forward(x);
-        self.output.forward(x)
+    /// Forward pass for policy: takes state encoding + action encoding, returns action score
+    pub fn forward_policy(&self, state: burn::tensor::Tensor<B, 2>, action: burn::tensor::Tensor<B, 2>) -> burn::tensor::Tensor<B, 2> {
+        let state_features = self.state_encoder.forward(state);
+        let state_features = self.gelu1.forward(state_features);
+        
+        // Concatenate state features with action encoding
+        let combined = burn::tensor::Tensor::cat(vec![state_features, action], 1);
+        let x = self.policy_hidden.forward(combined);
+        let x = self.gelu2.forward(x);
+        self.policy_output.forward(x)
+    }
+    
+    /// Forward pass for value: takes only state encoding, returns state value
+    pub fn forward_value(&self, state: burn::tensor::Tensor<B, 2>) -> burn::tensor::Tensor<B, 2> {
+        let state_features = self.state_encoder.forward(state);
+        let state_features = self.gelu1.forward(state_features);
+        
+        let x = self.value_hidden.forward(state_features);
+        let x = self.gelu3.forward(x);
+        self.value_output.forward(x)
+    }
+}
+
+/// A single step in a trajectory
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub state: Vec<f64>,
+    pub action: Vec<f64>,
+    pub reward: f64,
+    pub value: f64,
+    pub log_prob: f64,
+}
+
+/// A complete game trajectory
+#[derive(Debug, Clone)]
+pub struct Trajectory {
+    pub steps: Vec<Step>,
+    pub terminal_reward: f64,
+}
+
+impl Trajectory {
+    pub fn new() -> Self {
+        Self {
+            steps: Vec::new(),
+            terminal_reward: 0.0,
+        }
+    }
+    
+    pub fn add_step(&mut self, step: Step) {
+        self.steps.push(step);
+    }
+}
+
+/// Compute Generalized Advantage Estimation (GAE)
+pub fn compute_gae(trajectory: &Trajectory, gamma: f64, lambda: f64) -> Vec<f64> {
+    let n = trajectory.steps.len();
+    let mut advantages = vec![0.0; n];
+    let mut gae = 0.0;
+    
+    for t in (0..n).rev() {
+        let reward = if t == n - 1 {
+            trajectory.terminal_reward
+        } else {
+            0.0  // Only terminal rewards
+        };
+        
+        let next_value = if t == n - 1 {
+            0.0
+        } else {
+            trajectory.steps[t + 1].value
+        };
+        
+        let delta = reward + gamma * next_value - trajectory.steps[t].value;
+        gae = delta + gamma * lambda * gae;
+        advantages[t] = gae;
+    }
+    
+    advantages
+}
+
+/// Compute returns for each step
+pub fn compute_returns(trajectory: &Trajectory, gamma: f64) -> Vec<f64> {
+    let n = trajectory.steps.len();
+    let mut returns = vec![0.0; n];
+    let mut g = trajectory.terminal_reward;
+    
+    for t in (0..n).rev() {
+        returns[t] = g;
+        g *= gamma;
+    }
+    
+    returns
+}
+
+/// PPO training configuration
+pub struct PPOConfig {
+    pub learning_rate: f64,
+    pub gamma: f64,
+    pub lambda: f64,
+    pub clip_epsilon: f64,
+    pub value_coef: f64,
+    pub entropy_coef: f64,
+    pub epochs: usize,
+    pub batch_size: usize,
+}
+
+impl Default for PPOConfig {
+    fn default() -> Self {
+        Self {
+            learning_rate: 3e-4,
+            gamma: 0.99,
+            lambda: 0.95,
+            clip_epsilon: 0.2,
+            value_coef: 0.5,
+            entropy_coef: 0.01,
+            epochs: 4,
+            batch_size: 32,
+        }
     }
 }

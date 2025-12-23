@@ -44,6 +44,11 @@ impl CardSet {
         CardSet(x)
     }
 
+    pub fn contains(&self, card: Card) -> bool {
+        let index = card_to_index(card);
+        (self.0 & (1 << index)) != 0
+    }
+
     pub fn len(self) -> usize {
         self.0.count_ones() as usize
     }
@@ -145,7 +150,7 @@ pub struct CombinationIterator {
 impl CombinationIterator {
     fn new(mask: u64, k: usize) -> Self {
         let n = mask.count_ones() as usize;
-        
+
         if k == 0 || k > n {
             return Self {
                 positions: [0; 64],
@@ -218,13 +223,13 @@ impl Iterator for CombinationIterator {
     }
 }
 
-fn index_to_card(index: u32) -> Card {
+pub fn index_to_card(index: u32) -> Card {
     let suit = Suit::VARIANTS[index as usize % 4];
     let rank = Rank::VARIANTS[index as usize / 4];
     Card::new(suit, rank)
 }
 
-fn card_to_index(card: Card) -> u32 {
+pub fn card_to_index(card: Card) -> u32 {
     let suit_index = card.suit() as u32;
     let rank_index = card.rank() as u32;
     rank_index * 4 + suit_index

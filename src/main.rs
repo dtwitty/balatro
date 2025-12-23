@@ -3,6 +3,7 @@ use crate::low_level::CardSet;
 use crate::mcts::GameState;
 use crate::mcts::Outcome::Undecided;
 use crate::played_hand::HandType;
+use burn::prelude::Backend;
 use clap::Parser;
 use itertools::Itertools;
 use rand::RngCore;
@@ -13,7 +14,6 @@ mod card;
 mod game;
 pub mod hand_lut;
 mod low_level;
-mod mcts;
 mod played_hand;
 mod rl;
 
@@ -61,7 +61,7 @@ fn main() {
     };
 }
 
-fn play_game<B: burn::Backend>(
+fn play_game<B: Backend>(
     mut state: BalatroState,
     model: &rl::Model<B>,
     device: &B::Device,

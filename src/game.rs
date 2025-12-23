@@ -1,11 +1,16 @@
 #![allow(dead_code)]
 
+use crate::card::Card;
 use crate::hand_lut;
-use crate::low_level::CardSet;
-use crate::mcts::{Game, GameMove, GameState, Outcome};
+use crate::low_level::{CardSet, index_to_card};
+use burn::Tensor;
+use std::char::MAX;
+use std::hash::Hash;
 use wyrand::WyRand;
 
-const TRIALS_PER_ACTION: usize = 10;
+const MAX_SCORE: f64 = 3000.0;
+const MAX_HANDS: f64 = 10.0;
+const MAX_DISCARDS: f64 = 10.0;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct BalatroState {
@@ -17,31 +22,44 @@ pub struct BalatroState {
     pub deck: CardSet,
 }
 
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
-pub struct DownsampledState {
-    pub remaining_score: u16,
-    pub discards_left: u8,
-    pub hands_left: u8,
-    pub hand_rank_histogram: [u8; 13],
-    pub hand_suit_histogram: [u8; 4],
-    pub deck_rank_histogram: [u8; 13],
-    pub deck_suit_histogram: [u8; 4],
-}
-
 impl BalatroState {
-    pub fn downsample(&self) -> DownsampledState {
-        let remaining = self.target_score.saturating_sub(self.score);
-        let remaining_score = ((remaining + 25) / 50) * 50;
+    pub fn encode(&self) -> Vec<f64> {
+        let mut encoding = Vec::with_capacity(107);
 
-        DownsampledState {
-            remaining_score,
-            discards_left: self.discards_left,
-            hands_left: self.hands_left,
-            hand_rank_histogram: self.hand.rank_histogram(),
-            hand_suit_histogram: self.hand.suit_histogram(),
-            deck_rank_histogram: self.deck.rank_histogram(),
-            deck_suit_histogram: self.deck.suit_histogram(),
+        // Push normalized remaining score.
+        let remaining_score = if self.score >= self.target_score {
+            0
+        } else {
+            self.target_score - self.score
+        } as f64
+            / MAX_SCORE;
+        encoding.push(self.score as f64 / self.target_score as f64);
+
+        // Push normalized hands left and discards left.
+        encoding.push(self.hands_left as f64 / MAX_HANDS);
+        encoding.push(self.discards_left as f64 / MAX_DISCARDS);
+
+        // Encode deck
+        for c in 0..52 {
+            let card = index_to_card(c);
+            if self.deck.contains(card) {
+                encoding.push(1.0);
+            } else {
+                encoding.push(0.0);
+            }
         }
+
+        // Encode hand
+        for c in 0..52 {
+            let card = index_to_card(c);
+            if self.hand.contains(card) {
+                encoding.push(1.0);
+            } else {
+                encoding.push(0.0);
+            }
+        }
+
+        encoding
     }
 }
 
@@ -51,15 +69,51 @@ pub enum BalatroMove {
     Discard(CardSet),
 }
 
-pub struct Balatro {}
-impl Game for Balatro {
-    type State = BalatroState;
-    type Move = BalatroMove;
-    type TreeKey = DownsampledState;
+impl BalatroMove {
+    pub fn encode(&self) -> Vec<f64> {
+        let mut encoding = vec![0.0; 52 + 1]; // 52 for cards, 1 for move type
+
+        match self {
+            BalatroMove::Play(hand) => {
+                encoding[0] = 1.0; // Move type: Play
+                for c in 0..52 {
+                    let card = index_to_card(c);
+                    if hand.contains(card) {
+                        encoding[c + 1] = 1.0;
+                    }
+                }
+            }
+            BalatroMove::Discard(hand) => {
+                encoding[0] = 0.0; // Move type: Discard
+                for c in 0..52 {
+                    let card = index_to_card(c);
+                    if hand.contains(card) {
+                        encoding[c + 1] = 1.0;
+                    }
+                }
+            }
+        }
+
+        encoding
+    }
 }
 
-impl GameState<Balatro> for BalatroState {
-    fn outcome(&self) -> Outcome {
+pub struct Balatro {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    // The player has won.
+    Win,
+
+    // The player has lost.
+    Loss,
+
+    // The game is still ongoing.
+    Undecided,
+}
+
+impl BalatroState {
+    pub fn outcome(&self) -> Outcome {
         if self.score >= self.target_score {
             Outcome::Win
         } else if self.hands_left == 0 {
@@ -69,7 +123,7 @@ impl GameState<Balatro> for BalatroState {
         }
     }
 
-    fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
+    pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
         let hands = self.hand.hands();
         hands.flat_map(|hand| {
             [
@@ -85,7 +139,7 @@ impl GameState<Balatro> for BalatroState {
         })
     }
 
-    fn apply_move(&self, mv: BalatroMove, rng: &mut WyRand) -> BalatroState {
+    pub fn apply_move(&self, mv: BalatroMove, rng: &mut WyRand) -> BalatroState {
         use BalatroMove::*;
         match mv {
             Play(hand) => {
@@ -119,7 +173,7 @@ impl GameState<Balatro> for BalatroState {
         }
     }
 
-    fn terminal_reward(&self) -> f64 {
+    pub fn terminal_reward(&self) -> f64 {
         let score_ratio = self.score as f64 / self.target_score as f64;
         let reward = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
 
@@ -138,33 +192,11 @@ impl GameState<Balatro> for BalatroState {
             reward
         }
     }
-
-    fn downsample(&self) -> DownsampledState {
-        self.downsample()
-    }
-
-    fn try_enumerate_best_move(&self) -> Option<BalatroMove> {
-        let moves: Vec<_> = self.legal_moves().collect();
-
-        if self.hands_left == 1 && self.discards_left == 0 {
-            moves.into_iter().max_by_key(|mv| {
-                if let BalatroMove::Play(hand) = mv {
-                    score_hand(*hand)
-                } else {
-                    0
-                }
-            })
-        } else {
-            None
-        }
-    }
 }
 
 pub fn score_hand(hand: CardSet) -> u16 {
     hand_lut::lookup_score(hand)
 }
-
-impl GameMove<Balatro> for BalatroMove {}
 
 #[cfg(test)]
 mod tests {

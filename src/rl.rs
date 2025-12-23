@@ -1,9 +1,8 @@
 use burn::prelude::{Backend, Config, Module};
 
 const DECK_SIZE: usize = 52;
-const HAND_SIZE: usize = 8;
 // Deck cards + Hand cards + (hands left, discards left, score).
-const INPUT_SIZE: usize = DECK_SIZE + HAND_SIZE + 3;
+const INPUT_SIZE: usize = DECK_SIZE * 2 + 3;
 
 #[derive(Config, Debug)]
 pub struct ModelConfig {

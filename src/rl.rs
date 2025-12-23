@@ -20,24 +20,32 @@ impl ModelConfig {
         let state_encoder = burn::nn::LinearConfig::new(STATE_SIZE, self.hidden_size).init(device);
         let gelu1 = burn::nn::Gelu::new();
         
-        // Policy head: takes state + action
-        let policy_hidden = burn::nn::LinearConfig::new(self.hidden_size + ACTION_SIZE, self.hidden_size).init(device);
+        // Policy head: takes state + action (now with 2 hidden layers)
+        let policy_hidden1 = burn::nn::LinearConfig::new(self.hidden_size + ACTION_SIZE, self.hidden_size).init(device);
         let gelu2 = burn::nn::Gelu::new();
+        let policy_hidden2 = burn::nn::LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
+        let gelu3 = burn::nn::Gelu::new();
         let policy_output = burn::nn::LinearConfig::new(self.hidden_size, 1).init(device);
         
-        // Value head: takes only state
-        let value_hidden = burn::nn::LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
-        let gelu3 = burn::nn::Gelu::new();
+        // Value head: takes only state (now with 2 hidden layers)
+        let value_hidden1 = burn::nn::LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
+        let gelu4 = burn::nn::Gelu::new();
+        let value_hidden2 = burn::nn::LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
+        let gelu5 = burn::nn::Gelu::new();
         let value_output = burn::nn::LinearConfig::new(self.hidden_size, 1).init(device);
 
         Model {
             state_encoder,
             gelu1,
-            policy_hidden,
+            policy_hidden1,
             gelu2,
-            policy_output,
-            value_hidden,
+            policy_hidden2,
             gelu3,
+            policy_output,
+            value_hidden1,
+            gelu4,
+            value_hidden2,
+            gelu5,
             value_output,
         }
     }
@@ -49,14 +57,18 @@ pub struct Model<B: Backend> {
     pub state_encoder: burn::nn::Linear<B>,
     pub gelu1: burn::nn::Gelu,
     
-    // Policy head
-    pub policy_hidden: burn::nn::Linear<B>,
+    // Policy head (2 hidden layers)
+    pub policy_hidden1: burn::nn::Linear<B>,
     pub gelu2: burn::nn::Gelu,
+    pub policy_hidden2: burn::nn::Linear<B>,
+    pub gelu3: burn::nn::Gelu,
     pub policy_output: burn::nn::Linear<B>,
     
-    // Value head
-    pub value_hidden: burn::nn::Linear<B>,
-    pub gelu3: burn::nn::Gelu,
+    // Value head (2 hidden layers)
+    pub value_hidden1: burn::nn::Linear<B>,
+    pub gelu4: burn::nn::Gelu,
+    pub value_hidden2: burn::nn::Linear<B>,
+    pub gelu5: burn::nn::Gelu,
     pub value_output: burn::nn::Linear<B>,
 }
 
@@ -68,8 +80,10 @@ impl<B: Backend> Model<B> {
         
         // Concatenate state features with action encoding
         let combined = burn::tensor::Tensor::cat(vec![state_features, action], 1);
-        let x = self.policy_hidden.forward(combined);
+        let x = self.policy_hidden1.forward(combined);
         let x = self.gelu2.forward(x);
+        let x = self.policy_hidden2.forward(x);
+        let x = self.gelu3.forward(x);
         self.policy_output.forward(x)
     }
     
@@ -78,8 +92,10 @@ impl<B: Backend> Model<B> {
         let state_features = self.state_encoder.forward(state);
         let state_features = self.gelu1.forward(state_features);
         
-        let x = self.value_hidden.forward(state_features);
-        let x = self.gelu3.forward(x);
+        let x = self.value_hidden1.forward(state_features);
+        let x = self.gelu4.forward(x);
+        let x = self.value_hidden2.forward(x);
+        let x = self.gelu5.forward(x);
         self.value_output.forward(x)
     }
 }

@@ -6,6 +6,7 @@ use burn::tensor::backend::AutodiffBackend;
 use burn::optim::{AdamConfig, GradientsParams, Optimizer};
 use clap::Parser;
 use rand::RngCore;
+use rayon::prelude::*;
 use wyrand::WyRand;
 
 mod card;
@@ -31,7 +32,7 @@ struct Args {
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
 
-    #[arg(long, default_value_t = 32, help = "Number of games to collect per training iteration")]
+    #[arg(long, default_value_t = 256, help = "Number of games to collect per training iteration")]
     games_per_iteration: usize,
 
     #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
@@ -65,7 +66,7 @@ fn main() {
         println!("\n========== ITERATION {} ==========", iteration);
         println!("Collecting {} games...", args.games_per_iteration);
         
-        // Collect trajectories
+        // Collect trajectories (batched forward passes make this fast enough)
         let mut trajectories = Vec::new();
         let mut total_reward = 0.0;
         let mut total_score = 0;
@@ -73,10 +74,6 @@ fn main() {
         let mut total_steps = 0;
         
         for game_idx in 0..args.games_per_iteration {
-            if game_idx % 4 == 0 {
-                print!(".");
-                std::io::Write::flush(&mut std::io::stdout()).unwrap();
-            }
             let initial_state = create_initial_state(&args, &mut rng);
             let trajectory = collect_trajectory(initial_state, &model, &device, &mut rng);
             
@@ -90,7 +87,7 @@ fn main() {
                 wins += 1;
             }
             
-            if (game_idx + 1) % 8 == 0 || game_idx == args.games_per_iteration - 1 {
+            if (game_idx + 1) % 32 == 0 || game_idx == args.games_per_iteration - 1 {
                 println!("  Game {}/{}: Score={}, Steps={}, {}",
                     game_idx + 1, args.games_per_iteration,
                     final_score, trajectory.steps.len(),

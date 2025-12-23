@@ -73,14 +73,18 @@ fn main() {
         let mut total_steps = 0;
         
         for game_idx in 0..args.games_per_iteration {
+            if game_idx % 4 == 0 {
+                print!(".");
+                std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            }
             let initial_state = create_initial_state(&args, &mut rng);
             let trajectory = collect_trajectory(initial_state, &model, &device, &mut rng);
             
             let won = trajectory.terminal_reward >= 1.0;
-            let final_score = trajectory.steps.last().map(|s| s.state[0] * args.target_score as f64).unwrap_or(0.0) as u16;
+            let final_score = trajectory.final_score;
             
             total_reward += trajectory.terminal_reward;
-            total_score += final_score;
+            total_score += final_score as u64;
             total_steps += trajectory.steps.len();
             if won {
                 wins += 1;
@@ -144,32 +148,33 @@ fn collect_trajectory<B: Backend>(
     loop {
         if state.outcome() != Outcome::Undecided {
             trajectory.terminal_reward = state.terminal_reward();
+            trajectory.final_score = state.score;
             break;
         }
 
         let state_encoding = state.encode();
         let legal_moves: Vec<BalatroMove> = state.legal_moves().collect();
-        
+
         if legal_moves.is_empty() {
             trajectory.terminal_reward = state.terminal_reward();
+            trajectory.final_score = state.score;
             break;
         }
+
+        // Evaluate all legal actions in batch
+        let action_encodings: Vec<Vec<f64>> = legal_moves.iter().map(|m| m.encode()).collect();
+        let num_actions = legal_moves.len();
         
-        // Evaluate all legal actions
-        let mut action_scores = Vec::new();
-        let mut action_encodings = Vec::new();
+        // Batch all state and action encodings
+        let states_data: Vec<f64> = state_encoding.iter().copied().cycle().take(num_actions * rl::STATE_SIZE).collect();
+        let actions_data: Vec<f64> = action_encodings.iter().flatten().copied().collect();
         
-        for m in &legal_moves {
-            let action_encoding = m.encode();
-            action_encodings.push(action_encoding.clone());
-            
-            let state_tensor = Tensor::<B, 1>::from_floats(state_encoding.as_slice(), device).reshape([1, rl::STATE_SIZE]);
-            let action_tensor = Tensor::<B, 1>::from_floats(action_encoding.as_slice(), device).reshape([1, rl::ACTION_SIZE]);
-            
-            let score = model.forward_policy(state_tensor, action_tensor);
-            let score_val = score.into_scalar().elem::<f32>() as f64;
-            action_scores.push(score_val);
-        }
+        let states_tensor = Tensor::<B, 1>::from_floats(states_data.as_slice(), device).reshape([num_actions, rl::STATE_SIZE]);
+        let actions_tensor = Tensor::<B, 1>::from_floats(actions_data.as_slice(), device).reshape([num_actions, rl::ACTION_SIZE]);
+        
+        let scores = model.forward_policy(states_tensor, actions_tensor);
+        let scores_data = scores.squeeze::<1>().into_data();
+        let action_scores: Vec<f64> = scores_data.to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect();
         
         // Get value estimate for current state
         let state_tensor = Tensor::<B, 1>::from_floats(state_encoding.as_slice(), device).reshape([1, rl::STATE_SIZE]);

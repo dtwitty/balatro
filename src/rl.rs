@@ -99,6 +99,7 @@ pub struct Step {
 pub struct Trajectory {
     pub steps: Vec<Step>,
     pub terminal_reward: f64,
+    pub final_score: u16,
 }
 
 impl Trajectory {
@@ -106,6 +107,7 @@ impl Trajectory {
         Self {
             steps: Vec::new(),
             terminal_reward: 0.0,
+            final_score: 0,
         }
     }
     

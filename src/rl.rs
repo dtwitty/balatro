@@ -1,7 +1,4 @@
 use burn::prelude::{Backend, Config, Module};
-use burn::tensor::Tensor;
-use burn::optim::{AdamConfig, Optimizer};
-use burn::nn::loss::MseLoss;
 
 const DECK_SIZE: usize = 52;
 // State: Deck cards + Hand cards + (score, hands left, discards left).
@@ -16,36 +13,32 @@ pub struct ModelConfig {
 
 impl ModelConfig {
     pub fn init<B: Backend>(&self, device: &B::Device) -> Model<B> {
-        // Shared backbone for state encoding
-        let state_encoder = burn::nn::LinearConfig::new(STATE_SIZE, self.hidden_size).init(device);
+        // Shared backbone for state encoding (2 hidden layers)
+        let state_encoder1 = burn::nn::LinearConfig::new(STATE_SIZE, self.hidden_size).init(device);
         let gelu1 = burn::nn::Gelu::new();
-        
-        // Policy head: takes state + action (now with 2 hidden layers)
-        let policy_hidden1 = burn::nn::LinearConfig::new(self.hidden_size + ACTION_SIZE, self.hidden_size).init(device);
+        let state_encoder2 = burn::nn::LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
         let gelu2 = burn::nn::Gelu::new();
-        let policy_hidden2 = burn::nn::LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
+        
+        // Policy head: takes state features + action (1 hidden layer)
+        let policy_hidden = burn::nn::LinearConfig::new(self.hidden_size + ACTION_SIZE, self.hidden_size).init(device);
         let gelu3 = burn::nn::Gelu::new();
         let policy_output = burn::nn::LinearConfig::new(self.hidden_size, 1).init(device);
         
-        // Value head: takes only state (now with 2 hidden layers)
-        let value_hidden1 = burn::nn::LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
+        // Value head: takes state features (1 hidden layer)
+        let value_hidden = burn::nn::LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
         let gelu4 = burn::nn::Gelu::new();
-        let value_hidden2 = burn::nn::LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
-        let gelu5 = burn::nn::Gelu::new();
         let value_output = burn::nn::LinearConfig::new(self.hidden_size, 1).init(device);
 
         Model {
-            state_encoder,
+            state_encoder1,
             gelu1,
-            policy_hidden1,
+            state_encoder2,
             gelu2,
-            policy_hidden2,
+            policy_hidden,
             gelu3,
             policy_output,
-            value_hidden1,
+            value_hidden,
             gelu4,
-            value_hidden2,
-            gelu5,
             value_output,
         }
     }
@@ -53,49 +46,52 @@ impl ModelConfig {
 
 #[derive(Module, Debug)]
 pub struct Model<B: Backend> {
-    // Shared state encoder
-    pub state_encoder: burn::nn::Linear<B>,
+    // Shared state encoder (2 hidden layers)
+    pub state_encoder1: burn::nn::Linear<B>,
     pub gelu1: burn::nn::Gelu,
-    
-    // Policy head (2 hidden layers)
-    pub policy_hidden1: burn::nn::Linear<B>,
+    pub state_encoder2: burn::nn::Linear<B>,
     pub gelu2: burn::nn::Gelu,
-    pub policy_hidden2: burn::nn::Linear<B>,
+    
+    // Policy head (1 hidden layer)
+    pub policy_hidden: burn::nn::Linear<B>,
     pub gelu3: burn::nn::Gelu,
     pub policy_output: burn::nn::Linear<B>,
     
-    // Value head (2 hidden layers)
-    pub value_hidden1: burn::nn::Linear<B>,
+    // Value head (1 hidden layer)
+    pub value_hidden: burn::nn::Linear<B>,
     pub gelu4: burn::nn::Gelu,
-    pub value_hidden2: burn::nn::Linear<B>,
-    pub gelu5: burn::nn::Gelu,
     pub value_output: burn::nn::Linear<B>,
 }
 
 impl<B: Backend> Model<B> {
     /// Forward pass for policy: takes state encoding + action encoding, returns action score
     pub fn forward_policy(&self, state: burn::tensor::Tensor<B, 2>, action: burn::tensor::Tensor<B, 2>) -> burn::tensor::Tensor<B, 2> {
-        let state_features = self.state_encoder.forward(state);
+        // 2-layer state encoder
+        let state_features = self.state_encoder1.forward(state);
         let state_features = self.gelu1.forward(state_features);
+        let state_features = self.state_encoder2.forward(state_features);
+        let state_features = self.gelu2.forward(state_features);
         
         // Concatenate state features with action encoding
         let combined = burn::tensor::Tensor::cat(vec![state_features, action], 1);
-        let x = self.policy_hidden1.forward(combined);
-        let x = self.gelu2.forward(x);
-        let x = self.policy_hidden2.forward(x);
+        
+        // 1-layer policy head
+        let x = self.policy_hidden.forward(combined);
         let x = self.gelu3.forward(x);
         self.policy_output.forward(x)
     }
     
     /// Forward pass for value: takes only state encoding, returns state value
     pub fn forward_value(&self, state: burn::tensor::Tensor<B, 2>) -> burn::tensor::Tensor<B, 2> {
-        let state_features = self.state_encoder.forward(state);
+        // 2-layer state encoder
+        let state_features = self.state_encoder1.forward(state);
         let state_features = self.gelu1.forward(state_features);
+        let state_features = self.state_encoder2.forward(state_features);
+        let state_features = self.gelu2.forward(state_features);
         
-        let x = self.value_hidden1.forward(state_features);
+        // 1-layer value head
+        let x = self.value_hidden.forward(state_features);
         let x = self.gelu4.forward(x);
-        let x = self.value_hidden2.forward(x);
-        let x = self.gelu5.forward(x);
         self.value_output.forward(x)
     }
 }
@@ -105,7 +101,6 @@ impl<B: Backend> Model<B> {
 pub struct Step {
     pub state: Vec<f64>,
     pub action: Vec<f64>,
-    pub reward: f64,
     pub value: f64,
     pub log_prob: f64,
     pub all_actions: Vec<Vec<f64>>, // All legal action encodings for recomputing probabilities
@@ -180,7 +175,6 @@ pub struct PPOConfig {
     pub learning_rate: f64,
     pub gamma: f64,
     pub lambda: f64,
-    pub clip_epsilon: f64,
     pub value_coef: f64,
     pub entropy_coef: f64,
     pub epochs: usize,
@@ -194,7 +188,6 @@ impl Default for PPOConfig {
             learning_rate: 3e-4,
             gamma: 0.99,
             lambda: 0.95,
-            clip_epsilon: 0.2,
             value_coef: 0.5,
             entropy_coef: 0.01,
             epochs: 4,

@@ -1,10 +1,7 @@
 #![allow(dead_code)]
 
-use crate::card::Card;
 use crate::hand_lut;
 use crate::low_level::{CardSet, index_to_card};
-use burn::Tensor;
-use std::char::MAX;
 use std::hash::Hash;
 use wyrand::WyRand;
 
@@ -26,13 +23,7 @@ impl BalatroState {
     pub fn encode(&self) -> Vec<f64> {
         let mut encoding = Vec::with_capacity(107);
 
-        // Push normalized remaining score.
-        let remaining_score = if self.score >= self.target_score {
-            0
-        } else {
-            self.target_score - self.score
-        } as f64
-            / MAX_SCORE;
+        // Push normalized score as fraction of target
         encoding.push(self.score as f64 / self.target_score as f64);
 
         // Push normalized hands left and discards left.

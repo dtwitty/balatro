@@ -1,12 +1,11 @@
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::low_level::CardSet;
 use burn::prelude::*;
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::Tensor;
 use burn::tensor::backend::AutodiffBackend;
 use burn::optim::{AdamConfig, GradientsParams, Optimizer};
 use clap::Parser;
 use rand::RngCore;
-use rayon::prelude::*;
 use wyrand::WyRand;
 
 mod card;
@@ -32,8 +31,23 @@ struct Args {
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
 
-    #[arg(long, default_value_t = 256, help = "Number of games to collect per training iteration")]
+    #[arg(long, default_value_t = 512, help = "Number of games to collect per training iteration")]
     games_per_iteration: usize,
+    
+    #[arg(long, default_value_t = 100, help = "Starting target score for curriculum")]
+    curriculum_start: u16,
+    
+    #[arg(long, default_value_t = 1200, help = "Final target score for curriculum")]
+    curriculum_end: u16,
+    
+    #[arg(long, default_value_t = 50, help = "Score increment for curriculum")]
+    curriculum_step: u16,
+    
+    #[arg(long, default_value_t = 0.75, help = "Win rate threshold to advance curriculum (0.0-1.0)")]
+    curriculum_threshold: f64,
+    
+    #[arg(long, default_value_t = 5, help = "Number of iterations to evaluate before advancing curriculum")]
+    curriculum_eval_iters: usize,
 
     #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
     iterations: usize,
@@ -56,16 +70,22 @@ fn main() {
         .with_weight_decay(Some(burn::optim::decay::WeightDecayConfig::new(ppo_config.weight_decay as f32)))
         .init();
     
-    println!("Starting PPO training...");
-    println!("Target score: {}, Initial hands: {}, Initial discards: {}", 
-        args.target_score, args.initial_hands, args.initial_discards);
+    println!("Starting PPO training with curriculum learning...");
+    println!("Curriculum: {} -> {} (step {}), Threshold: {:.1}%", 
+        args.curriculum_start, args.curriculum_end, args.curriculum_step, args.curriculum_threshold * 100.0);
+    println!("Initial hands: {}, Initial discards: {}", args.initial_hands, args.initial_discards);
     println!("Games per iteration: {}, Total iterations: {}", 
         args.games_per_iteration, args.iterations);
+    
+    // Curriculum state
+    let mut current_target = args.curriculum_start;
+    let mut recent_win_rates = Vec::new();
     
     for iteration in 0..args.iterations {
         let mut rng = WyRand::new(seed + iteration as u64);
         
         println!("\n========== ITERATION {} ==========", iteration);
+        println!("Current Target: {} (Curriculum: {} -> {})", current_target, args.curriculum_start, args.curriculum_end);
         println!("Collecting {} games...", args.games_per_iteration);
         
         // Collect trajectories (batched forward passes make this fast enough)
@@ -76,7 +96,7 @@ fn main() {
         let mut total_steps = 0;
         
         for game_idx in 0..args.games_per_iteration {
-            let initial_state = create_initial_state(&args, &mut rng);
+            let initial_state = create_initial_state_with_target(&args, current_target, &mut rng);
             let trajectory = collect_trajectory(initial_state, &model, &device, &mut rng);
             
             let won = trajectory.terminal_reward >= 1.0;
@@ -108,8 +128,27 @@ fn main() {
         println!("\n--- Collection Summary ---");
         println!("  Win Rate: {}/{} ({:.1}%)", wins, args.games_per_iteration, win_rate * 100.0);
         println!("  Avg Reward: {:.4}", avg_reward);
-        println!("  Avg Score: {:.1}/{}", avg_score, args.target_score);
+        println!("  Avg Score: {:.1}/{}", avg_score, current_target);
         println!("  Avg Steps: {:.1}", avg_steps);
+        
+        // Track win rate for curriculum advancement
+        recent_win_rates.push(win_rate);
+        if recent_win_rates.len() > args.curriculum_eval_iters {
+            recent_win_rates.remove(0);
+        }
+        
+        // Check if we should advance curriculum
+        if recent_win_rates.len() == args.curriculum_eval_iters {
+            let avg_win_rate = recent_win_rates.iter().sum::<f64>() / recent_win_rates.len() as f64;
+            if avg_win_rate >= args.curriculum_threshold && current_target < args.curriculum_end {
+                let new_target = (current_target + args.curriculum_step).min(args.curriculum_end);
+                println!("\n🎓 CURRICULUM ADVANCEMENT! Win rate {:.1}% >= {:.1}% threshold", 
+                    avg_win_rate * 100.0, args.curriculum_threshold * 100.0);
+                println!("   Advancing from target {} -> {}", current_target, new_target);
+                current_target = new_target;
+                recent_win_rates.clear();
+            }
+        }
         
         // Train on collected trajectories
         println!("\nTraining on {} total steps...", total_steps);
@@ -120,14 +159,14 @@ fn main() {
     println!("Training complete!");
 }
 
-fn create_initial_state(args: &Args, rng: &mut WyRand) -> BalatroState {
+fn create_initial_state_with_target(args: &Args, target_score: u16, rng: &mut WyRand) -> BalatroState {
     let deck = CardSet::new_deck();
     let (hand, deck) = deck
         .draw_multiple(args.initial_hand_size as usize, rng)
         .unwrap();
 
     BalatroState {
-        target_score: args.target_score,
+        target_score,
         score: 0,
         discards_left: args.initial_discards,
         hands_left: args.initial_hands,
@@ -190,15 +229,13 @@ fn collect_trajectory<B: Backend>(
         let action_idx = sample_from_distribution(&probs, rng);
         let chosen_action = legal_moves[action_idx];
         
-        // Store BOTH raw score and log prob for proper gradient computation
-        let raw_score = action_scores[action_idx];
+        // Store log probability for training
         let log_prob = probs[action_idx].ln();
         
         // Record step
         trajectory.add_step(rl::Step {
             state: state_encoding,
             action: action_encodings[action_idx].clone(),
-            reward: 0.0,
             value: value_estimate,
             log_prob,
             all_actions: action_encodings,
@@ -287,9 +324,6 @@ fn train_ppo<B: AutodiffBackend>(
             let batch_legal_actions: Vec<Vec<Vec<f64>>> = all_legal_actions[batch_start..batch_end].to_vec();
             let batch_action_indices: Vec<usize> = all_action_indices[batch_start..batch_end].to_vec();
             
-            let advantages_tensor = Tensor::<B, 1>::from_floats(batch_advantages.as_slice(), device);
-            let returns_tensor = Tensor::<B, 1>::from_floats(batch_returns.as_slice(), device);
-            
             // Compute policy loss by evaluating all legal actions for each state
             let mut total_policy_loss = None;
             
@@ -314,7 +348,8 @@ fn train_ppo<B: AutodiffBackend>(
                 let max_score = scores_flat.clone().max();
                 let exp_scores = (scores_flat.clone() - max_score.clone()).exp();
                 let sum_exp = exp_scores.clone().sum();
-                let log_probs = scores_flat - max_score - sum_exp.log();
+                let log_probs = scores_flat - max_score - sum_exp.clone().log();
+                let probs = exp_scores.clone() / sum_exp;
                 
                 // Get log prob of chosen action (keep in tensor space for gradients)
                 let chosen_log_prob = log_probs.clone().slice([chosen_idx..chosen_idx+1]);
@@ -323,9 +358,13 @@ fn train_ppo<B: AutodiffBackend>(
                 let advantage_tensor = Tensor::<B, 1>::from_floats([advantage], device);
                 let sample_policy_loss = -(chosen_log_prob * advantage_tensor).sum();
                 
+                // Entropy bonus: -sum(p * log(p)) to encourage exploration
+                let entropy = -(probs.clone() * log_probs).sum();
+                let entropy_bonus = entropy * config.entropy_coef;
+                
                 total_policy_loss = Some(match total_policy_loss {
-                    None => sample_policy_loss,
-                    Some(acc) => acc + sample_policy_loss,
+                    None => sample_policy_loss - entropy_bonus,
+                    Some(acc) => acc + sample_policy_loss - entropy_bonus,
                 });
             }
             

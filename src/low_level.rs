@@ -3,6 +3,72 @@ use crate::card::{Card, Rank, Suit};
 use rand::Rng;
 use strum::VariantArray;
 
+/// Represents a permutation of the four suits.
+/// Maps Spades -> perm[0], Clubs -> perm[1], Hearts -> perm[2], Diamonds -> perm[3]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuitPermutation {
+    perm: [Suit; 4],
+}
+
+impl SuitPermutation {
+    /// Create a new suit permutation
+    pub fn new(spades_to: Suit, clubs_to: Suit, hearts_to: Suit, diamonds_to: Suit) -> Self {
+        SuitPermutation {
+            perm: [spades_to, clubs_to, hearts_to, diamonds_to],
+        }
+    }
+
+    /// Identity permutation (no change)
+    pub fn identity() -> Self {
+        SuitPermutation::new(Suit::Spades, Suit::Clubs, Suit::Hearts, Suit::Diamonds)
+    }
+
+    /// Apply this permutation to a suit
+    pub fn apply(&self, suit: Suit) -> Suit {
+        match suit {
+            Suit::Spades => self.perm[0],
+            Suit::Clubs => self.perm[1],
+            Suit::Hearts => self.perm[2],
+            Suit::Diamonds => self.perm[3],
+        }
+    }
+
+    /// Generate all 24 suit permutations
+    pub fn all_permutations() -> Vec<SuitPermutation> {
+        use Suit::*;
+        let suits = [Spades, Clubs, Hearts, Diamonds];
+        let mut result = Vec::with_capacity(24);
+
+        // Generate all permutations using Heap's algorithm
+        fn heap_permute(suits: &mut [Suit], k: usize, result: &mut Vec<SuitPermutation>) {
+            if k == 1 {
+                result.push(SuitPermutation::new(suits[0], suits[1], suits[2], suits[3]));
+            } else {
+                heap_permute(suits, k - 1, result);
+                for i in 0..k - 1 {
+                    if k % 2 == 0 {
+                        suits.swap(i, k - 1);
+                    } else {
+                        suits.swap(0, k - 1);
+                    }
+                    heap_permute(suits, k - 1, result);
+                }
+            }
+        }
+
+        let mut suits_mut = suits;
+        heap_permute(&mut suits_mut, 4, &mut result);
+        result
+    }
+}
+
+impl Card {
+    /// Apply a suit permutation to this card
+    pub fn permute_suit(self, perm: &SuitPermutation) -> Card {
+        Card::new(perm.apply(self.suit()), self.rank())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub struct CardSet(pub u64);
 
@@ -95,6 +161,15 @@ impl CardSet {
             remaining = new_remaining;
         }
         Some((drawn, remaining))
+    }
+
+    /// Apply a suit permutation to all cards in this set
+    pub fn permute_suits(&self, perm: &SuitPermutation) -> CardSet {
+        let mut result = CardSet::empty();
+        for card in self.iter() {
+            result = result.insert(card.permute_suit(perm));
+        }
+        result
     }
 
     pub fn combinations<const N: usize>(self) -> CombinationIterator {
@@ -586,5 +661,85 @@ mod tests {
         let bits = 0b111u64;
         assert_eq!(select(bits, 3), None);
         assert_eq!(select(bits, 100), None);
+    }
+
+    #[test]
+    fn test_suit_permutation_identity() {
+        let perm = SuitPermutation::identity();
+        assert_eq!(perm.apply(Suit::Spades), Suit::Spades);
+        assert_eq!(perm.apply(Suit::Clubs), Suit::Clubs);
+        assert_eq!(perm.apply(Suit::Hearts), Suit::Hearts);
+        assert_eq!(perm.apply(Suit::Diamonds), Suit::Diamonds);
+    }
+
+    #[test]
+    fn test_suit_permutation_count() {
+        let perms = SuitPermutation::all_permutations();
+        assert_eq!(perms.len(), 24, "Should have exactly 24 permutations (4!)");
+    }
+
+    #[test]
+    fn test_suit_permutation_uniqueness() {
+        let perms = SuitPermutation::all_permutations();
+        // Check all permutations are unique
+        for i in 0..perms.len() {
+            for j in (i + 1)..perms.len() {
+                assert_ne!(perms[i], perms[j], "Permutations {} and {} should be different", i, j);
+            }
+        }
+    }
+
+    #[test]
+    fn test_suit_permutation_is_valid() {
+        let perms = SuitPermutation::all_permutations();
+        // Each permutation should map to all 4 suits exactly once
+        for perm in &perms {
+            let mut mapped = vec![
+                perm.apply(Suit::Spades),
+                perm.apply(Suit::Clubs),
+                perm.apply(Suit::Hearts),
+                perm.apply(Suit::Diamonds),
+            ];
+            mapped.sort();
+            let mut expected = vec![Suit::Spades, Suit::Clubs, Suit::Hearts, Suit::Diamonds];
+            expected.sort();
+            assert_eq!(mapped, expected, "Permutation should be a bijection");
+        }
+    }
+
+    #[test]
+    fn test_card_permute_suit() {
+        let card = Card::new(Suit::Spades, Rank::Ace);
+        let perm = SuitPermutation::new(Suit::Hearts, Suit::Diamonds, Suit::Clubs, Suit::Spades);
+        let permuted = card.permute_suit(&perm);
+        assert_eq!(permuted.suit(), Suit::Hearts);
+        assert_eq!(permuted.rank(), Rank::Ace);
+    }
+
+    #[test]
+    fn test_cardset_permute_suits() {
+        let mut set = CardSet::empty();
+        set = set.insert(Card::new(Suit::Spades, Rank::Ace));
+        set = set.insert(Card::new(Suit::Spades, Rank::King));
+        set = set.insert(Card::new(Suit::Hearts, Rank::Queen));
+
+        let perm = SuitPermutation::new(Suit::Clubs, Suit::Diamonds, Suit::Spades, Suit::Hearts);
+        let permuted = set.permute_suits(&perm);
+
+        // Check that cards got remapped correctly
+        assert!(permuted.contains(Card::new(Suit::Clubs, Rank::Ace)));
+        assert!(permuted.contains(Card::new(Suit::Clubs, Rank::King)));
+        assert!(permuted.contains(Card::new(Suit::Spades, Rank::Queen)));
+        assert_eq!(permuted.len(), 3);
+    }
+
+    #[test]
+    fn test_cardset_permute_preserves_size() {
+        let deck = CardSet::new_deck();
+        let perm = SuitPermutation::new(Suit::Diamonds, Suit::Hearts, Suit::Clubs, Suit::Spades);
+        let permuted = deck.permute_suits(&perm);
+        
+        assert_eq!(deck.len(), 52);
+        assert_eq!(permuted.len(), 52);
     }
 }

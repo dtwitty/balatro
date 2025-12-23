@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crate::hand_lut;
-use crate::low_level::{CardSet, index_to_card};
+use crate::low_level::{CardSet, index_to_card, SuitPermutation};
 use std::hash::Hash;
 use wyrand::WyRand;
 
@@ -52,6 +52,18 @@ impl BalatroState {
 
         encoding
     }
+
+    /// Apply a suit permutation to this state (for data augmentation)
+    pub fn permute_suits(&self, perm: &SuitPermutation) -> Self {
+        BalatroState {
+            target_score: self.target_score,
+            score: self.score,
+            discards_left: self.discards_left,
+            hands_left: self.hands_left,
+            hand: self.hand.permute_suits(perm),
+            deck: self.deck.permute_suits(perm),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -86,6 +98,14 @@ impl BalatroMove {
         }
 
         encoding
+    }
+
+    /// Apply a suit permutation to this move (for data augmentation)
+    pub fn permute_suits(&self, perm: &SuitPermutation) -> Self {
+        match self {
+            BalatroMove::Play(hand) => BalatroMove::Play(hand.permute_suits(perm)),
+            BalatroMove::Discard(hand) => BalatroMove::Discard(hand.permute_suits(perm)),
+        }
     }
 }
 

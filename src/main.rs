@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::low_level::{CardSet, SuitPermutation};
 use burn::prelude::*;
@@ -68,7 +66,7 @@ struct Args {
     batch_size: usize,
 }
 
-type MyBackend = burn::backend::Autodiff<burn::backend::Wgpu>;
+type MyBackend = burn::backend::Autodiff<burn::backend::LibTorch<f32>>;
 
 fn main() {
     let args = Args::parse();
@@ -86,7 +84,11 @@ fn main() {
     println!("====================\n");
 
     let model_config = rl::ModelConfig { hidden_size: args.hidden_size };
-    let device = <MyBackend as Backend>::Device::default();
+    
+    // Use Metal (MPS) device on macOS for GPU acceleration
+    let device = burn::backend::libtorch::LibTorchDevice::Mps;
+    println!("Using device: {:?}", device);
+    
     let mut model = model_config.init::<MyBackend>(&device);
     
     let ppo_config = rl::PPOConfig {
@@ -457,42 +459,70 @@ fn train_ppo<B: AutodiffBackend>(
             let batch_legal_actions: Vec<Vec<Vec<f64>>> = all_legal_actions[batch_start..batch_end].to_vec();
             let batch_action_indices: Vec<usize> = all_action_indices[batch_start..batch_end].to_vec();
             
-            // Compute policy loss by evaluating all legal actions for each state
-            let mut total_policy_loss = None;
-            let mut total_entropy = None;
+            // Compute policy loss - batch all state-action pairs across all samples
+            // First, collect all state-action pairs and track which sample they belong to
+            let mut all_states_data = Vec::new();
+            let mut all_actions_data = Vec::new();
+            let mut sample_action_counts = Vec::new();
             
             for i in 0..batch_size {
                 let state = &batch_states[i];
                 let legal_actions = &batch_legal_actions[i];
-                let chosen_idx = batch_action_indices[i];
-                let advantage = batch_advantages[i];
-                let old_log_prob = all_old_log_probs[batch_start + i];
-                
-                // Evaluate all legal actions
                 let num_actions = legal_actions.len();
-                let states_data: Vec<f64> = state.iter().copied().cycle().take(num_actions * rl::STATE_SIZE).collect();
-                let actions_data: Vec<f64> = legal_actions.iter().flatten().copied().collect();
+                sample_action_counts.push(num_actions);
                 
-                let states_tensor = Tensor::<B, 1>::from_floats(states_data.as_slice(), device).reshape([num_actions, rl::STATE_SIZE]);
-                let actions_tensor = Tensor::<B, 1>::from_floats(actions_data.as_slice(), device).reshape([num_actions, rl::ACTION_SIZE]);
+                // Replicate state for each action
+                for _ in 0..num_actions {
+                    all_states_data.extend_from_slice(state);
+                }
                 
-                let scores = model.forward_policy(states_tensor, actions_tensor);
-                let scores_flat = scores.flatten::<1>(0, 1);
+                // Add all actions
+                for action in legal_actions {
+                    all_actions_data.extend_from_slice(action);
+                }
+            }
+            
+            // Single GPU transfer for all state-action pairs in the batch
+            let total_pairs = sample_action_counts.iter().sum::<usize>();
+            let all_states_tensor = Tensor::<B, 1>::from_floats(all_states_data.as_slice(), device).reshape([total_pairs, rl::STATE_SIZE]);
+            let all_actions_tensor = Tensor::<B, 1>::from_floats(all_actions_data.as_slice(), device).reshape([total_pairs, rl::ACTION_SIZE]);
+            
+            // Single forward pass for all pairs
+            let all_scores = model.forward_policy(all_states_tensor, all_actions_tensor);
+            let all_scores_flat = all_scores.flatten::<1>(0, 1);
+            
+            // Batch old_log_probs and advantages to GPU once
+            let batch_old_log_probs = &all_old_log_probs[batch_start..batch_end];
+            let old_log_probs_tensor = Tensor::<B, 1>::from_floats(batch_old_log_probs, device);
+            let advantages_tensor = Tensor::<B, 1>::from_floats(batch_advantages.as_slice(), device);
+            
+            // Now process each sample's portion of the scores
+            let mut total_policy_loss = None;
+            let mut total_entropy = None;
+            let mut offset = 0;
+            
+            for i in 0..batch_size {
+                let num_actions = sample_action_counts[i];
+                let chosen_idx = batch_action_indices[i];
+                
+                // Extract scores for this sample
+                let scores_flat = all_scores_flat.clone().slice([offset..offset+num_actions]);
+                offset += num_actions;
                 
                 // Compute log probability using softmax
                 let max_score = scores_flat.clone().max();
                 let exp_scores = (scores_flat.clone() - max_score.clone()).exp();
                 let sum_exp = exp_scores.clone().sum();
                 let log_probs = scores_flat - max_score - sum_exp.clone().log();
-                let probs = exp_scores.clone() / sum_exp;
+                let probs = exp_scores / sum_exp;
                 
-                // Get log prob of chosen action (keep in tensor space for gradients)
+                // Get log prob of chosen action
                 let chosen_log_prob = log_probs.clone().slice([chosen_idx..chosen_idx+1]);
                 
-                // PPO clipped objective with importance sampling ratio
-                let old_log_prob_tensor = Tensor::<B, 1>::from_floats([old_log_prob], device);
+                // PPO clipped objective with importance sampling ratio (slice from batched tensors)
+                let old_log_prob_tensor = old_log_probs_tensor.clone().slice([i..i+1]);
                 let ratio = (chosen_log_prob.clone() - old_log_prob_tensor).exp();
-                let advantage_tensor = Tensor::<B, 1>::from_floats([advantage], device);
+                let advantage_tensor = advantages_tensor.clone().slice([i..i+1]);
                 
                 // Clipped surrogate objective: min(ratio * A, clip(ratio, 1-ε, 1+ε) * A)
                 let unclipped = ratio.clone() * advantage_tensor.clone();
@@ -524,26 +554,17 @@ fn train_ppo<B: AutodiffBackend>(
             let entropy = total_entropy.unwrap() / (batch_size as f64);
             let entropy_bonus = entropy.clone() * config.entropy_coef;
             
-            // Compute value loss - keep in tensor space for gradients
-            let mut total_value_loss = None;
-            for i in 0..batch_size {
-                let state = &batch_states[i];
-                let return_val = batch_returns[i];
-                
-                let state_data: Vec<f64> = state.iter().copied().collect();
-                let state_tensor = Tensor::<B, 1>::from_floats(state_data.as_slice(), device).reshape([1, rl::STATE_SIZE]);
-                let value_pred = model.forward_value(state_tensor).flatten::<1>(0, 1);
-                
-                // Compute error in tensor space
-                let return_tensor = Tensor::<B, 1>::from_floats([return_val], device);
-                let error = (value_pred - return_tensor).powf_scalar(2.0).sum();
-                
-                total_value_loss = Some(match total_value_loss {
-                    None => error,
-                    Some(acc) => acc + error,
-                });
-            }
-            let value_loss = total_value_loss.unwrap() / (batch_size as f64);
+            // Compute value loss - batch all states in single GPU transfer
+            let batch_states_flat: Vec<f64> = batch_states.iter().flatten().copied().collect();
+            let batch_states_tensor = Tensor::<B, 1>::from_floats(batch_states_flat.as_slice(), device).reshape([batch_size, rl::STATE_SIZE]);
+            let batch_values = model.forward_value(batch_states_tensor).flatten::<1>(0, 1);
+            
+            // Convert returns to tensor
+            let batch_returns_tensor = Tensor::<B, 1>::from_floats(batch_returns.as_slice(), device);
+            
+            // Compute MSE loss in tensor space
+            let value_errors = (batch_values - batch_returns_tensor).powf_scalar(2.0);
+            let value_loss = value_errors.mean();
             
             // Extract scalars for logging
             let policy_loss_scalar = policy_loss.clone().into_scalar().elem::<f32>() as f64;

@@ -11,6 +11,7 @@ pub fn collect_trajectory<B: Backend>(
     model: &rl::Model<B>,
     device: &B::Device,
     rng: &mut WyRand,
+    temperature: f64,
 ) -> rl::Trajectory {
     let mut trajectory = rl::Trajectory::new();
     
@@ -71,9 +72,12 @@ pub fn collect_trajectory<B: Backend>(
             let scores_flat = scores.flatten::<1>(0, 1);
             let action_scores: Vec<f64> = scores_flat.into_data().to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect();
             
+            // Apply temperature to control exploration (higher temp = more exploration)
+            let scaled_scores: Vec<f64> = action_scores.iter().map(|&s| s / temperature).collect();
+            
             // Use softmax to get proper probabilities
-            let max_score = action_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let exp_scores: Vec<f64> = action_scores.iter().map(|&s| (s - max_score).exp()).collect();
+            let max_score = scaled_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let exp_scores: Vec<f64> = scaled_scores.iter().map(|&s| (s - max_score).exp()).collect();
             let sum_exp: f64 = exp_scores.iter().sum();
             let probs: Vec<f64> = exp_scores.iter().map(|&e| e / sum_exp).collect();
             

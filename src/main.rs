@@ -36,13 +36,13 @@ struct Args {
     #[arg(long, default_value_t = 100, help = "Starting target score for curriculum")]
     curriculum_start: u16,
     
-    #[arg(long, default_value_t = 1200, help = "Final target score for curriculum")]
+    #[arg(long, default_value_t = 1500, help = "Final target score for curriculum")]
     curriculum_end: u16,
     
     #[arg(long, default_value_t = 100, help = "Score increment for curriculum")]
     curriculum_step: u16,
     
-    #[arg(long, default_value_t = 0.7, help = "Win rate threshold to advance curriculum (0.0-1.0)")]
+    #[arg(long, default_value_t = 0.9, help = "Win rate threshold to advance curriculum (0.0-1.0)")]
     curriculum_threshold: f64,
     
     #[arg(long, default_value_t = 5, help = "Number of iterations to evaluate before advancing curriculum")]
@@ -51,21 +51,25 @@ struct Args {
     #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
     iterations: usize,
 
-    #[arg(long, default_value_t = 64, help = "Number of games to collect per training iteration")]
+    #[arg(long, default_value_t = 128, help = "Number of games to collect per training iteration")]
     games_per_iteration: usize,
 
     // Model & Training Hyperparameters
-    #[arg(long, default_value_t = 256, help = "Model hidden layer size")]
+    #[arg(long, default_value_t = 128, help = "Model hidden layer size")]
     hidden_size: usize,
     
     #[arg(long, default_value_t = 1e-3, help = "Learning rate for optimizer")]
     learning_rate: f64,
     
-    #[arg(long, default_value_t = 3, help = "Number of training epochs per iteration")]
+    #[arg(long, default_value_t = 2, help = "Number of training epochs per iteration")]
     epochs: usize,
     
     #[arg(long, default_value_t = 32, help = "Training batch size")]
     batch_size: usize,
+    
+    // Exploration parameters
+    #[arg(long, default_value_t = 1.5, help = "Softmax temperature for action sampling (higher = more exploration)")]
+    temperature: f64,
 }
 
 type MyBackend = burn::backend::Autodiff<burn::backend::LibTorch<f32>>;
@@ -80,6 +84,7 @@ fn main() {
     println!("\n=== Configuration ===");
     println!("Model: hidden_size={}", args.hidden_size);
     println!("Training: lr={}, epochs={}, batch_size={}", args.learning_rate, args.epochs, args.batch_size);
+    println!("Exploration: temperature={:.2}", args.temperature);
     println!("Data: games_per_iteration={} ({}x augmented)", args.games_per_iteration, args.games_per_iteration * 24);
     println!("Curriculum: {} -> {} (step: {}, threshold: {:.1}%)", 
         args.curriculum_start, args.curriculum_end, args.curriculum_step, args.curriculum_threshold * 100.0);
@@ -129,6 +134,7 @@ fn main() {
             &model,
             &device,
             &mut rng,
+            args.temperature,
         );
         
         // Print collection summary
@@ -167,6 +173,7 @@ fn collect_games<B: Backend>(
     model: &rl::Model<B>,
     device: &B::Device,
     rng: &mut WyRand,
+    temperature: f64,
 ) -> (Vec<rl::Trajectory>, CollectionStats) {
     let mut trajectories = Vec::new();
     let mut total_reward = 0.0;
@@ -176,7 +183,7 @@ fn collect_games<B: Backend>(
     
     for game_idx in 0..args.games_per_iteration {
         let initial_state = create_initial_state(args, target_score, rng);
-        let trajectory = collection::collect_trajectory(initial_state, model, device, rng);
+        let trajectory = collection::collect_trajectory(initial_state, model, device, rng, temperature);
         
         let won = trajectory.terminal_reward >= 1.0;
         let final_score = trajectory.final_score;

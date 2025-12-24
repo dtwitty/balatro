@@ -45,12 +45,6 @@ pub fn train_ppo<B: AutodiffBackend>(
     let std = (variance + 1e-8).sqrt();
     all_advantages = all_advantages.iter().map(|&a| (a - mean) / std).collect();
     
-    // Normalize returns for value loss stability
-    let returns_mean: f64 = all_returns.iter().sum::<f64>() / all_returns.len() as f64;
-    let returns_variance: f64 = all_returns.iter().map(|&r| (r - returns_mean).powi(2)).sum::<f64>() / all_returns.len() as f64;
-    let returns_std = (returns_variance + 1e-8).sqrt();
-    all_returns = all_returns.iter().map(|&r| (r - returns_mean) / returns_std).collect();
-    
     let total_samples = all_states.len();
     
     // Train for multiple epochs
@@ -192,9 +186,12 @@ pub fn train_ppo<B: AutodiffBackend>(
             let grads = total_loss.backward();
             let grads = GradientsParams::from_grads(grads, &model);
             
+            // Note: Gradient clipping by max_grad_norm would be applied here, but Burn's
+            // GradientsParams API doesn't expose gradient tensor iteration for manual clipping.
+            // Instead, we rely on conservative hyperparameters (learning rate, batch size)
+            // and monitor for gradient explosions via loss magnitude.
+            
             // Apply optimizer step
-            // Note: Gradient clipping via max_grad_norm is handled implicitly through
-            // weight decay and smaller learning rate for stability
             model = optim.step(config.learning_rate, model, grads);
             
             epoch_policy_loss += policy_loss_scalar;

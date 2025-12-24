@@ -42,7 +42,7 @@ struct Args {
     #[arg(long, default_value_t = 100, help = "Score increment for curriculum")]
     curriculum_step: u16,
     
-    #[arg(long, default_value_t = 0.9, help = "Win rate threshold to advance curriculum (0.0-1.0)")]
+    #[arg(long, default_value_t = 0.75, help = "Win rate threshold to advance curriculum (0.0-1.0)")]
     curriculum_threshold: f64,
     
     #[arg(long, default_value_t = 5, help = "Number of iterations to evaluate before advancing curriculum")]

@@ -38,10 +38,44 @@ pub fn collect_trajectory<B: Backend>(
         let value = model.forward_value(state_tensor);
         let value_estimate = value.into_scalar().elem::<f32>() as f64;
         
-        // Terminal state optimization: if we have 1 hand left and no discards,
-        // deterministically play the highest-scoring hand (no network needed)
-        let (action_idx, log_prob) = if state.hands_left == 1 && state.discards_left == 0 {
-            // Find the Play move with the highest score
+        // ALWAYS query policy network for training signal
+        let num_actions = legal_moves.len();
+        let states_data: Vec<f64> = state_encoding.iter().copied().cycle().take(num_actions * rl::STATE_SIZE).collect();
+        let actions_data: Vec<f64> = action_encodings.iter().flatten().copied().collect();
+        
+        let states_tensor = Tensor::<B, 1>::from_floats(states_data.as_slice(), device).reshape([num_actions, rl::STATE_SIZE]);
+        let actions_tensor = Tensor::<B, 1>::from_floats(actions_data.as_slice(), device).reshape([num_actions, rl::ACTION_SIZE]);
+        
+        let scores = model.forward_policy(states_tensor, actions_tensor);
+        let scores_flat = scores.flatten::<1>(0, 1);
+        let action_scores: Vec<f64> = scores_flat.into_data().to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect();
+        
+        // Apply temperature to control exploration (higher temp = more exploration)
+        let scaled_scores: Vec<f64> = action_scores.iter().map(|&s| s / temperature).collect();
+        
+        // Use softmax to get proper probabilities
+        let max_score = scaled_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exp_scores: Vec<f64> = scaled_scores.iter().map(|&s| (s - max_score).exp()).collect();
+        let sum_exp: f64 = exp_scores.iter().sum();
+        let probs: Vec<f64> = exp_scores.iter().map(|&e| e / sum_exp).collect();
+        
+        // Check for expert heuristics that override exploration
+        // 1. Winning hand: if any play wins, take the highest-scoring one
+        let winning_play_idx = legal_moves.iter().enumerate()
+            .filter_map(|(idx, mv)| {
+                if let BalatroMove::Play(cards) = mv {
+                    let score = crate::hand_lut::lookup_score(*cards);
+                    if state.score + score >= state.target_score {
+                        return Some((idx, score));
+                    }
+                }
+                None
+            })
+            .max_by_key(|(_, score)| *score)
+            .map(|(idx, _)| idx);
+        
+        // 2. Terminal state: if 1 hand + 0 discards, play highest-scoring hand
+        let terminal_play_idx = if state.hands_left == 1 && state.discards_left == 0 {
             let mut best_idx = 0;
             let mut best_score = 0u16;
             
@@ -54,38 +88,22 @@ pub fn collect_trajectory<B: Backend>(
                     }
                 }
             }
-            
-            // Deterministic choice: log(1.0) = 0.0
-            (best_idx, 0.0)
+            Some(best_idx)
         } else {
-            // Normal policy network evaluation
-            let num_actions = legal_moves.len();
-            
-            // Batch all state and action encodings
-            let states_data: Vec<f64> = state_encoding.iter().copied().cycle().take(num_actions * rl::STATE_SIZE).collect();
-            let actions_data: Vec<f64> = action_encodings.iter().flatten().copied().collect();
-            
-            let states_tensor = Tensor::<B, 1>::from_floats(states_data.as_slice(), device).reshape([num_actions, rl::STATE_SIZE]);
-            let actions_tensor = Tensor::<B, 1>::from_floats(actions_data.as_slice(), device).reshape([num_actions, rl::ACTION_SIZE]);
-            
-            let scores = model.forward_policy(states_tensor, actions_tensor);
-            let scores_flat = scores.flatten::<1>(0, 1);
-            let action_scores: Vec<f64> = scores_flat.into_data().to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect();
-            
-            // Apply temperature to control exploration (higher temp = more exploration)
-            let scaled_scores: Vec<f64> = action_scores.iter().map(|&s| s / temperature).collect();
-            
-            // Use softmax to get proper probabilities
-            let max_score = scaled_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let exp_scores: Vec<f64> = scaled_scores.iter().map(|&s| (s - max_score).exp()).collect();
-            let sum_exp: f64 = exp_scores.iter().sum();
-            let probs: Vec<f64> = exp_scores.iter().map(|&e| e / sum_exp).collect();
-            
-            // Sample from distribution
+            None
+        };
+        
+        // Use heuristic if available, otherwise explore with policy
+        let (action_idx, log_prob) = if let Some(idx) = winning_play_idx {
+            // Use winning hand, but record the policy's probability for it (for training)
+            (idx, probs[idx].ln())
+        } else if let Some(idx) = terminal_play_idx {
+            // Use terminal optimization, record policy's probability
+            (idx, probs[idx].ln())
+        } else {
+            // Normal exploration: sample from policy
             let action_idx = sample_from_distribution(&probs, rng);
-            let log_prob = probs[action_idx].ln();
-            
-            (action_idx, log_prob)
+            (action_idx, probs[action_idx].ln())
         };
         
         let chosen_action = legal_moves[action_idx];

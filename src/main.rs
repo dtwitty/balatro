@@ -33,7 +33,7 @@ struct Args {
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
 
-    #[arg(long, default_value_t = 100, help = "Starting target score for curriculum")]
+    #[arg(long, default_value_t = 300, help = "Starting target score for curriculum")]
     curriculum_start: u16,
     
     #[arg(long, default_value_t = 1500, help = "Final target score for curriculum")]
@@ -51,30 +51,30 @@ struct Args {
     #[arg(long, default_value_t = 50, help = "Number of standard games in final exam")]
     exam_games: usize,
     
-    #[arg(long, default_value_t = 0.85, help = "Win rate required to pass final exam (0.0-1.0)")]
+    #[arg(long, default_value_t = 0.80, help = "Win rate required to pass final exam (0.0-1.0)")]
     exam_threshold: f64,
 
     #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
     iterations: usize,
 
-    #[arg(long, default_value_t = 128, help = "Number of games to collect per training iteration")]
+    #[arg(long, default_value_t = 256, help = "Number of games to collect per training iteration")]
     games_per_iteration: usize,
 
     // Model & Training Hyperparameters
-    #[arg(long, default_value_t = 128, help = "Model hidden layer size")]
+    #[arg(long, default_value_t = 256, help = "Model hidden layer size")]
     hidden_size: usize,
     
-    #[arg(long, default_value_t = 1e-3, help = "Learning rate for optimizer")]
+    #[arg(long, default_value_t = 3e-3, help = "Learning rate for optimizer")]
     learning_rate: f64,
     
-    #[arg(long, default_value_t = 2, help = "Number of training epochs per iteration")]
+    #[arg(long, default_value_t = 4, help = "Number of training epochs per iteration")]
     epochs: usize,
     
-    #[arg(long, default_value_t = 32, help = "Training batch size")]
+    #[arg(long, default_value_t = 64, help = "Training batch size")]
     batch_size: usize,
     
     // Exploration parameters
-    #[arg(long, default_value_t = 1.5, help = "Softmax temperature for action sampling (higher = more exploration)")]
+    #[arg(long, default_value_t = 1.2, help = "Softmax temperature for action sampling (higher = more exploration)")]
     temperature: f64,
 }
 

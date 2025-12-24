@@ -85,8 +85,8 @@ fn main() {
 
     let model_config = rl::ModelConfig { hidden_size: args.hidden_size };
     
-    // Use Metal (MPS) device on macOS for GPU acceleration
-    let device = burn::backend::libtorch::LibTorchDevice::Mps;
+    // Use CPU for faster iteration with small models
+    let device = burn::backend::libtorch::LibTorchDevice::Cpu;
     println!("Using device: {:?}", device);
     
     let mut model = model_config.init::<MyBackend>(&device);

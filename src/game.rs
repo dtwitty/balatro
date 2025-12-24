@@ -192,25 +192,17 @@ impl BalatroState {
 
     pub fn terminal_reward(&self) -> f64 {
         let score_ratio = self.score as f64 / self.target_score as f64;
+
+        // Base reward: 1 + tanh(score_ratio^2 - 1)
+        // This gives ~0 for losses, ~1 for close calls, ~2 for wins
+        let base_reward = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
         
-        if score_ratio >= 1.0 {
-            // Win: reward based on how efficiently we won
-            // Base reward of 1.0, with bonus for unused resources
-            let resource_efficiency = (self.hands_left as f64 + self.discards_left as f64) / 
-                                     (MAX_HANDS + MAX_DISCARDS);
-            1.0 + resource_efficiency * 0.5
+        // Penalize losing with remaining discards - should have tried to fish for better hands
+        if score_ratio < 1.0 && self.discards_left > 0 {
+            let discard_waste_penalty = (self.discards_left as f64 / MAX_DISCARDS) * 0.5;
+            base_reward - discard_waste_penalty
         } else {
-            // Loss: smooth reward based on score ratio, with penalty for wasted resources
-            // Use tanh to compress into reasonable range
-            let progress_reward = (score_ratio * score_ratio - 1.0).tanh();
-            
-            // Penalize wasted resources to encourage using all available actions
-            let resource_waste = (self.hands_left as f64 + self.discards_left as f64) / 
-                                (MAX_HANDS + MAX_DISCARDS);
-            let waste_penalty = resource_waste * 0.3;
-            
-            // Ensure reward stays negative for losses but provides gradient signal
-            (progress_reward - waste_penalty).max(-1.0)
+            base_reward
         }
     }
 }

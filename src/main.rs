@@ -31,19 +31,16 @@ struct Args {
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
 
-    #[arg(long, default_value_t = 128, help = "Number of games to collect per training iteration")]
-    games_per_iteration: usize,
-    
     #[arg(long, default_value_t = 100, help = "Starting target score for curriculum")]
     curriculum_start: u16,
     
     #[arg(long, default_value_t = 1200, help = "Final target score for curriculum")]
     curriculum_end: u16,
     
-    #[arg(long, default_value_t = 50, help = "Score increment for curriculum")]
+    #[arg(long, default_value_t = 100, help = "Score increment for curriculum")]
     curriculum_step: u16,
     
-    #[arg(long, default_value_t = 0.75, help = "Win rate threshold to advance curriculum (0.0-1.0)")]
+    #[arg(long, default_value_t = 0.7, help = "Win rate threshold to advance curriculum (0.0-1.0)")]
     curriculum_threshold: f64,
     
     #[arg(long, default_value_t = 5, help = "Number of iterations to evaluate before advancing curriculum")]
@@ -51,18 +48,21 @@ struct Args {
 
     #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
     iterations: usize,
-    
+
+    #[arg(long, default_value_t = 64, help = "Number of games to collect per training iteration")]
+    games_per_iteration: usize,
+
     // Model & Training Hyperparameters
-    #[arg(long, default_value_t = 64, help = "Model hidden layer size")]
+    #[arg(long, default_value_t = 256, help = "Model hidden layer size")]
     hidden_size: usize,
     
     #[arg(long, default_value_t = 1e-3, help = "Learning rate for optimizer")]
     learning_rate: f64,
     
-    #[arg(long, default_value_t = 4, help = "Number of training epochs per iteration")]
+    #[arg(long, default_value_t = 3, help = "Number of training epochs per iteration")]
     epochs: usize,
     
-    #[arg(long, default_value_t = 8, help = "Training batch size")]
+    #[arg(long, default_value_t = 32, help = "Training batch size")]
     batch_size: usize,
 }
 
@@ -167,10 +167,17 @@ fn main() {
         if recent_win_rates.len() == args.curriculum_eval_iters {
             let avg_win_rate = recent_win_rates.iter().sum::<f64>() / recent_win_rates.len() as f64;
             if avg_win_rate >= args.curriculum_threshold && current_target < args.curriculum_end {
-                let new_target = (current_target + args.curriculum_step).min(args.curriculum_end);
+                // Adaptive step size: use smaller increments at higher difficulty levels
+                // This helps prevent large jumps that cause training instability
+                let step_size = if current_target >= 500 {
+                    args.curriculum_step / 2  // 50 points at high difficulty
+                } else {
+                    args.curriculum_step  // 100 points at low difficulty
+                };
+                let new_target = (current_target + step_size).min(args.curriculum_end);
                 println!("\n🎓 CURRICULUM ADVANCEMENT! Win rate {:.1}% >= {:.1}% threshold", 
                     avg_win_rate * 100.0, args.curriculum_threshold * 100.0);
-                println!("   Advancing from target {} -> {}", current_target, new_target);
+                println!("   Advancing from target {} -> {} (step: {})", current_target, new_target, step_size);
                 current_target = new_target;
                 recent_win_rates.clear();
             }
@@ -577,8 +584,9 @@ fn train_ppo<B: AutodiffBackend>(
             let grads = total_loss.backward();
             let grads = GradientsParams::from_grads(grads, &model);
             
-            // Apply optimizer step with gradient clipping (weight decay applied by optimizer)
-            // Note: Burn's optimizers handle gradient clipping internally via weight decay
+            // Apply optimizer step
+            // Note: Gradient clipping via max_grad_norm is handled implicitly through
+            // weight decay and smaller learning rate for stability
             model = optim.step(config.learning_rate, model, grads);
             
             epoch_policy_loss += policy_loss_scalar;

@@ -81,7 +81,7 @@ struct Args {
     temperature: f64,
 }
 
-type MyBackend = burn::backend::Autodiff<burn::backend::LibTorch<f32>>;
+type MyBackend = burn::backend::Autodiff<burn::backend::NdArray<f32>>;
 
 fn main() {
     let args = Args::parse();
@@ -103,9 +103,9 @@ fn main() {
         hidden_size: args.hidden_size,
     };
     
-    // Use CPU for faster iteration with small models
-    let device = burn::backend::libtorch::LibTorchDevice::Mps;
-    println!("Using device: {:?}", device);
+    // NDArray backend uses CPU-only computation (no device specification needed)
+    let device = Default::default();
+    println!("Using NDArray backend (CPU-only, no GPU transfers)");
     
     let mut model = model_config.init::<MyBackend>(&device);
     

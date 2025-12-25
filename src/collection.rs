@@ -52,35 +52,33 @@ pub fn collect_trajectory<B: Backend>(
         
         // Get value estimate for current state
         let value = model.forward_value(state_tensor.clone());
-        let value_estimate = value.into_scalar().elem::<f32>() as f64;
+        let value_estimate = value.into_scalar().elem::<f32>();
         
         // Batch policy forward pass (replicate state for all actions)
         let states_batch = encoding_fast::replicate_state_for_batch(state_tensor.clone(), num_actions);
         let scores = model.forward_policy(states_batch, actions_tensor.clone());
         let scores_flat = scores.flatten::<1>(0, 1);
-        let action_scores: Vec<f64> = scores_flat.to_data().to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect();
         
-        // Convert to Vec only once at the end for trajectory storage
-        let state_encoding: Vec<f64> = state_tensor.to_data().to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect();
-        let action_encodings: Vec<Vec<f64>> = {
-            let actions_data = actions_tensor.to_data().to_vec::<f32>().unwrap();
-            (0..num_actions)
-                .map(|i| {
-                    let start = i * rl::ACTION_SIZE;
-                    let end = start + rl::ACTION_SIZE;
-                    actions_data[start..end].iter().map(|&x| x as f64).collect()
-                })
-                .collect()
-        };
+        // Keep everything as f32 - no conversions needed!
+        let action_scores = scores_flat.to_data().to_vec::<f32>().unwrap();
+        let state_encoding = state_tensor.to_data().to_vec::<f32>().unwrap();
+        let actions_data = actions_tensor.to_data().to_vec::<f32>().unwrap();
+        let action_encodings: Vec<Vec<f32>> = (0..num_actions)
+            .map(|i| {
+                let start = i * rl::ACTION_SIZE;
+                let end = start + rl::ACTION_SIZE;
+                actions_data[start..end].to_vec()
+            })
+            .collect();
         
         // Apply temperature to control exploration (higher temp = more exploration)
-        let scaled_scores: Vec<f64> = action_scores.iter().map(|&s| s / temperature).collect();
+        let scaled_scores: Vec<f32> = action_scores.iter().map(|&s| s / temperature as f32).collect();
         
         // Use softmax to get proper probabilities
-        let max_score = scaled_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let exp_scores: Vec<f64> = scaled_scores.iter().map(|&s| (s - max_score).exp()).collect();
-        let sum_exp: f64 = exp_scores.iter().sum();
-        let probs: Vec<f64> = exp_scores.iter().map(|&e| e / sum_exp).collect();
+        let max_score = scaled_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exp_scores: Vec<f32> = scaled_scores.iter().map(|&s| (s - max_score).exp()).collect();
+        let sum_exp: f32 = exp_scores.iter().sum();
+        let probs: Vec<f32> = exp_scores.iter().map(|&e| e / sum_exp).collect();
         
         // Check for expert heuristics that override exploration
         // 1. Winning hand: if any play wins, take the highest-scoring one
@@ -160,9 +158,9 @@ pub fn collect_trajectory<B: Backend>(
     (trajectory, game_data)
 }
 
-fn sample_from_distribution(probs: &[f64], rng: &mut WyRand) -> usize {
+fn sample_from_distribution(probs: &[f32], rng: &mut WyRand) -> usize {
     let mut cumsum = 0.0;
-    let r = (rng.next_u64() as f64) / (u64::MAX as f64);
+    let r = (rng.next_u64() as f32) / (u64::MAX as f32);
     
     for (i, &p) in probs.iter().enumerate() {
         cumsum += p;

@@ -175,8 +175,8 @@ impl BalatroState {
         }
     }
 
-    pub fn terminal_reward(&self) -> f64 {
-        let score_ratio = self.score as f64 / self.target_score as f64;
+    pub fn terminal_reward(&self) -> f32 {
+        let score_ratio = self.score as f32 / self.target_score as f32;
 
         // Base reward: 1 + tanh(score_ratio^2 - 1)
         // This gives ~0 for losses, ~1 for close calls, ~2 for wins
@@ -184,7 +184,7 @@ impl BalatroState {
         
         // Penalize losing with remaining discards - should have tried to fish for better hands
         if score_ratio < 1.0 && self.discards_left > 0 {
-            let discard_waste_penalty = (self.discards_left as f64 / MAX_DISCARDS) * 0.5;
+            let discard_waste_penalty = (self.discards_left as f32 / MAX_DISCARDS as f32) * 0.5;
             base_reward - discard_waste_penalty
         } else {
             base_reward

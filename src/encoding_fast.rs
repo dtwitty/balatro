@@ -14,11 +14,9 @@ pub fn encode_state_tensor<B: Backend>(
     let scalars = state.encode_scalars();
     let scalar_tensor = Tensor::<B, 1>::from_floats(scalars.as_slice(), device);
     
-    // Encode hand [1, 4]
-    let hand_tensor = encoder.encode_cardset(state.hand(), device);
-    
-    // Encode deck [1, 4]
-    let deck_tensor = encoder.encode_cardset(state.deck(), device);
+    // Use batch encoding even for single cardsets (much faster than per-card loops)
+    let hand_tensor = encoder.encode_cardset_batch(&[state.hand().clone()], device);
+    let deck_tensor = encoder.encode_cardset_batch(&[state.deck().clone()], device);
     
     // Concatenate: [scalars(3), hand(4), deck(4)] = [1, 11]
     Tensor::cat(vec![

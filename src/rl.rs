@@ -114,11 +114,11 @@ impl<B: Backend> Model<B> {
 /// A single step in a trajectory
 #[derive(Debug, Clone)]
 pub struct Step {
-    pub state: Vec<f64>,
-    pub action: Vec<f64>,
-    pub value: f64,
-    pub log_prob: f64,
-    pub all_actions: Vec<Vec<f64>>, // All legal action encodings for recomputing probabilities
+    pub state: Vec<f32>,
+    pub action: Vec<f32>,
+    pub value: f32,
+    pub log_prob: f32,
+    pub all_actions: Vec<Vec<f32>>, // All legal action encodings for recomputing probabilities
     pub action_index: usize, // Which action was chosen
 }
 
@@ -126,7 +126,7 @@ pub struct Step {
 #[derive(Debug, Clone)]
 pub struct Trajectory {
     pub steps: Vec<Step>,
-    pub terminal_reward: f64,
+    pub terminal_reward: f32,
     pub final_score: u16,
     pub target_score: u16,
 }
@@ -179,8 +179,8 @@ impl Trajectory {
             // Extract current score from the original encoding
             // score_ratio was: score / original_target
             // We need: score / new_target (which is final_score)
-            let original_score = step.state[0] * self.target_score as f64;
-            let new_ratio = original_score / self.final_score as f64;
+            let original_score = step.state[0] * self.target_score as f32;
+            let new_ratio = original_score / self.final_score as f32;
             step.state[0] = new_ratio;
         }
         
@@ -189,7 +189,7 @@ impl Trajectory {
 }
 
 /// Compute Generalized Advantage Estimation (GAE)
-pub fn compute_gae(trajectory: &Trajectory, gamma: f64, lambda: f64) -> Vec<f64> {
+pub fn compute_gae(trajectory: &Trajectory, gamma: f32, lambda: f32) -> Vec<f32> {
     let n = trajectory.steps.len();
     let mut advantages = vec![0.0; n];
     let mut gae = 0.0;
@@ -216,7 +216,7 @@ pub fn compute_gae(trajectory: &Trajectory, gamma: f64, lambda: f64) -> Vec<f64>
 }
 
 /// Compute returns for each step
-pub fn compute_returns(trajectory: &Trajectory, gamma: f64) -> Vec<f64> {
+pub fn compute_returns(trajectory: &Trajectory, gamma: f32) -> Vec<f32> {
     let n = trajectory.steps.len();
     let mut returns = vec![0.0; n];
     let mut g = trajectory.terminal_reward;

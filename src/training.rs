@@ -4,6 +4,13 @@ use burn::tensor::Tensor;
 use burn::tensor::backend::AutodiffBackend;
 use burn::optim::{GradientsParams, Optimizer};
 
+/// Training information returned after PPO update
+pub struct TrainingInfo {
+    pub policy_loss: f32,
+    pub value_loss: f32,
+    pub kl_divergence: f32,
+}
+
 /// Train the model using PPO on collected trajectories
 pub fn train_ppo<B: AutodiffBackend>(
     model: rl::Model<B>,
@@ -11,7 +18,7 @@ pub fn train_ppo<B: AutodiffBackend>(
     config: &rl::PPOConfig,
     optim: &mut impl Optimizer<rl::Model<B>, B>,
     device: &B::Device,
-) -> rl::Model<B> {
+) -> (rl::Model<B>, TrainingInfo) {
     let mut model = model;
     
     // Compute advantages and returns for all trajectories
@@ -25,8 +32,8 @@ pub fn train_ppo<B: AutodiffBackend>(
     let mut all_action_indices = Vec::new();
     
     for traj in trajectories {
-        let advantages = rl::compute_gae(traj, config.gamma, config.lambda);
-        let returns = rl::compute_returns(traj, config.gamma);
+        let advantages = rl::compute_gae(traj, config.gamma as f32, config.lambda as f32);
+        let returns = rl::compute_returns(traj, config.gamma as f32);
         
         for (i, step) in traj.steps.iter().enumerate() {
             all_states.push(step.state.clone());
@@ -40,17 +47,23 @@ pub fn train_ppo<B: AutodiffBackend>(
     }
     
     // Normalize advantages across all trajectories for stability
-    let mean: f64 = all_advantages.iter().sum::<f64>() / all_advantages.len() as f64;
-    let variance: f64 = all_advantages.iter().map(|&a| (a - mean).powi(2)).sum::<f64>() / all_advantages.len() as f64;
+    let mean: f32 = all_advantages.iter().sum::<f32>() / all_advantages.len() as f32;
+    let variance: f32 = all_advantages.iter().map(|&a| (a - mean).powi(2)).sum::<f32>() / all_advantages.len() as f32;
     let std = (variance + 1e-8).sqrt();
     all_advantages = all_advantages.iter().map(|&a| (a - mean) / std).collect();
     
     let total_samples = all_states.len();
     
+    // Track training metrics across all epochs
+    let mut final_policy_loss = 0.0f32;
+    let mut final_value_loss = 0.0f32;
+    let mut final_kl_divergence = 0.0f32;
+    
     // Train for multiple epochs
     for epoch in 0..config.epochs {
-        let mut epoch_policy_loss = 0.0;
-        let mut epoch_value_loss = 0.0;
+        let mut epoch_policy_loss = 0.0f32;
+        let mut epoch_value_loss = 0.0f32;
+        let mut epoch_kl_div = 0.0f32;
         let mut num_batches = 0;
         
         let total_batches = (total_samples + config.batch_size - 1) / config.batch_size;
@@ -62,10 +75,10 @@ pub fn train_ppo<B: AutodiffBackend>(
             let batch_end = (batch_start + config.batch_size).min(total_samples);
             let batch_size = batch_end - batch_start;
             
-            let batch_states: Vec<Vec<f64>> = all_states[batch_start..batch_end].to_vec();
-            let batch_advantages: Vec<f64> = all_advantages[batch_start..batch_end].to_vec();
-            let batch_returns: Vec<f64> = all_returns[batch_start..batch_end].to_vec();
-            let batch_legal_actions: Vec<Vec<Vec<f64>>> = all_legal_actions[batch_start..batch_end].to_vec();
+            let batch_states: Vec<Vec<f32>> = all_states[batch_start..batch_end].to_vec();
+            let batch_advantages: Vec<f32> = all_advantages[batch_start..batch_end].to_vec();
+            let batch_returns: Vec<f32> = all_returns[batch_start..batch_end].to_vec();
+            let batch_legal_actions: Vec<Vec<Vec<f32>>> = all_legal_actions[batch_start..batch_end].to_vec();
             let batch_action_indices: Vec<usize> = all_action_indices[batch_start..batch_end].to_vec();
             
             // Compute policy loss - batch all state-action pairs across all samples
@@ -108,6 +121,7 @@ pub fn train_ppo<B: AutodiffBackend>(
             // Now process each sample's portion of the scores
             let mut total_policy_loss = None;
             let mut total_entropy = None;
+            let mut total_kl = None;
             let mut offset = 0;
             
             for i in 0..batch_size {
@@ -130,8 +144,11 @@ pub fn train_ppo<B: AutodiffBackend>(
                 
                 // PPO clipped objective with importance sampling ratio (slice from batched tensors)
                 let old_log_prob_tensor = old_log_probs_tensor.clone().slice([i..i+1]);
-                let ratio = (chosen_log_prob.clone() - old_log_prob_tensor).exp();
+                let ratio = (chosen_log_prob.clone() - old_log_prob_tensor.clone()).exp();
                 let advantage_tensor = advantages_tensor.clone().slice([i..i+1]);
+                
+                // Compute KL divergence: KL(old || new) = old_log_prob - new_log_prob
+                let kl_sample = old_log_prob_tensor - chosen_log_prob.clone();
                 
                 // Clipped surrogate objective: min(ratio * A, clip(ratio, 1-ε, 1+ε) * A)
                 let unclipped = ratio.clone() * advantage_tensor.clone();
@@ -157,14 +174,20 @@ pub fn train_ppo<B: AutodiffBackend>(
                     None => entropy,
                     Some(acc) => acc + entropy,
                 });
+                
+                total_kl = Some(match total_kl {
+                    None => kl_sample,
+                    Some(acc) => acc + kl_sample,
+                });
             }
             
             let policy_loss = total_policy_loss.unwrap() / (batch_size as f64);
             let entropy = total_entropy.unwrap() / (batch_size as f64);
+            let batch_kl = total_kl.unwrap() / (batch_size as f64);
             let entropy_bonus = entropy.clone() * config.entropy_coef;
             
             // Compute value loss - batch all states in single GPU transfer
-            let batch_states_flat: Vec<f64> = batch_states.iter().flatten().copied().collect();
+            let batch_states_flat: Vec<f32> = batch_states.iter().flatten().copied().collect();
             let batch_states_tensor = Tensor::<B, 1>::from_floats(batch_states_flat.as_slice(), device).reshape([batch_size, rl::STATE_SIZE]);
             let batch_values = model.forward_value(batch_states_tensor).flatten::<1>(0, 1);
             
@@ -175,9 +198,10 @@ pub fn train_ppo<B: AutodiffBackend>(
             let value_errors = (batch_values - batch_returns_tensor).powf_scalar(2.0);
             let value_loss = value_errors.mean();
             
-            // Extract scalars for logging
-            let policy_loss_scalar = policy_loss.clone().into_scalar().elem::<f32>() as f64;
-            let value_loss_scalar = value_loss.clone().into_scalar().elem::<f32>() as f64;
+            // Extract scalars for logging (keep as f32)
+            let policy_loss_scalar = policy_loss.clone().into_scalar().elem::<f32>();
+            let value_loss_scalar = value_loss.clone().into_scalar().elem::<f32>();
+            let kl_scalar = batch_kl.clone().into_scalar().elem::<f32>();
             
             // Compute total loss for backprop (subtract entropy to encourage exploration)
             let total_loss = policy_loss + value_loss * config.value_coef - entropy_bonus;
@@ -196,6 +220,7 @@ pub fn train_ppo<B: AutodiffBackend>(
             
             epoch_policy_loss += policy_loss_scalar;
             epoch_value_loss += value_loss_scalar;
+            epoch_kl_div += kl_scalar;
             num_batches += 1;
             
             // Print progress every 25% of batches
@@ -206,11 +231,17 @@ pub fn train_ppo<B: AutodiffBackend>(
             }
         }
         
-        println!(" Policy Loss: {:.4}, Value Loss: {:.4}", 
-            epoch_policy_loss / num_batches as f64,
-            epoch_value_loss / num_batches as f64
-        );
+        // Store final epoch metrics
+        final_policy_loss = epoch_policy_loss / num_batches as f32;
+        final_value_loss = epoch_value_loss / num_batches as f32;
+        final_kl_divergence = epoch_kl_div / num_batches as f32;
+        
+        println!(" done");
     }
     
-    model
+    (model, TrainingInfo {
+        policy_loss: final_policy_loss,
+        value_loss: final_value_loss,
+        kl_divergence: final_kl_divergence,
+    })
 }

@@ -20,7 +20,7 @@ mod played_hand;
 mod rl;
 mod training;
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 #[command(name = "balatro")]
 #[command(about = "PPO Training for Balatro", long_about = None)]
 struct Args {
@@ -70,7 +70,7 @@ struct Args {
     #[arg(long, default_value_t = 3e-3, help = "Learning rate for optimizer")]
     learning_rate: f64,
     
-    #[arg(long, default_value_t = 4, help = "Number of training epochs per iteration")]
+    #[arg(long, default_value_t = 1, help = "Number of training epochs per iteration")]
     epochs: usize,
     
     #[arg(long, default_value_t = 128, help = "Training batch size")]
@@ -94,7 +94,7 @@ fn main() {
     println!("Model: hidden_size={}", args.hidden_size);
     println!("Training: lr={}, epochs={}, batch_size={}", args.learning_rate, args.epochs, args.batch_size);
     println!("Exploration: temperature={:.2}", args.temperature);
-    println!("Data: games_per_iteration={} ({}x augmented with 6 permutations)", args.games_per_iteration, args.games_per_iteration * 6);
+    println!("Data: games_per_iteration={} (no augmentation, with hindsight)", args.games_per_iteration);
     println!("Curriculum: {} -> {} (step: {}, threshold: {:.1}%)", 
         args.curriculum_start, args.curriculum_end, args.curriculum_step, args.curriculum_threshold * 100.0);
     println!("====================\n");
@@ -133,6 +133,8 @@ fn main() {
     );
     
     for iteration in 0..args.iterations {
+        use std::time::Instant;
+        let iter_start = Instant::now();
         let mut rng = WyRand::new(seed + iteration as u64);
         
         println!("\n========== ITERATION {} ==========", iteration);
@@ -148,7 +150,8 @@ fn main() {
                 curriculum.current_target, curriculum.start_target, curriculum.end_target);
         }
         
-        println!("Collecting {} games...", args.games_per_iteration);
+        // === STAGE 1: COLLECTION ===
+        let collection_start = Instant::now();
         
         // Collect trajectories with scenarios
         let (_trajectories, game_data_vec, stats, scenario_stats) = collect_games_with_scenarios(
@@ -159,6 +162,8 @@ fn main() {
             &mut rng,
             args.temperature,
         );
+        
+        let collection_time = collection_start.elapsed();
         
         // Print collection summary
         if is_exam {
@@ -174,6 +179,9 @@ fn main() {
             curriculum.check_exam_complete();
         }
         
+        // === STAGE 2: HINDSIGHT & ENCODING ===
+        let processing_start = Instant::now();
+        
         // Generate hindsight experience replay trajectories from failures
         let mut combined_game_data = game_data_vec.clone();
         let mut hindsight_count = 0;
@@ -185,27 +193,32 @@ fn main() {
             }
         }
         
-        if hindsight_count > 0 {
-            println!("Generated {} hindsight trajectories from failed attempts", hindsight_count);
-        }
-        
-        // Augment game data with suit permutations (includes both original and hindsight)
-        println!("Augmenting {} game trajectories ({} original + {} hindsight) with suit permutations...", 
-            combined_game_data.len(), game_data_vec.len(), hindsight_count);
+        // Augment (no-op currently, just returns original)
         let augmented_game_data = augmentation::augment_trajectories_with_game_data(&combined_game_data);
         
-        // Encode all augmented trajectories using batched encoding (much faster!)
-        println!("Encoding {} augmented trajectories in batch...", augmented_game_data.len());
+        // Encode all trajectories
         let augmented_trajectories = augmentation::encode_trajectories_batch(&augmented_game_data, &model.card_encoder, &device);
-        println!("Batch encoding complete!");
         
         let augmented_steps: usize = augmented_trajectories.iter().map(|t| t.steps.len()).sum();
-        println!("Generated {} augmented trajectories ({} total steps)", 
-            augmented_trajectories.len(), augmented_steps);
+        let processing_time = processing_start.elapsed();
         
-        println!("Training on augmented data...");
-        model = training::train_ppo(model, &augmented_trajectories, &ppo_config, &mut optim, &device);
-        println!("Training complete for iteration {}", iteration);
+        // === STAGE 3: TRAINING ===
+        let training_start = Instant::now();
+        let (trained_model, train_info) = training::train_ppo(model, &augmented_trajectories, &ppo_config, &mut optim, &device);
+        model = trained_model;
+        let training_time = training_start.elapsed();
+        
+        let total_time = iter_start.elapsed();
+        
+        // === SUMMARY ===
+        println!("\n--- Iteration {} Summary ---", iteration);
+        println!("  Data: {} trajectories + {} hindsight = {} total ({} steps)", 
+            game_data_vec.len(), hindsight_count, augmented_trajectories.len(), augmented_steps);
+        println!("  Timing: Collection={:.2}s | Encoding={:.2}s | Training={:.2}s | Total={:.2}s",
+            collection_time.as_secs_f32(), processing_time.as_secs_f32(), 
+            training_time.as_secs_f32(), total_time.as_secs_f32());
+        println!("  Training: Policy Loss={:.4}, Value Loss={:.4}, KL Divergence={:.6}",
+            train_info.policy_loss, train_info.value_loss, train_info.kl_divergence);
     }
     
     println!("Training complete!");
@@ -214,12 +227,12 @@ fn main() {
 /// Statistics from a collection run
 struct CollectionStats {
     win_rate: f64,
-    _avg_reward: f64,
+    _avg_reward: f32,
     avg_score: f64,
     avg_steps: f64,
 }
 
-/// Collect multiple game trajectories with scenario sampling
+/// Collect multiple game trajectories with scenario sampling (parallelized)
 fn collect_games_with_scenarios<B: Backend>(
     args: &Args,
     curriculum: &mut curriculum::CurriculumManager,
@@ -230,6 +243,84 @@ fn collect_games_with_scenarios<B: Backend>(
 ) -> (Vec<rl::Trajectory>, Vec<augmentation::TrajectoryWithGameData>, CollectionStats, std::collections::HashMap<String, curriculum::ScenarioStats>) {
     use std::collections::HashMap;
     
+    let is_exam = curriculum.is_in_exam();
+    let current_target = curriculum.current_target;
+    
+    // Pre-sample all scenarios (can't do this in parallel due to RNG)
+    let scenarios: Vec<_> = (0..args.games_per_iteration)
+        .map(|_| {
+            if is_exam {
+                curriculum.exam_scenario()
+            } else {
+                curriculum.sample_scenario(rng)
+            }
+        })
+        .collect();
+    
+    // Parallel game collection using thread pool
+    // With CPU backend, use fewer threads to avoid contention (physical cores / 2)
+    let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    let num_threads = (max_threads / 2).max(4).min(scenarios.len());
+    let chunk_size = (scenarios.len() + num_threads - 1) / num_threads;
+    
+    println!("  Starting parallel collection: {} threads, ~{} games per thread", num_threads, chunk_size);
+    
+    let results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = scenarios
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(thread_id, scenario_chunk)| {
+                let scenario_chunk = scenario_chunk.to_vec();
+                let num_games = scenario_chunk.len();
+                
+                // Clone model and device for this thread (sequential but necessary)
+                let thread_model = model.clone();
+                let thread_device = device.clone();
+                let args_clone = args.clone();
+                
+                s.spawn(move || {
+                    let thread_start = std::time::Instant::now();
+                    let mut thread_results = Vec::new();
+                    let mut thread_rng = WyRand::new(rand::rng().next_u64());
+                    
+                    for scenario in scenario_chunk {
+                        let initial_state = create_initial_state_with_scenario(
+                            &args_clone,
+                            current_target,
+                            scenario.clone(),
+                            &mut thread_rng
+                        );
+                        
+                        let (trajectory, game_data) = collection::collect_trajectory(
+                            initial_state,
+                            &thread_model,
+                            &thread_device,
+                            &mut thread_rng,
+                            temperature
+                        );
+                        
+                        let won = trajectory.terminal_reward >= 1.0;
+                        let final_score = trajectory.final_score;
+                        
+                        thread_results.push((trajectory, game_data, won, final_score, scenario.name.to_string()));
+                    }
+                    
+                    let thread_time = thread_start.elapsed();
+                    println!("    [Thread {}] Completed {} games in {:.2}s ({:.2}s/game)", 
+                        thread_id, num_games, thread_time.as_secs_f32(), 
+                        thread_time.as_secs_f32() / num_games as f32);
+                    
+                    thread_results
+                })
+            })
+            .collect();
+        
+        handles.into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    
+    // Aggregate results
     let mut trajectories = Vec::new();
     let mut game_data_vec = Vec::new();
     let mut total_reward = 0.0;
@@ -238,25 +329,7 @@ fn collect_games_with_scenarios<B: Backend>(
     let mut total_steps = 0;
     let mut scenario_stats: HashMap<String, curriculum::ScenarioStats> = HashMap::new();
     
-    for game_idx in 0..args.games_per_iteration {
-        // Sample scenario (or use exam scenario if in exam mode)
-        let scenario = if curriculum.is_in_exam() {
-            curriculum.exam_scenario()
-        } else {
-            curriculum.sample_scenario(rng)
-        };
-        
-        let initial_state = create_initial_state_with_scenario(
-            args, 
-            curriculum.current_target,
-            scenario,
-            rng
-        );
-        let (trajectory, game_data) = collection::collect_trajectory(initial_state, model, device, rng, temperature);
-        
-        let won = trajectory.terminal_reward >= 1.0;
-        let final_score = trajectory.final_score;
-        
+    for (trajectory, game_data, won, final_score, scenario_name) in results {
         total_reward += trajectory.terminal_reward;
         total_score += final_score as u64;
         total_steps += trajectory.steps.len();
@@ -265,35 +338,26 @@ fn collect_games_with_scenarios<B: Backend>(
         }
         
         // Track per-scenario stats
-        let stats = scenario_stats.entry(scenario.name.to_string()).or_insert(curriculum::ScenarioStats::default());
+        let stats = scenario_stats.entry(scenario_name).or_insert(curriculum::ScenarioStats::default());
         stats.total_games += 1;
         stats.wins += won as usize;
         stats.total_score += final_score as u64;
         
         // Record exam result if in exam mode
-        if curriculum.is_in_exam() {
+        if is_exam {
             curriculum.record_exam_result(won);
-        }
-        
-        // Print progress more frequently to show it's not hanging
-        if (game_idx + 1) % 8 == 0 || game_idx == args.games_per_iteration - 1 {
-            let progress_pct = ((game_idx + 1) as f64 / args.games_per_iteration as f64) * 100.0;
-            println!("  [{:5.1}%] Game {}/{} [{}]: Score={}, Steps={}, {}",
-                progress_pct,
-                game_idx + 1, args.games_per_iteration,
-                scenario.name,
-                final_score, trajectory.steps.len(),
-                if won { "WIN" } else { "LOSS" }
-            );
         }
         
         trajectories.push(trajectory);
         game_data_vec.push(game_data);
     }
     
+    // Print summary after parallel collection
+    println!("  [100.0%] Collected {} games in parallel", args.games_per_iteration);
+    
     let stats = CollectionStats {
         win_rate: wins as f64 / args.games_per_iteration as f64,
-        _avg_reward: total_reward / args.games_per_iteration as f64,
+        _avg_reward: total_reward / args.games_per_iteration as f32,
         avg_score: total_score as f64 / args.games_per_iteration as f64,
         avg_steps: total_steps as f64 / args.games_per_iteration as f64,
     };

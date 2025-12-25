@@ -11,10 +11,10 @@ pub struct TrajectoryWithGameData {
     pub states: Vec<BalatroState>,
     pub actions: Vec<BalatroMove>,
     pub all_actions_per_step: Vec<Vec<BalatroMove>>,
-    pub values: Vec<f64>,
-    pub log_probs: Vec<f64>,
+    pub values: Vec<f32>,
+    pub log_probs: Vec<f32>,
     pub action_indices: Vec<usize>,
-    pub terminal_reward: f64,
+    pub terminal_reward: f32,
     pub final_score: u16,
     pub target_score: u16,
 }
@@ -57,64 +57,23 @@ impl TrajectoryWithGameData {
             0
         };
         
-        let resource_efficiency = (hands_left as f64 + discards_left as f64) / 13.0;
+        let resource_efficiency = (hands_left as f32 + discards_left as f32) / 13.0;
         hindsight.terminal_reward = 1.0 + resource_efficiency * 0.5;
         
         Some(hindsight)
     }
 }
 
-/// Augment trajectories by applying representative suit permutations
-/// Uses 6 instead of 24 permutations for 4x speedup with good coverage
-/// With the new embedding-based encoding, we need to permute at the game state level
-/// and then re-encode using the CardEncoder
+/// Return trajectories without augmentation for faster training
+/// The learned embeddings should naturally learn suit-invariance without explicit augmentation
 /// 
 /// This function returns TrajectoryWithGameData which must be re-encoded by the caller
 /// using their CardEncoder instance
 pub fn augment_trajectories_with_game_data(
     trajectories: &[TrajectoryWithGameData]
 ) -> Vec<TrajectoryWithGameData> {
-    let mut augmented = Vec::with_capacity(trajectories.len() * 6);
-    let permutations = SuitPermutation::reduced_permutations();
-    
-    for traj in trajectories {
-        for perm in &permutations {
-            let mut new_traj = TrajectoryWithGameData {
-                states: Vec::with_capacity(traj.states.len()),
-                actions: Vec::with_capacity(traj.actions.len()),
-                all_actions_per_step: Vec::with_capacity(traj.all_actions_per_step.len()),
-                values: traj.values.clone(),
-                log_probs: traj.log_probs.clone(),
-                action_indices: traj.action_indices.clone(),
-                terminal_reward: traj.terminal_reward,
-                final_score: traj.final_score,
-                target_score: traj.target_score,
-            };
-            
-            // Permute all game states
-            for state in &traj.states {
-                new_traj.states.push(state.permute_suits(perm));
-            }
-            
-            // Permute all actions
-            for action in &traj.actions {
-                new_traj.actions.push(action.permute_suits(perm));
-            }
-            
-            // Permute all action sets
-            for action_set in &traj.all_actions_per_step {
-                let permuted_set: Vec<BalatroMove> = action_set
-                    .iter()
-                    .map(|a| a.permute_suits(perm))
-                    .collect();
-                new_traj.all_actions_per_step.push(permuted_set);
-            }
-            
-            augmented.push(new_traj);
-        }
-    }
-    
-    augmented
+    // No augmentation - return original trajectories
+    trajectories.to_vec()
 }
 
 /// Convert TrajectoryWithGameData to rl::Trajectory by encoding with CardEncoder
@@ -129,17 +88,12 @@ pub fn encode_trajectories_batch<B: Backend>(
         return Vec::new();
     }
     
-    // Process in chunks to avoid excessive GPU memory usage
+    // Process in chunks to avoid excessive memory usage
     const CHUNK_SIZE: usize = 128;
     let total = traj_data_list.len();
     let mut all_trajectories = Vec::with_capacity(total);
     
-    for (chunk_idx, chunk) in traj_data_list.chunks(CHUNK_SIZE).enumerate() {
-        let start = chunk_idx * CHUNK_SIZE;
-        let end = (start + chunk.len()).min(total);
-        println!("  Encoding trajectories {}-{}/{} ({:.1}%)...", 
-            start + 1, end, total, (end as f64 / total as f64) * 100.0);
-        
+    for chunk in traj_data_list.chunks(CHUNK_SIZE) {
         let chunk_result = encode_trajectories_batch_inner(chunk, card_encoder, device);
         all_trajectories.extend(chunk_result);
     }
@@ -157,9 +111,6 @@ fn encode_trajectories_batch_inner<B: Backend>(
         return Vec::new();
     }
     
-    use std::time::Instant;
-    let t0 = Instant::now();
-    
     // Collect all states and actions across all trajectories
     let mut all_states = Vec::new();
     let mut all_chosen_actions = Vec::new();
@@ -175,12 +126,6 @@ fn encode_trajectories_batch_inner<B: Backend>(
         }
     }
     
-    let total_legal_actions: usize = all_legal_actions_lists.iter().map(|a| a.len()).sum();
-    println!("    [Chunk] {} states, {} chosen actions, {} total legal actions", 
-        all_states.len(), all_chosen_actions.len(), total_legal_actions);
-    
-    let t1 = Instant::now();
-    
     // Batch encode all states at once
     let all_states_tensor = crate::encoding_fast::encode_states_batch(
         &all_states,
@@ -188,9 +133,6 @@ fn encode_trajectories_batch_inner<B: Backend>(
         device,
     );
     let all_states_data = all_states_tensor.to_data().to_vec::<f32>().unwrap();
-    
-    let t2 = Instant::now();
-    println!("    [Timing] State encoding: {:.3}s", (t2 - t1).as_secs_f64());
     
     // Batch encode all chosen actions at once
     let all_chosen_actions_tensor = crate::encoding_fast::encode_actions_tensor(
@@ -200,10 +142,7 @@ fn encode_trajectories_batch_inner<B: Backend>(
     );
     let all_chosen_actions_data = all_chosen_actions_tensor.to_data().to_vec::<f32>().unwrap();
     
-    let t3 = Instant::now();
-    println!("    [Timing] Chosen action encoding: {:.3}s", (t3 - t2).as_secs_f64());
-    
-    // Batch encode all legal actions - this is the bottleneck
+    // Batch encode all legal actions
     let mut all_legal_actions_flat = Vec::new();
     let mut legal_actions_offsets = vec![0];
     for legal_actions in &all_legal_actions_lists {
@@ -224,9 +163,6 @@ fn encode_trajectories_batch_inner<B: Backend>(
         tensor.to_data().to_vec::<f32>().unwrap()
     };
     
-    let t4 = Instant::now();
-    println!("    [Timing] Legal action encoding: {:.3}s", (t4 - t3).as_secs_f64());
-    
     // Now reconstruct individual trajectories from the batched data
     let mut trajectories: Vec<rl::Trajectory> = traj_data_list.iter()
         .map(|td| {
@@ -241,27 +177,24 @@ fn encode_trajectories_batch_inner<B: Backend>(
     for (flat_idx, &(traj_idx, step_idx)) in state_trajectory_map.iter().enumerate() {
         let traj_data = &traj_data_list[traj_idx];
         
-        // Extract state encoding
+        // Extract state encoding (keep as f32)
         let state_start = flat_idx * crate::rl::STATE_SIZE;
-        let state_encoding: Vec<f64> = all_states_data[state_start..state_start + crate::rl::STATE_SIZE]
-            .iter().map(|&x| x as f64).collect();
+        let state_encoding: Vec<f32> = all_states_data[state_start..state_start + crate::rl::STATE_SIZE].to_vec();
         
-        // Extract chosen action encoding
+        // Extract chosen action encoding (keep as f32)
         let action_start = flat_idx * crate::rl::ACTION_SIZE;
-        let action_encoding: Vec<f64> = all_chosen_actions_data[action_start..action_start + crate::rl::ACTION_SIZE]
-            .iter().map(|&x| x as f64).collect();
+        let action_encoding: Vec<f32> = all_chosen_actions_data[action_start..action_start + crate::rl::ACTION_SIZE].to_vec();
         
-        // Extract all legal actions for this step
+        // Extract all legal actions for this step (keep as f32)
         let legal_start_idx = legal_actions_offsets[flat_idx];
         let legal_end_idx = legal_actions_offsets[flat_idx + 1];
         let num_legal_actions = legal_end_idx - legal_start_idx;
         
-        let all_actions_encoded: Vec<Vec<f64>> = (0..num_legal_actions)
+        let all_actions_encoded: Vec<Vec<f32>> = (0..num_legal_actions)
             .map(|i| {
                 let global_action_idx = legal_start_idx + i;
                 let data_start = global_action_idx * crate::rl::ACTION_SIZE;
-                all_legal_actions_data[data_start..data_start + crate::rl::ACTION_SIZE]
-                    .iter().map(|&x| x as f64).collect()
+                all_legal_actions_data[data_start..data_start + crate::rl::ACTION_SIZE].to_vec()
             })
             .collect();
         
@@ -274,10 +207,6 @@ fn encode_trajectories_batch_inner<B: Backend>(
             action_index: traj_data.action_indices[step_idx],
         });
     }
-    
-    let t5 = Instant::now();
-    println!("    [Timing] Reconstruction: {:.3}s", (t5 - t4).as_secs_f64());
-    println!("    [Timing] Total chunk time: {:.3}s", (t5 - t0).as_secs_f64());
     
     trajectories
 }

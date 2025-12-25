@@ -113,6 +113,7 @@ pub struct Trajectory {
     pub steps: Vec<Step>,
     pub terminal_reward: f64,
     pub final_score: u16,
+    pub target_score: u16,
 }
 
 impl Trajectory {
@@ -121,11 +122,53 @@ impl Trajectory {
             steps: Vec::new(),
             terminal_reward: 0.0,
             final_score: 0,
+            target_score: 0,
         }
     }
     
     pub fn add_step(&mut self, step: Step) {
         self.steps.push(step);
+    }
+    
+    /// Create a hindsight trajectory by pretending the goal was the achieved score
+    /// Only useful for failed trajectories - treats them as successes for a lower goal
+    pub fn create_hindsight(&self) -> Option<Self> {
+        // Only create hindsight for failures (where final_score < target_score)
+        if self.final_score >= self.target_score {
+            return None;
+        }
+        
+        // Don't create hindsight if we scored 0 (no useful learning signal)
+        if self.final_score == 0 {
+            return None;
+        }
+        
+        let mut hindsight = self.clone();
+        hindsight.target_score = self.final_score;
+        
+        // Recompute terminal reward as if we won (since final_score now equals target)
+        // score_ratio = 1.0 since final_score == target_score in hindsight
+        let resource_efficiency = hindsight.steps.last().map_or(0.0, |s| {
+            // Extract hands_left and discards_left from state encoding
+            // State encoding: [score_ratio, hands_left, discards_left, ...]
+            let hands_left = s.state[1] * 10.0; // Denormalize
+            let discards_left = s.state[2] * 10.0; // Denormalize
+            (hands_left + discards_left) / 13.0 // MAX_HANDS + MAX_DISCARDS = 10 + 3 = 13
+        });
+        hindsight.terminal_reward = 1.0 + resource_efficiency * 0.5;
+        
+        // Update state encodings to reflect new target
+        // State encoding: [score_ratio, hands_left, discards_left, deck_bits..., hand_bits...]
+        for step in &mut hindsight.steps {
+            // Extract current score from the original encoding
+            // score_ratio was: score / original_target
+            // We need: score / new_target (which is final_score)
+            let original_score = step.state[0] * self.target_score as f64;
+            let new_ratio = original_score / self.final_score as f64;
+            step.state[0] = new_ratio;
+        }
+        
+        Some(hindsight)
     }
 }
 

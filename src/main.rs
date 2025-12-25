@@ -169,9 +169,24 @@ fn main() {
             curriculum.check_exam_complete();
         }
         
+        // Generate hindsight experience replay trajectories from failures
+        let mut hindsight_count = 0;
+        let mut combined_trajectories = trajectories.clone();
+        for traj in &trajectories {
+            if let Some(hindsight) = traj.create_hindsight() {
+                combined_trajectories.push(hindsight);
+                hindsight_count += 1;
+            }
+        }
+        
+        if hindsight_count > 0 {
+            println!("Generated {} hindsight trajectories from failed attempts", hindsight_count);
+        }
+        
         // Augment and train
-        println!("\nAugmenting {} trajectories with suit permutations...", trajectories.len());
-        let augmented_trajectories = augmentation::augment_trajectories(&trajectories);
+        println!("Augmenting {} trajectories ({} original + {} hindsight) with suit permutations...", 
+            combined_trajectories.len(), trajectories.len(), hindsight_count);
+        let augmented_trajectories = augmentation::augment_trajectories(&combined_trajectories);
         let augmented_steps: usize = augmented_trajectories.iter().map(|t| t.steps.len()).sum();
         println!("Generated {} augmented trajectories ({} total steps)", 
             augmented_trajectories.len(), augmented_steps);

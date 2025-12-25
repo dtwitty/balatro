@@ -14,6 +14,7 @@ pub fn collect_trajectory<B: Backend>(
     temperature: f64,
 ) -> rl::Trajectory {
     let mut trajectory = rl::Trajectory::new();
+    trajectory.target_score = state.target_score;
     
     loop {
         if state.outcome() != Outcome::Undecided {

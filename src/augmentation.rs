@@ -14,6 +14,7 @@ pub fn augment_trajectories(trajectories: &[rl::Trajectory]) -> Vec<rl::Trajecto
             let mut new_traj = rl::Trajectory::new();
             new_traj.terminal_reward = traj.terminal_reward;
             new_traj.final_score = traj.final_score;
+            new_traj.target_score = traj.target_score;
             
             for step in &traj.steps {
                 // Decode state, permute, re-encode

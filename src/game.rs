@@ -580,8 +580,8 @@ mod tests {
         
         // score_ratio = 1.5, so (1.5^2 - 1.0).tanh() = (2.25 - 1.0).tanh() = 1.25.tanh() ≈ 0.848
         // base_reward = 1.0 + 0.848 ≈ 1.848
-        let expected = 1.0 + (1.5_f64 * 1.5 - 1.0).tanh();
-        assert!((reward - expected).abs() < 1e-6, "Expected reward {}, got {}", expected, reward);
+        let expected: f32 = 1.0 + (1.5_f32 * 1.5 - 1.0).tanh();
+        assert!((reward - expected).abs() < 1e-5, "Expected reward {}, got {}", expected, reward);
     }
 
     #[test]
@@ -599,7 +599,7 @@ mod tests {
         // score_ratio ≈ 0.983, so (0.983^2 - 1.0).tanh() ≈ (-0.033).tanh() ≈ -0.033
         // base_reward ≈ 1.0 - 0.033 ≈ 0.967
         let score_ratio = 295.0 / 300.0;
-        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
+        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f32).tanh();
         assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
     }
 
@@ -617,7 +617,7 @@ mod tests {
         
         // score_ratio = 0.0, so (0.0 - 1.0).tanh() = -1.0.tanh() ≈ -0.762
         // base_reward ≈ 1.0 - 0.762 ≈ 0.238
-        let expected = 1.0 + (0.0_f64 * 0.0 - 1.0).tanh();
+        let expected: f32 = 1.0 + (0.0_f32 * 0.0 - 1.0).tanh();
         assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
     }
 
@@ -636,7 +636,7 @@ mod tests {
         // score_ratio = 0.5, so (0.25 - 1.0).tanh() = -0.75.tanh() ≈ -0.635
         // base_reward ≈ 1.0 - 0.635 ≈ 0.365
         let score_ratio = 150.0 / 300.0;
-        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
+        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f32).tanh();
         assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
     }
 
@@ -655,10 +655,10 @@ mod tests {
         // score_ratio ≈ 0.667, base_reward ≈ 1.0 + (0.444 - 1.0).tanh() ≈ 1.0 - 0.505 ≈ 0.495
         // discard_waste_penalty = (3 / 10) * 0.5 = 0.15
         // total reward ≈ 0.495 - 0.15 ≈ 0.345
-        let score_ratio = 200.0 / 300.0;
-        let base_reward = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
-        let discard_waste_penalty = (3.0 / MAX_DISCARDS) * 0.5;
-        let expected = base_reward - discard_waste_penalty;
+        let score_ratio: f32 = 200.0 / 300.0;
+        let base_reward: f32 = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
+        let discard_waste_penalty: f32 = (3.0 / MAX_DISCARDS as f32) * 0.5;
+        let expected: f32 = base_reward - discard_waste_penalty;
         assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
     }
 
@@ -676,7 +676,7 @@ mod tests {
         
         // Win, so no discard penalty even with leftover discards
         let score_ratio = 350.0 / 300.0;
-        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
+        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f32).tanh();
         assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
     }
 
@@ -693,10 +693,10 @@ mod tests {
         let reward = state.terminal_reward();
         
         // Maximum discard penalty
-        let score_ratio = 100.0 / 300.0;
-        let base_reward = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
-        let max_penalty = (10.0 / MAX_DISCARDS) * 0.5;
-        let expected = base_reward - max_penalty;
+        let score_ratio: f32 = 100.0 / 300.0;
+        let base_reward: f32 = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
+        let max_penalty: f32 = (10.0 / MAX_DISCARDS as f32) * 0.5;
+        let expected: f32 = base_reward - max_penalty;
         assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
     }
 
@@ -777,10 +777,10 @@ mod tests {
         };
         let reward = state.terminal_reward();
         
-        let score_ratio = 200.0 / 300.0;
-        let base_reward = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
-        let penalty = (1.0 / MAX_DISCARDS) * 0.5;
-        let expected = base_reward - penalty;
+        let score_ratio: f32 = 200.0 / 300.0;
+        let base_reward: f32 = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
+        let penalty: f32 = (1.0 / MAX_DISCARDS as f32) * 0.5;
+        let expected: f32 = base_reward - penalty;
         
         assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
     }

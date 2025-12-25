@@ -3,12 +3,16 @@ use burn::prelude::*;
 use burn::tensor::Tensor;
 use burn::tensor::backend::AutodiffBackend;
 use burn::optim::{GradientsParams, Optimizer};
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
 
 /// Training information returned after PPO update
 pub struct TrainingInfo {
     pub policy_loss: f32,
     pub value_loss: f32,
     pub kl_divergence: f32,
+    pub entropy: f32,
+    pub clip_fraction: f32,
 }
 
 /// Train the model using PPO on collected trajectories
@@ -21,27 +25,25 @@ pub fn train_ppo<B: AutodiffBackend>(
 ) -> (rl::Model<B>, TrainingInfo) {
     let mut model = model;
     
-    // Compute advantages and returns for all trajectories
-    let mut all_states = Vec::new();
-    let mut all_actions = Vec::new();
-    let mut all_advantages = Vec::new();
-    let mut all_returns = Vec::new();
-    let mut all_old_log_probs = Vec::new();
-    
-    let mut all_legal_actions = Vec::new();
-    let mut all_action_indices = Vec::new();
+    // Pre-allocate with capacity estimate
+    let estimated_steps: usize = trajectories.iter().map(|t| t.steps.len()).sum();
+    let mut all_states = Vec::with_capacity(estimated_steps);
+    let mut all_advantages = Vec::with_capacity(estimated_steps);
+    let mut all_returns = Vec::with_capacity(estimated_steps);
+    let mut all_old_log_probs = Vec::with_capacity(estimated_steps);
+    let mut all_legal_actions = Vec::with_capacity(estimated_steps);
+    let mut all_action_indices = Vec::with_capacity(estimated_steps);
     
     for traj in trajectories {
         let advantages = rl::compute_gae(traj, config.gamma as f32, config.lambda as f32);
         let returns = rl::compute_returns(traj, config.gamma as f32);
         
         for (i, step) in traj.steps.iter().enumerate() {
-            all_states.push(step.state.clone());
-            all_actions.push(step.action.clone());
+            all_states.push(&step.state);
             all_advantages.push(advantages[i]);
             all_returns.push(returns[i]);
             all_old_log_probs.push(step.log_prob);
-            all_legal_actions.push(step.all_actions.clone());
+            all_legal_actions.push(&step.all_actions);
             all_action_indices.push(step.action_index);
         }
     }
@@ -50,7 +52,9 @@ pub fn train_ppo<B: AutodiffBackend>(
     let mean: f32 = all_advantages.iter().sum::<f32>() / all_advantages.len() as f32;
     let variance: f32 = all_advantages.iter().map(|&a| (a - mean).powi(2)).sum::<f32>() / all_advantages.len() as f32;
     let std = (variance + 1e-8).sqrt();
-    all_advantages = all_advantages.iter().map(|&a| (a - mean) / std).collect();
+    for adv in all_advantages.iter_mut() {
+        *adv = (*adv - mean) / std;
+    }
     
     let total_samples = all_states.len();
     
@@ -58,38 +62,53 @@ pub fn train_ppo<B: AutodiffBackend>(
     let mut final_policy_loss = 0.0f32;
     let mut final_value_loss = 0.0f32;
     let mut final_kl_divergence = 0.0f32;
+    let mut final_entropy = 0.0f32;
+    let mut final_clip_fraction = 0.0f32;
+    
+    // Create shuffled indices for each epoch
+    let mut indices: Vec<usize> = (0..total_samples).collect();
+    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
     
     // Train for multiple epochs
     for epoch in 0..config.epochs {
+        // Shuffle indices each epoch for better gradient estimates
+        indices.shuffle(&mut rng);
+        
         let mut epoch_policy_loss = 0.0f32;
         let mut epoch_value_loss = 0.0f32;
         let mut epoch_kl_div = 0.0f32;
+        let mut epoch_entropy = 0.0f32;
+        let mut epoch_clip_count = 0usize;
+        let mut epoch_total_samples = 0usize;
         let mut num_batches = 0;
         
         let total_batches = (total_samples + config.batch_size - 1) / config.batch_size;
         print!("  Epoch {}/{} ({} batches): ", epoch + 1, config.epochs, total_batches);
         std::io::Write::flush(&mut std::io::stdout()).unwrap();
         
-        // Mini-batch training
-        for batch_start in (0..total_samples).step_by(config.batch_size) {
-            let batch_end = (batch_start + config.batch_size).min(total_samples);
-            let batch_size = batch_end - batch_start;
+        // Mini-batch training with shuffled indices
+        for batch_indices in indices.chunks(config.batch_size) {
+            let batch_size = batch_indices.len();
             
-            let batch_states: Vec<Vec<f32>> = all_states[batch_start..batch_end].to_vec();
-            let batch_advantages: Vec<f32> = all_advantages[batch_start..batch_end].to_vec();
-            let batch_returns: Vec<f32> = all_returns[batch_start..batch_end].to_vec();
-            let batch_legal_actions: Vec<Vec<Vec<f32>>> = all_legal_actions[batch_start..batch_end].to_vec();
-            let batch_action_indices: Vec<usize> = all_action_indices[batch_start..batch_end].to_vec();
+            // Gather data using shuffled indices
+            let batch_states: Vec<_> = batch_indices.iter().map(|&i| all_states[i]).collect();
+            let batch_advantages: Vec<_> = batch_indices.iter().map(|&i| all_advantages[i]).collect();
+            let batch_returns: Vec<_> = batch_indices.iter().map(|&i| all_returns[i]).collect();
+            let batch_legal_actions: Vec<_> = batch_indices.iter().map(|&i| all_legal_actions[i]).collect();
+            let batch_action_indices: Vec<_> = batch_indices.iter().map(|&i| all_action_indices[i]).collect();
+            let batch_old_log_probs: Vec<_> = batch_indices.iter().map(|&i| all_old_log_probs[i]).collect();
             
-            // Compute policy loss - batch all state-action pairs across all samples
-            // First, collect all state-action pairs and track which sample they belong to
-            let mut all_states_data = Vec::new();
-            let mut all_actions_data = Vec::new();
-            let mut sample_action_counts = Vec::new();
+            // Pre-compute total pairs for capacity estimation
+            let total_pairs: usize = batch_legal_actions.iter().map(|a| a.len()).sum();
+            
+            // Collect all state-action pairs and track which sample they belong to
+            let mut all_states_data = Vec::with_capacity(total_pairs * rl::STATE_SIZE);
+            let mut all_actions_data = Vec::with_capacity(total_pairs * rl::ACTION_SIZE);
+            let mut sample_action_counts = Vec::with_capacity(batch_size);
             
             for i in 0..batch_size {
-                let state = &batch_states[i];
-                let legal_actions = &batch_legal_actions[i];
+                let state = batch_states[i];
+                let legal_actions = batch_legal_actions[i];
                 let num_actions = legal_actions.len();
                 sample_action_counts.push(num_actions);
                 
@@ -114,14 +133,14 @@ pub fn train_ppo<B: AutodiffBackend>(
             let all_scores_flat = all_scores.flatten::<1>(0, 1);
             
             // Batch old_log_probs and advantages to GPU once
-            let batch_old_log_probs = &all_old_log_probs[batch_start..batch_end];
-            let old_log_probs_tensor = Tensor::<B, 1>::from_floats(batch_old_log_probs, device);
+            let old_log_probs_tensor = Tensor::<B, 1>::from_floats(batch_old_log_probs.as_slice(), device);
             let advantages_tensor = Tensor::<B, 1>::from_floats(batch_advantages.as_slice(), device);
             
             // Now process each sample's portion of the scores
             let mut total_policy_loss = None;
             let mut total_entropy = None;
             let mut total_kl = None;
+            let mut batch_clip_count = 0usize;
             let mut offset = 0;
             
             for i in 0..batch_size {
@@ -132,23 +151,34 @@ pub fn train_ppo<B: AutodiffBackend>(
                 let scores_flat = all_scores_flat.clone().slice([offset..offset+num_actions]);
                 offset += num_actions;
                 
-                // Compute log probability using softmax
+                // Compute log probability using numerically stable log-softmax
                 let max_score = scores_flat.clone().max();
-                let exp_scores = (scores_flat.clone() - max_score.clone()).exp();
+                let shifted = scores_flat.clone() - max_score.clone();
+                let exp_scores = shifted.clone().exp();
                 let sum_exp = exp_scores.clone().sum();
-                let log_probs = scores_flat - max_score - sum_exp.clone().log();
+                let log_sum_exp = sum_exp.clone().log();
+                let log_probs = shifted - log_sum_exp;
                 let probs = exp_scores / sum_exp;
                 
                 // Get log prob of chosen action
                 let chosen_log_prob = log_probs.clone().slice([chosen_idx..chosen_idx+1]);
                 
-                // PPO clipped objective with importance sampling ratio (slice from batched tensors)
+                // PPO clipped objective with importance sampling ratio
                 let old_log_prob_tensor = old_log_probs_tensor.clone().slice([i..i+1]);
-                let ratio = (chosen_log_prob.clone() - old_log_prob_tensor.clone()).exp();
+                let log_ratio = chosen_log_prob.clone() - old_log_prob_tensor.clone();
+                let ratio = log_ratio.clone().exp();
                 let advantage_tensor = advantages_tensor.clone().slice([i..i+1]);
                 
-                // Compute KL divergence: KL(old || new) = old_log_prob - new_log_prob
-                let kl_sample = old_log_prob_tensor - chosen_log_prob.clone();
+                // Track if this sample was clipped (for monitoring)
+                let ratio_val = ratio.clone().into_scalar().elem::<f32>();
+                let clip_low = 1.0 - config.clip_epsilon as f32;
+                let clip_high = 1.0 + config.clip_epsilon as f32;
+                if ratio_val < clip_low || ratio_val > clip_high {
+                    batch_clip_count += 1;
+                }
+                
+                // Compute KL divergence: KL(old || new) ≈ -log_ratio (first-order approximation)
+                let kl_sample = -log_ratio;
                 
                 // Clipped surrogate objective: min(ratio * A, clip(ratio, 1-ε, 1+ε) * A)
                 let unclipped = ratio.clone() * advantage_tensor.clone();
@@ -158,12 +188,12 @@ pub fn train_ppo<B: AutodiffBackend>(
                 // Take minimum of clipped and unclipped for conservative update
                 // Use element-wise min by computing: min(a,b) = (a + b - |a - b|) / 2
                 let diff = unclipped.clone() - clipped.clone();
-                let abs_diff = diff.clone().abs();
+                let abs_diff = diff.abs();
                 let min_objective = (unclipped + clipped - abs_diff) / 2.0;
                 let sample_policy_loss = -min_objective.sum();
                 
                 // Entropy bonus: -sum(p * log(p)) to encourage exploration
-                let entropy = -(probs.clone() * log_probs).sum();
+                let entropy = -(probs * log_probs).sum();
                 
                 total_policy_loss = Some(match total_policy_loss {
                     None => sample_policy_loss,
@@ -187,7 +217,7 @@ pub fn train_ppo<B: AutodiffBackend>(
             let entropy_bonus = entropy.clone() * config.entropy_coef;
             
             // Compute value loss - batch all states in single GPU transfer
-            let batch_states_flat: Vec<f32> = batch_states.iter().flatten().copied().collect();
+            let batch_states_flat: Vec<f32> = batch_states.iter().flat_map(|s| s.iter().copied()).collect();
             let batch_states_tensor = Tensor::<B, 1>::from_floats(batch_states_flat.as_slice(), device).reshape([batch_size, rl::STATE_SIZE]);
             let batch_values = model.forward_value(batch_states_tensor).flatten::<1>(0, 1);
             
@@ -202,6 +232,7 @@ pub fn train_ppo<B: AutodiffBackend>(
             let policy_loss_scalar = policy_loss.clone().into_scalar().elem::<f32>();
             let value_loss_scalar = value_loss.clone().into_scalar().elem::<f32>();
             let kl_scalar = batch_kl.clone().into_scalar().elem::<f32>();
+            let entropy_scalar = entropy.clone().into_scalar().elem::<f32>();
             
             // Compute total loss for backprop (subtract entropy to encourage exploration)
             let total_loss = policy_loss + value_loss * config.value_coef - entropy_bonus;
@@ -210,21 +241,18 @@ pub fn train_ppo<B: AutodiffBackend>(
             let grads = total_loss.backward();
             let grads = GradientsParams::from_grads(grads, &model);
             
-            // Note: Gradient clipping by max_grad_norm would be applied here, but Burn's
-            // GradientsParams API doesn't expose gradient tensor iteration for manual clipping.
-            // Instead, we rely on conservative hyperparameters (learning rate, batch size)
-            // and monitor for gradient explosions via loss magnitude.
-            
             // Apply optimizer step
             model = optim.step(config.learning_rate, model, grads);
             
             epoch_policy_loss += policy_loss_scalar;
             epoch_value_loss += value_loss_scalar;
             epoch_kl_div += kl_scalar;
+            epoch_entropy += entropy_scalar;
+            epoch_clip_count += batch_clip_count;
+            epoch_total_samples += batch_size;
             num_batches += 1;
             
             // Print progress every 25% of batches
-            let total_batches = (total_samples + config.batch_size - 1) / config.batch_size;
             if num_batches % (total_batches / 4).max(1) == 0 {
                 print!(".");
                 std::io::Write::flush(&mut std::io::stdout()).unwrap();
@@ -235,6 +263,8 @@ pub fn train_ppo<B: AutodiffBackend>(
         final_policy_loss = epoch_policy_loss / num_batches as f32;
         final_value_loss = epoch_value_loss / num_batches as f32;
         final_kl_divergence = epoch_kl_div / num_batches as f32;
+        final_entropy = epoch_entropy / num_batches as f32;
+        final_clip_fraction = epoch_clip_count as f32 / epoch_total_samples as f32;
         
         println!(" done");
     }
@@ -243,5 +273,7 @@ pub fn train_ppo<B: AutodiffBackend>(
         policy_loss: final_policy_loss,
         value_loss: final_value_loss,
         kl_divergence: final_kl_divergence,
+        entropy: final_entropy,
+        clip_fraction: final_clip_fraction,
     })
 }

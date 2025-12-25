@@ -104,9 +104,10 @@ impl<B: Backend> CardEncoder<B> {
         
         // Single embedding lookup for ALL cards at once
         let result_tensor = if !all_card_indices.is_empty() {
+            let total_cards = all_card_indices.len();
             let indices_tensor = Tensor::<B, 1, Int>::from_ints(all_card_indices.as_slice(), device);
-            let all_embeddings = self.card_embedding.forward(indices_tensor.unsqueeze()); // [total_cards, 1, embed_dim]
-            let all_embeddings = all_embeddings.squeeze::<2>(); // [total_cards, embed_dim]
+            let all_embeddings = self.card_embedding.forward(indices_tensor.unsqueeze()); // [1, total_cards, embed_dim]
+            let all_embeddings = all_embeddings.reshape([total_cards, embed_dim]); // [total_cards, embed_dim]
             
             // Sum embeddings for each card set
             let mut set_embeddings = Vec::with_capacity(batch_size);
@@ -139,9 +140,7 @@ impl<B: Backend> CardEncoder<B> {
 mod tests {
     use super::*;
     use crate::card::{Card, Rank::*, Suit::*};
-    use burn::backend::LibTorch;
-    
-    type TestBackend = LibTorch;
+    type TestBackend = burn::backend::NdArray<f32>;
     
     #[test]
     fn test_card_encoder_init() {

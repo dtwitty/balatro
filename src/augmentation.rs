@@ -64,16 +64,41 @@ impl TrajectoryWithGameData {
     }
 }
 
-/// Return trajectories without augmentation for faster training
-/// The learned embeddings should naturally learn suit-invariance without explicit augmentation
+/// Augment trajectories using suit permutations to improve sample efficiency
+/// Uses 6 representative permutations instead of all 24 for better speed/diversity tradeoff
 /// 
 /// This function returns TrajectoryWithGameData which must be re-encoded by the caller
 /// using their CardEncoder instance
 pub fn augment_trajectories_with_game_data(
     trajectories: &[TrajectoryWithGameData]
 ) -> Vec<TrajectoryWithGameData> {
-    // No augmentation - return original trajectories
-    trajectories.to_vec()
+    let permutations = SuitPermutation::reduced_permutations();
+    let mut augmented = Vec::with_capacity(trajectories.len() * permutations.len());
+    
+    for traj in trajectories {
+        for perm in &permutations {
+            augmented.push(permute_trajectory(traj, perm));
+        }
+    }
+    
+    augmented
+}
+
+/// Apply a suit permutation to an entire trajectory
+fn permute_trajectory(traj: &TrajectoryWithGameData, perm: &SuitPermutation) -> TrajectoryWithGameData {
+    TrajectoryWithGameData {
+        states: traj.states.iter().map(|s| s.permute_suits(perm)).collect(),
+        actions: traj.actions.iter().map(|a| a.permute_suits(perm)).collect(),
+        all_actions_per_step: traj.all_actions_per_step.iter()
+            .map(|actions| actions.iter().map(|a| a.permute_suits(perm)).collect())
+            .collect(),
+        values: traj.values.clone(),
+        log_probs: traj.log_probs.clone(),
+        action_indices: traj.action_indices.clone(),
+        terminal_reward: traj.terminal_reward,
+        final_score: traj.final_score,
+        target_score: traj.target_score,
+    }
 }
 
 /// Convert TrajectoryWithGameData to rl::Trajectory by encoding with CardEncoder
@@ -228,9 +253,7 @@ mod tests {
     use crate::card::{Card, Rank::*, Suit::*};
     use crate::low_level::CardSet;
     use crate::embedding::CardEncoderConfig;
-    use burn::backend::LibTorch;
-    
-    type TestBackend = LibTorch;
+    type TestBackend = burn::backend::NdArray<f32>;
     
     fn create_test_state(score: u16, target: u16, hands: u8, discards: u8) -> BalatroState {
         use crate::card::{Rank, Suit};
@@ -274,7 +297,8 @@ mod tests {
         let trajectories = vec![traj];
         let augmented = augment_trajectories_with_game_data(&trajectories);
         
-        assert_eq!(augmented.len(), 24);
+        // 6 reduced permutations per trajectory
+        assert_eq!(augmented.len(), 6);
     }
 
     #[test]
@@ -299,7 +323,8 @@ mod tests {
         let trajectories = vec![traj1, traj2];
         let augmented = augment_trajectories_with_game_data(&trajectories);
         
-        assert_eq!(augmented.len(), 48);
+        // 2 trajectories * 6 permutations = 12
+        assert_eq!(augmented.len(), 12);
     }
 
     #[test]

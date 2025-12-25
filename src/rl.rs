@@ -265,26 +265,26 @@ impl Default for PPOConfig {
 mod tests {
     use super::*;
 
-    fn create_test_trajectory(steps: usize, values: Vec<f64>, terminal_reward: f64, target_score: u16, final_score: u16) -> Trajectory {
+    fn create_test_trajectory(steps: usize, values: Vec<f32>, terminal_reward: f32, target_score: u16, final_score: u16) -> Trajectory {
         let mut traj = Trajectory::new();
         traj.terminal_reward = terminal_reward;
         traj.target_score = target_score;
         traj.final_score = final_score;
         
         for i in 0..steps {
-            let mut state = vec![0.0; STATE_SIZE];
+            let mut state = vec![0.0f32; STATE_SIZE];
             // Set score_ratio
-            state[0] = (i as f64) / (steps as f64);
+            state[0] = (i as f32) / (steps as f32);
             // Set hands_left and discards_left
             state[1] = 0.5;
             state[2] = 0.3;
             
             traj.add_step(Step {
                 state,
-                action: vec![0.0; ACTION_SIZE],
+                action: vec![0.0f32; ACTION_SIZE],
                 value: values[i],
                 log_prob: -1.0,
-                all_actions: vec![vec![0.0; ACTION_SIZE]],
+                all_actions: vec![vec![0.0f32; ACTION_SIZE]],
                 action_index: 0,
             });
         }
@@ -374,8 +374,8 @@ mod tests {
     #[test]
     fn test_compute_gae_perfect_value_estimates() {
         // If value estimates perfectly predict returns, advantages should be near zero
-        let gamma = 0.99;
-        let terminal_reward = 1.0;
+        let gamma: f32 = 0.99;
+        let terminal_reward: f32 = 1.0;
         
         // Calculate perfect value estimates
         let v0 = gamma * gamma * terminal_reward;
@@ -387,7 +387,7 @@ mod tests {
         
         // All advantages should be near zero
         for (i, &adv) in advantages.iter().enumerate() {
-            assert!(adv.abs() < 1e-6, "Step {}: advantage {} should be near zero", i, adv);
+            assert!(adv.abs() < 1e-5, "Step {}: advantage {} should be near zero", i, adv);
         }
     }
 
@@ -411,8 +411,8 @@ mod tests {
 
     #[test]
     fn test_hindsight_losing_trajectory() {
-        let target = 300;
-        let achieved = 200;
+        let target: u16 = 300;
+        let achieved: u16 = 200;
         let traj = create_test_trajectory(3, vec![0.5, 0.6, 0.7], 0.5, target, achieved);
         let hindsight = traj.create_hindsight();
         
@@ -425,17 +425,17 @@ mod tests {
         
         // Check that state encodings were updated
         for (i, step) in h.steps.iter().enumerate() {
-            let original_score = traj.steps[i].state[0] * target as f64;
-            let new_ratio = original_score / achieved as f64;
-            assert!((step.state[0] - new_ratio).abs() < 1e-6,
+            let original_score = traj.steps[i].state[0] * target as f32;
+            let new_ratio = original_score / achieved as f32;
+            assert!((step.state[0] - new_ratio).abs() < 1e-5,
                 "Step {}: score_ratio should be updated to {}, got {}", i, new_ratio, step.state[0]);
         }
     }
 
     #[test]
     fn test_hindsight_reward_calculation() {
-        let target = 300;
-        let achieved = 150;
+        let target: u16 = 300;
+        let achieved: u16 = 150;
         let mut traj = create_test_trajectory(3, vec![0.5, 0.6, 0.7], 0.2, target, achieved);
         
         // Set specific hands_left and discards_left in last step for predictable resource_efficiency
@@ -447,8 +447,8 @@ mod tests {
         // Expected: base reward = 1.0 (since final_score == target_score in hindsight)
         // resource_efficiency = (2 + 1) / 13 ≈ 0.2308
         // total reward = 1.0 + 0.2308 * 0.5 ≈ 1.1154
-        let expected_resource_eff = (0.2 * 10.0 + 0.1 * 10.0) / 13.0;
-        let expected_reward = 1.0 + expected_resource_eff * 0.5;
+        let expected_resource_eff: f32 = (0.2 * 10.0 + 0.1 * 10.0) / 13.0;
+        let expected_reward: f32 = 1.0 + expected_resource_eff * 0.5;
         
         assert!((hindsight.terminal_reward - expected_reward).abs() < 1e-3,
             "Expected hindsight reward {}, got {}", expected_reward, hindsight.terminal_reward);
@@ -457,29 +457,29 @@ mod tests {
     #[test]
     fn test_hindsight_state_ratio_progression() {
         // Test that score ratios are correctly updated throughout trajectory
-        let target = 400;
-        let achieved = 200;
+        let target: u16 = 400;
+        let achieved: u16 = 200;
         
         let mut traj = create_test_trajectory(4, vec![0.4, 0.5, 0.6, 0.7], 0.3, target, achieved);
         
         // Set realistic score progression in original trajectory
-        traj.steps[0].state[0] = 50.0 / target as f64;   // 0.125
-        traj.steps[1].state[0] = 100.0 / target as f64;  // 0.25
-        traj.steps[2].state[0] = 150.0 / target as f64;  // 0.375
-        traj.steps[3].state[0] = 200.0 / target as f64;  // 0.5
+        traj.steps[0].state[0] = 50.0 / target as f32;   // 0.125
+        traj.steps[1].state[0] = 100.0 / target as f32;  // 0.25
+        traj.steps[2].state[0] = 150.0 / target as f32;  // 0.375
+        traj.steps[3].state[0] = 200.0 / target as f32;  // 0.5
         
         let hindsight = traj.create_hindsight().unwrap();
         
         // In hindsight, ratios should be relative to achieved score (200)
-        let expected_ratios = [
-            50.0 / achieved as f64,   // 0.25
-            100.0 / achieved as f64,  // 0.5
-            150.0 / achieved as f64,  // 0.75
-            200.0 / achieved as f64,  // 1.0
+        let expected_ratios: [f32; 4] = [
+            50.0 / achieved as f32,   // 0.25
+            100.0 / achieved as f32,  // 0.5
+            150.0 / achieved as f32,  // 0.75
+            200.0 / achieved as f32,  // 1.0
         ];
         
         for (i, &expected) in expected_ratios.iter().enumerate() {
-            assert!((hindsight.steps[i].state[0] - expected).abs() < 1e-6,
+            assert!((hindsight.steps[i].state[0] - expected).abs() < 1e-5,
                 "Step {}: expected ratio {}, got {}", i, expected, hindsight.steps[i].state[0]);
         }
     }

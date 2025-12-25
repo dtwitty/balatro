@@ -217,8 +217,9 @@ fn main() {
         println!("  Timing: Collection={:.2}s | Encoding={:.2}s | Training={:.2}s | Total={:.2}s",
             collection_time.as_secs_f32(), processing_time.as_secs_f32(), 
             training_time.as_secs_f32(), total_time.as_secs_f32());
-        println!("  Training: Policy Loss={:.4}, Value Loss={:.4}, KL Divergence={:.6}",
-            train_info.policy_loss, train_info.value_loss, train_info.kl_divergence);
+        println!("  Training: Policy Loss={:.4}, Value Loss={:.4}, KL={:.6}, Entropy={:.3}, Clip={:.1}%",
+            train_info.policy_loss, train_info.value_loss, train_info.kl_divergence,
+            train_info.entropy, train_info.clip_fraction * 100.0);
     }
     
     println!("Training complete!");

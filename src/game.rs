@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crate::hand_lut;
-use crate::low_level::{CardSet, index_to_card, SuitPermutation};
+use crate::low_level::{CardSet, SuitPermutation};
 use std::hash::Hash;
 use wyrand::WyRand;
 
@@ -20,37 +20,31 @@ pub struct BalatroState {
 }
 
 impl BalatroState {
+    /// Encode the game state scalar features (non-card features)
+    /// Card sets are encoded separately via CardEncoder
+    /// Returns: [score_ratio, hands_left, discards_left]
+    pub fn encode_scalars(&self) -> Vec<f64> {
+        vec![
+            self.score as f64 / self.target_score as f64,
+            self.hands_left as f64 / MAX_HANDS,
+            self.discards_left as f64 / MAX_DISCARDS,
+        ]
+    }
+    
+    /// Get the hand CardSet for encoding
+    pub fn hand(&self) -> CardSet {
+        self.hand
+    }
+    
+    /// Get the deck CardSet for encoding
+    pub fn deck(&self) -> CardSet {
+        self.deck
+    }
+    
+    /// Legacy encode method for compatibility (deprecated - use encode_scalars + CardEncoder)
+    /// Returns scalar features only - caller must concatenate with card embeddings
     pub fn encode(&self) -> Vec<f64> {
-        let mut encoding = Vec::with_capacity(107);
-
-        // Push normalized score as fraction of target
-        encoding.push(self.score as f64 / self.target_score as f64);
-
-        // Push normalized hands left and discards left.
-        encoding.push(self.hands_left as f64 / MAX_HANDS);
-        encoding.push(self.discards_left as f64 / MAX_DISCARDS);
-
-        // Encode deck
-        for c in 0..52 {
-            let card = index_to_card(c);
-            if self.deck.contains(card) {
-                encoding.push(1.0);
-            } else {
-                encoding.push(0.0);
-            }
-        }
-
-        // Encode hand
-        for c in 0..52 {
-            let card = index_to_card(c);
-            if self.hand.contains(card) {
-                encoding.push(1.0);
-            } else {
-                encoding.push(0.0);
-            }
-        }
-
-        encoding
+        self.encode_scalars()
     }
 
     /// Apply a suit permutation to this state (for data augmentation)
@@ -73,37 +67,28 @@ pub enum BalatroMove {
 }
 
 impl BalatroMove {
-    pub fn encode(&self) -> Vec<f64> {
-        let mut encoding = vec![0.0; 54]; // 1 for move type, 1 for hand score, 52 for cards
-        
-        // Maximum expected score for normalization (royal flush ~1200, but allow some headroom)
-        const MAX_SCORE: f64 = 1500.0;
-
+    /// Get the card set associated with this move
+    pub fn cardset(&self) -> CardSet {
         match self {
-            BalatroMove::Play(hand) => {
-                encoding[0] = 1.0; // Move type: Play
-                let score = score_hand(*hand) as f64;
-                encoding[1] = score / MAX_SCORE; // Normalized hand score
-                for c in 0..52 {
-                    let card = index_to_card(c);
-                    if hand.contains(card) {
-                        encoding[c as usize + 2] = 1.0;
-                    }
-                }
-            }
-            BalatroMove::Discard(hand) => {
-                encoding[0] = 0.0; // Move type: Discard
-                encoding[1] = 0.0; // No score for discards
-                for c in 0..52 {
-                    let card = index_to_card(c);
-                    if hand.contains(card) {
-                        encoding[c as usize + 2] = 1.0;
-                    }
-                }
-            }
+            BalatroMove::Play(hand) => *hand,
+            BalatroMove::Discard(hand) => *hand,
         }
-
-        encoding
+    }
+    
+    /// Get the move type encoding (Play=1.0, Discard=0.5)
+    pub fn move_type_encoding(&self) -> f64 {
+        match self {
+            BalatroMove::Play(_) => 1.0,
+            BalatroMove::Discard(_) => 0.5,
+        }
+    }
+    
+    /// Encode action for the model (uses external CardEncoder)
+    /// Returns: [move_type] which will be concatenated with card set embedding
+    /// Note: Hand score feature removed - model must learn hand evaluation
+    pub fn encode(&self) -> Vec<f64> {
+        // Just the move type - card encoding happens via CardEncoder
+        vec![self.move_type_encoding()]
     }
 
     /// Apply a suit permutation to this move (for data augmentation)

@@ -1,19 +1,33 @@
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::rl;
+use crate::encoding_fast;
 use burn::prelude::*;
 use burn::tensor::Tensor;
 use rand::RngCore;
 use wyrand::WyRand;
 
 /// Collect a single game trajectory using the model's policy
+/// Returns both the encoded trajectory and the raw game data for augmentation
 pub fn collect_trajectory<B: Backend>(
     mut state: BalatroState,
     model: &rl::Model<B>,
     device: &B::Device,
     rng: &mut WyRand,
     temperature: f64,
-) -> rl::Trajectory {
+) -> (rl::Trajectory, crate::augmentation::TrajectoryWithGameData) {
     let mut trajectory = rl::Trajectory::new();
+    let mut game_data = crate::augmentation::TrajectoryWithGameData {
+        states: Vec::new(),
+        actions: Vec::new(),
+        all_actions_per_step: Vec::new(),
+        values: Vec::new(),
+        log_probs: Vec::new(),
+        action_indices: Vec::new(),
+        terminal_reward: 0.0,
+        final_score: 0,
+        target_score: state.target_score,
+    };
+    
     trajectory.target_score = state.target_score;
     
     loop {
@@ -23,7 +37,6 @@ pub fn collect_trajectory<B: Backend>(
             break;
         }
 
-        let state_encoding = state.encode();
         let legal_moves: Vec<BalatroMove> = state.legal_moves().collect();
 
         if legal_moves.is_empty() {
@@ -32,24 +45,34 @@ pub fn collect_trajectory<B: Backend>(
             break;
         }
 
-        let action_encodings: Vec<Vec<f64>> = legal_moves.iter().map(|m| m.encode()).collect();
+        let num_actions = legal_moves.len();
         
-        // Get value estimate for current state (always needed for GAE)
-        let state_tensor = Tensor::<B, 1>::from_floats(state_encoding.as_slice(), device).reshape([1, rl::STATE_SIZE]);
-        let value = model.forward_value(state_tensor);
+        // FAST PATH: Encode state and actions as tensors (no Vec conversions)
+        let state_tensor = encoding_fast::encode_state_tensor(&state, &model.card_encoder, device);
+        let actions_tensor = encoding_fast::encode_actions_tensor(&legal_moves, &model.card_encoder, device);
+        
+        // Get value estimate for current state
+        let value = model.forward_value(state_tensor.clone());
         let value_estimate = value.into_scalar().elem::<f32>() as f64;
         
-        // ALWAYS query policy network for training signal
-        let num_actions = legal_moves.len();
-        let states_data: Vec<f64> = state_encoding.iter().copied().cycle().take(num_actions * rl::STATE_SIZE).collect();
-        let actions_data: Vec<f64> = action_encodings.iter().flatten().copied().collect();
-        
-        let states_tensor = Tensor::<B, 1>::from_floats(states_data.as_slice(), device).reshape([num_actions, rl::STATE_SIZE]);
-        let actions_tensor = Tensor::<B, 1>::from_floats(actions_data.as_slice(), device).reshape([num_actions, rl::ACTION_SIZE]);
-        
-        let scores = model.forward_policy(states_tensor, actions_tensor);
+        // Batch policy forward pass (replicate state for all actions)
+        let states_batch = encoding_fast::replicate_state_for_batch(state_tensor.clone(), num_actions);
+        let scores = model.forward_policy(states_batch, actions_tensor.clone());
         let scores_flat = scores.flatten::<1>(0, 1);
-        let action_scores: Vec<f64> = scores_flat.into_data().to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect();
+        let action_scores: Vec<f64> = scores_flat.to_data().to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect();
+        
+        // Convert to Vec only once at the end for trajectory storage
+        let state_encoding: Vec<f64> = state_tensor.to_data().to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect();
+        let action_encodings: Vec<Vec<f64>> = {
+            let actions_data = actions_tensor.to_data().to_vec::<f32>().unwrap();
+            (0..num_actions)
+                .map(|i| {
+                    let start = i * rl::ACTION_SIZE;
+                    let end = start + rl::ACTION_SIZE;
+                    actions_data[start..end].iter().map(|&x| x as f64).collect()
+                })
+                .collect()
+        };
         
         // Apply temperature to control exploration (higher temp = more exploration)
         let scaled_scores: Vec<f64> = action_scores.iter().map(|&s| s / temperature).collect();
@@ -109,7 +132,15 @@ pub fn collect_trajectory<B: Backend>(
         
         let chosen_action = legal_moves[action_idx];
         
-        // Record step
+        // Store game data before applying action (clone state since we need it again)
+        game_data.states.push(state.clone());
+        game_data.actions.push(chosen_action);
+        game_data.all_actions_per_step.push(legal_moves.clone());
+        game_data.values.push(value_estimate);
+        game_data.log_probs.push(log_prob);
+        game_data.action_indices.push(action_idx);
+        
+        // Record step in trajectory
         trajectory.add_step(rl::Step {
             state: state_encoding,
             action: action_encodings[action_idx].clone(),
@@ -123,7 +154,11 @@ pub fn collect_trajectory<B: Backend>(
         state = state.apply_move(chosen_action, rng);
     }
     
-    trajectory
+    // Set final trajectory values
+    game_data.terminal_reward = trajectory.terminal_reward;
+    game_data.final_score = trajectory.final_score;
+    
+    (trajectory, game_data)
 }
 
 fn sample_from_distribution(probs: &[f64], rng: &mut WyRand) -> usize {

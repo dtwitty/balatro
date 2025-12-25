@@ -1,18 +1,33 @@
 use burn::prelude::{Backend, Config, Module};
+use crate::embedding::{CardEncoder, CardEncoderConfig};
 
-const DECK_SIZE: usize = 52;
-// State: Deck cards + Hand cards + (score, hands left, discards left).
-pub const STATE_SIZE: usize = DECK_SIZE * 2 + 3;
-// Action: move type + hand score + cards (1 + 1 + 52)
-pub const ACTION_SIZE: usize = 54;
+// State encoding using simple embedding sum:
+// - score_ratio: 1
+// - hands_left: 1
+// - discards_left: 1
+// - hand_encoding: 24 (rank_embed 16 + suit_embed 8)
+// - deck_encoding: 24 (rank_embed 16 + suit_embed 8)
+pub const STATE_SIZE: usize = 3 + 24 + 24; // 51
+
+// Action encoding without hand score:
+// - move_type: 1 (Play=1, Discard=0.5, Pass=0)
+// - hand_encoding: 24 (rank_embed 16 + suit_embed 8)
+pub const ACTION_SIZE: usize = 1 + 24; // 25
 
 #[derive(Config, Debug)]
 pub struct ModelConfig {
     pub hidden_size: usize,
+    #[config(default = "32")]
+    pub set_encoding_dim: usize,
 }
 
 impl ModelConfig {
     pub fn init<B: Backend>(&self, device: &B::Device) -> Model<B> {
+        // Initialize card encoder for DeepSets
+        let card_encoder_config = CardEncoderConfig::new()
+            .with_set_encoding_dim(self.set_encoding_dim);
+        let card_encoder = card_encoder_config.init(device);
+        
         // Shared backbone for state encoding (2 hidden layers)
         let state_encoder1 = burn::nn::LinearConfig::new(STATE_SIZE, self.hidden_size).init(device);
         let gelu1 = burn::nn::Gelu::new();
@@ -30,6 +45,7 @@ impl ModelConfig {
         let value_output = burn::nn::LinearConfig::new(self.hidden_size, 1).init(device);
 
         Model {
+            card_encoder,
             state_encoder1,
             gelu1,
             state_encoder2,
@@ -46,6 +62,9 @@ impl ModelConfig {
 
 #[derive(Module, Debug)]
 pub struct Model<B: Backend> {
+    // DeepSets card encoder (shared for all card sets)
+    pub card_encoder: CardEncoder<B>,
+    
     // Shared state encoder (2 hidden layers)
     pub state_encoder1: burn::nn::Linear<B>,
     pub gelu1: burn::nn::Gelu,

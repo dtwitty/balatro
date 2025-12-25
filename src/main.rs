@@ -70,12 +70,15 @@ struct Args {
     #[arg(long, default_value_t = 3e-3, help = "Learning rate for optimizer")]
     learning_rate: f64,
     
-    #[arg(long, default_value_t = 1, help = "Number of training epochs per iteration")]
+    #[arg(long, default_value_t = 2, help = "Number of training epochs per iteration")]
     epochs: usize,
     
     #[arg(long, default_value_t = 128, help = "Training batch size")]
     batch_size: usize,
     
+    #[arg(long, default_value_t = false, help = "Enable suit augmentation (6x data, slower)")]
+    augmentation: bool,
+
     // Exploration parameters
     #[arg(long, default_value_t = 1.2, help = "Softmax temperature for action sampling (higher = more exploration)")]
     temperature: f64,
@@ -94,7 +97,7 @@ fn main() {
     println!("Model: hidden_size={}", args.hidden_size);
     println!("Training: lr={}, epochs={}, batch_size={}", args.learning_rate, args.epochs, args.batch_size);
     println!("Exploration: temperature={:.2}", args.temperature);
-    println!("Data: games_per_iteration={} (no augmentation, with hindsight)", args.games_per_iteration);
+    println!("Data: games_per_iteration={} (augmentation={}, with hindsight)", args.games_per_iteration, if args.augmentation { "6x" } else { "off" });
     println!("Curriculum: {} -> {} (step: {}, threshold: {:.1}%)", 
         args.curriculum_start, args.curriculum_end, args.curriculum_step, args.curriculum_threshold * 100.0);
     println!("====================\n");
@@ -193,8 +196,12 @@ fn main() {
             }
         }
         
-        // Augment (no-op currently, just returns original)
-        let augmented_game_data = augmentation::augment_trajectories_with_game_data(&combined_game_data);
+        // Conditionally apply augmentation
+        let augmented_game_data = if args.augmentation {
+            augmentation::augment_trajectories_with_game_data(&combined_game_data)
+        } else {
+            combined_game_data
+        };
         
         // Encode all trajectories
         let augmented_trajectories = augmentation::encode_trajectories_batch(&augmented_game_data, &model.card_encoder, &device);

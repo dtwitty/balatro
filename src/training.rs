@@ -132,88 +132,80 @@ pub fn train_ppo<B: AutodiffBackend>(
             let all_scores = model.forward_policy(all_states_tensor, all_actions_tensor);
             let all_scores_flat = all_scores.flatten::<1>(0, 1);
             
-            // Batch old_log_probs and advantages to GPU once
-            let old_log_probs_tensor = Tensor::<B, 1>::from_floats(batch_old_log_probs.as_slice(), device);
-            let advantages_tensor = Tensor::<B, 1>::from_floats(batch_advantages.as_slice(), device);
+            // Use padded batching for fully vectorized computation
+            let max_actions = *sample_action_counts.iter().max().unwrap_or(&1);
             
-            // Now process each sample's portion of the scores
-            let mut total_policy_loss = None;
-            let mut total_entropy = None;
-            let mut total_kl = None;
-            let mut batch_clip_count = 0usize;
+            // Build padded score matrix and mask
+            let mut padded_scores = vec![f32::NEG_INFINITY; batch_size * max_actions];
+            let mut chosen_indices = Vec::with_capacity(batch_size);
             let mut offset = 0;
+            
+            // Extract scores to CPU once, then build padded matrix
+            let all_scores_cpu: Vec<f32> = all_scores_flat.to_data().to_vec().unwrap();
             
             for i in 0..batch_size {
                 let num_actions = sample_action_counts[i];
                 let chosen_idx = batch_action_indices[i];
+                chosen_indices.push((i * max_actions + chosen_idx) as i32);
                 
-                // Extract scores for this sample
-                let scores_flat = all_scores_flat.clone().slice([offset..offset+num_actions]);
-                offset += num_actions;
-                
-                // Compute log probability using numerically stable log-softmax
-                let max_score = scores_flat.clone().max();
-                let shifted = scores_flat.clone() - max_score.clone();
-                let exp_scores = shifted.clone().exp();
-                let sum_exp = exp_scores.clone().sum();
-                let log_sum_exp = sum_exp.clone().log();
-                let log_probs = shifted - log_sum_exp;
-                let probs = exp_scores / sum_exp;
-                
-                // Get log prob of chosen action
-                let chosen_log_prob = log_probs.clone().slice([chosen_idx..chosen_idx+1]);
-                
-                // PPO clipped objective with importance sampling ratio
-                let old_log_prob_tensor = old_log_probs_tensor.clone().slice([i..i+1]);
-                let log_ratio = chosen_log_prob.clone() - old_log_prob_tensor.clone();
-                let ratio = log_ratio.clone().exp();
-                let advantage_tensor = advantages_tensor.clone().slice([i..i+1]);
-                
-                // Track if this sample was clipped (for monitoring)
-                let ratio_val = ratio.clone().into_scalar().elem::<f32>();
-                let clip_low = 1.0 - config.clip_epsilon as f32;
-                let clip_high = 1.0 + config.clip_epsilon as f32;
-                if ratio_val < clip_low || ratio_val > clip_high {
-                    batch_clip_count += 1;
+                for j in 0..num_actions {
+                    padded_scores[i * max_actions + j] = all_scores_cpu[offset + j];
                 }
-                
-                // Compute KL divergence: KL(old || new) ≈ -log_ratio (first-order approximation)
-                let kl_sample = -log_ratio;
-                
-                // Clipped surrogate objective: min(ratio * A, clip(ratio, 1-ε, 1+ε) * A)
-                let unclipped = ratio.clone() * advantage_tensor.clone();
-                let ratio_clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon);
-                let clipped = ratio_clipped * advantage_tensor;
-                
-                // Take minimum of clipped and unclipped for conservative update
-                // Use element-wise min by computing: min(a,b) = (a + b - |a - b|) / 2
-                let diff = unclipped.clone() - clipped.clone();
-                let abs_diff = diff.abs();
-                let min_objective = (unclipped + clipped - abs_diff) / 2.0;
-                let sample_policy_loss = -min_objective.sum();
-                
-                // Entropy bonus: -sum(p * log(p)) to encourage exploration
-                let entropy = -(probs * log_probs).sum();
-                
-                total_policy_loss = Some(match total_policy_loss {
-                    None => sample_policy_loss,
-                    Some(acc) => acc + sample_policy_loss,
-                });
-                
-                total_entropy = Some(match total_entropy {
-                    None => entropy,
-                    Some(acc) => acc + entropy,
-                });
-                
-                total_kl = Some(match total_kl {
-                    None => kl_sample,
-                    Some(acc) => acc + kl_sample,
-                });
+                offset += num_actions;
             }
             
-            let policy_loss = total_policy_loss.unwrap() / (batch_size as f64);
-            let entropy = total_entropy.unwrap() / (batch_size as f64);
-            let batch_kl = total_kl.unwrap() / (batch_size as f64);
+            // Create tensors for vectorized computation
+            let scores_2d = Tensor::<B, 1>::from_floats(padded_scores.as_slice(), device)
+                .reshape([batch_size, max_actions]);
+            
+            // Vectorized log-softmax (masked with -inf padding)
+            let max_scores = scores_2d.clone().max_dim(1); // [batch_size, 1]
+            let shifted = scores_2d - max_scores;
+            let exp_scores = shifted.clone().exp();
+            let sum_exp = exp_scores.clone().sum_dim(1); // [batch_size, 1]
+            let log_probs_2d = shifted - sum_exp.clone().log(); // [batch_size, max_actions]
+            let probs_2d = exp_scores / sum_exp;
+            
+            // Gather chosen action log probs using index selection
+            let chosen_tensor = Tensor::<B, 1, Int>::from_ints(chosen_indices.as_slice(), device);
+            let log_probs_flat = log_probs_2d.clone().flatten::<1>(0, 1);
+            let chosen_log_probs = log_probs_flat.select(0, chosen_tensor); // [batch_size]
+            
+            // Vectorized PPO loss computation
+            let old_log_probs_tensor = Tensor::<B, 1>::from_floats(batch_old_log_probs.as_slice(), device);
+            let advantages_tensor = Tensor::<B, 1>::from_floats(batch_advantages.as_slice(), device);
+            
+            let log_ratio = chosen_log_probs.clone() - old_log_probs_tensor;
+            let ratio = log_ratio.clone().exp();
+            
+            // Vectorized clipped surrogate objective
+            let unclipped = ratio.clone() * advantages_tensor.clone();
+            let ratio_clipped = ratio.clone().clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon);
+            let clipped = ratio_clipped * advantages_tensor;
+            
+            // Element-wise min: min(a,b) = (a + b - |a - b|) / 2
+            let diff = unclipped.clone() - clipped.clone();
+            let min_objective = (unclipped + clipped - diff.abs()) / 2.0;
+            let policy_loss = -min_objective.mean();
+            
+            // Vectorized entropy: -sum(p * log(p)) per sample, then mean
+            // For padded entries: prob=0, log_prob=-inf, so 0*-inf=NaN
+            // Replace NaN with 0 using: x.is_nan().where(0, x) pattern
+            let entropy_raw = -(probs_2d.clone() * log_probs_2d);
+            let entropy_clean = entropy_raw.clone().mask_fill(entropy_raw.is_nan(), 0.0);
+            let entropy = entropy_clean.sum_dim(1).mean();
+            
+            // KL divergence (first-order approx)
+            let batch_kl = -log_ratio.mean();
+            
+            // Track clip fraction (do this on CPU to avoid sync overhead per sample)
+            let ratio_cpu: Vec<f32> = ratio.to_data().to_vec().unwrap();
+            let clip_low = 1.0 - config.clip_epsilon as f32;
+            let clip_high = 1.0 + config.clip_epsilon as f32;
+            let batch_clip_count = ratio_cpu.iter()
+                .filter(|&&r| r < clip_low || r > clip_high)
+                .count();
+            
             let entropy_bonus = entropy.clone() * config.entropy_coef;
             
             // Compute value loss - batch all states in single GPU transfer

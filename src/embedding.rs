@@ -1,105 +1,49 @@
 use burn::prelude::*;
-use burn::nn::{Linear, LinearConfig, Embedding, EmbeddingConfig};
+use burn::nn::{Embedding, EmbeddingConfig};
 use crate::card::Card;
 use crate::low_level::CardSet;
 
-/// Configuration for the DeepSets card encoder
+/// Configuration for the card encoder
 #[derive(Config, Debug)]
 pub struct CardEncoderConfig {
-    /// Dimension of rank embeddings
-    #[config(default = "16")]
-    pub rank_embed_dim: usize,
-    
-    /// Dimension of suit embeddings
-    #[config(default = "8")]
-    pub suit_embed_dim: usize,
-    
-    /// Hidden dimension for per-card MLP (φ)
-    #[config(default = "64")]
-    pub phi_hidden_dim: usize,
-    
-    /// Output dimension for set encoding (ρ)
-    #[config(default = "32")]
-    pub set_encoding_dim: usize,
+    /// Dimension of card embeddings (52 cards total)
+    #[config(default = "4")]
+    pub card_embed_dim: usize,
 }
 
-/// DeepSets encoder: f(set) = ρ(Σ φ(x))
-/// Provides permutation-invariant set encoding for card sets
+/// Simple card encoder using direct 52-card embedding table
+/// f(set) = Σ card_embeddings
 #[derive(Module, Debug)]
 pub struct CardEncoder<B: Backend> {
-    /// Learned embeddings for ranks (13 ranks: 2-Ace)
-    rank_embedding: Embedding<B>,
-    
-    /// Learned embeddings for suits (4 suits)
-    suit_embedding: Embedding<B>,
-    
-    /// Per-card encoder φ: (rank_embed + suit_embed) → phi_hidden
-    phi_layer1: Linear<B>,
-    phi_layer2: Linear<B>,
-    
-    /// Set aggregator ρ: summed_phi → set_encoding
-    rho_layer1: Linear<B>,
-    rho_layer2: Linear<B>,
+    /// Direct embedding table for all 52 cards
+    card_embedding: Embedding<B>,
 }
 
 impl CardEncoderConfig {
-    /// Initialize the card encoder with learned embeddings and MLPs
+    /// Initialize the card encoder with a single embedding table
     pub fn init<B: Backend>(&self, device: &B::Device) -> CardEncoder<B> {
-        let rank_embed_config = EmbeddingConfig::new(13, self.rank_embed_dim);
-        let suit_embed_config = EmbeddingConfig::new(4, self.suit_embed_dim);
-        
-        let input_dim = self.rank_embed_dim + self.suit_embed_dim;
-        
         CardEncoder {
-            rank_embedding: rank_embed_config.init(device),
-            suit_embedding: suit_embed_config.init(device),
-            phi_layer1: LinearConfig::new(input_dim, self.phi_hidden_dim).init(device),
-            phi_layer2: LinearConfig::new(self.phi_hidden_dim, self.phi_hidden_dim).init(device),
-            rho_layer1: LinearConfig::new(self.phi_hidden_dim, self.phi_hidden_dim).init(device),
-            rho_layer2: LinearConfig::new(self.phi_hidden_dim, self.set_encoding_dim).init(device),
+            card_embedding: EmbeddingConfig::new(52, self.card_embed_dim).init(device),
         }
     }
 }
 
 impl<B: Backend> CardEncoder<B> {
-    /// Encode a single card into an embedding vector
-    /// Returns a tensor of shape [1, rank_embed_dim + suit_embed_dim]
+    /// Encode a single card into an embedding vector using direct lookup
+    /// Returns a tensor of shape [1, card_embed_dim]
     pub fn embed_card(&self, card: Card, device: &B::Device) -> Tensor<B, 2> {
-        let rank_idx = card.rank() as usize;
-        let suit_idx = card.suit() as usize;
+        // Convert card to index (0-51)
+        let card_idx = crate::low_level::card_to_index(card);
         
-        // Create index tensors [1, 1]
-        let rank_tensor = Tensor::<B, 1, Int>::from_ints([rank_idx as i32], device).unsqueeze();
-        let suit_tensor = Tensor::<B, 1, Int>::from_ints([suit_idx as i32], device).unsqueeze();
+        // Create index tensor [1, 1]
+        let card_tensor = Tensor::<B, 1, Int>::from_ints([card_idx as i32], device).unsqueeze();
         
-        // Look up embeddings - returns [1, 1, embed_dim], reshape to [1, embed_dim]
-        let rank_embed = self.rank_embedding.forward(rank_tensor);
-        let rank_embed = rank_embed.reshape([1, self.rank_embedding.weight.shape().dims[1]]);
-        
-        let suit_embed = self.suit_embedding.forward(suit_tensor);
-        let suit_embed = suit_embed.reshape([1, self.suit_embedding.weight.shape().dims[1]]);
-        
-        // Concatenate [rank_embed, suit_embed] -> [1, rank_embed_dim + suit_embed_dim]
-        Tensor::cat(vec![rank_embed, suit_embed], 1)
+        // Look up embedding - returns [1, 1, card_embed_dim], reshape to [1, card_embed_dim]
+        let card_embed = self.card_embedding.forward(card_tensor);
+        card_embed.reshape([1, self.card_embedding.weight.shape().dims[1]])
     }
     
-    /// Apply per-card encoder φ to embedded card
-    /// φ: embedding → hidden representation
-    fn apply_phi(&self, card_embed: Tensor<B, 2>) -> Tensor<B, 2> {
-        let hidden = self.phi_layer1.forward(card_embed);
-        let hidden = burn::tensor::activation::relu(hidden);
-        self.phi_layer2.forward(hidden)
-    }
-    
-    /// Apply set aggregator ρ to summed card representations
-    /// ρ: summed_hidden → set_encoding
-    fn apply_rho(&self, summed: Tensor<B, 2>) -> Tensor<B, 2> {
-        let hidden = self.rho_layer1.forward(summed);
-        let hidden = burn::tensor::activation::relu(hidden);
-        self.rho_layer2.forward(hidden)
-    }
-    
-    /// Encode a set of cards using simple embedding sum (FAST version)
+    /// Encode a set of cards using simple embedding sum
     /// Returns a fixed-size permutation-invariant encoding
     /// 
     /// # Arguments
@@ -107,16 +51,16 @@ impl<B: Backend> CardEncoder<B> {
     /// * `device` - The device to use for computation
     /// 
     /// # Returns
-    /// Tensor of shape [1, set_encoding_dim] representing the set
+    /// Tensor of shape [1, card_embed_dim] representing the set
     pub fn encode_cardset(&self, cards: CardSet, device: &B::Device) -> Tensor<B, 2> {
-        let embed_dim = self.rank_embedding.weight.shape().dims[1] + self.suit_embedding.weight.shape().dims[1];
+        let embed_dim = self.card_embedding.weight.shape().dims[1];
         
         if cards.len() == 0 {
             // Return zero vector for empty set
             return Tensor::zeros([1, embed_dim], device);
         }
         
-        // SIMPLIFIED: Just sum the embeddings directly (no MLP!)
+        // Sum all card embeddings (permutation invariant)
         let mut embedding_sum: Option<Tensor<B, 2>> = None;
         
         for card in cards.iter() {
@@ -131,7 +75,7 @@ impl<B: Backend> CardEncoder<B> {
         embedding_sum.unwrap()
     }
     
-    /// Encode a batch of card sets
+    /// Encode a batch of card sets efficiently with a single embedding lookup
     /// 
     /// # Arguments
     /// * `card_sets` - Vector of CardSets to encode
@@ -140,24 +84,55 @@ impl<B: Backend> CardEncoder<B> {
     /// # Returns
     /// Tensor of shape [batch_size, set_encoding_dim]
     pub fn encode_cardset_batch(&self, card_sets: &[CardSet], device: &B::Device) -> Tensor<B, 2> {
-        let encodings: Vec<Tensor<B, 2>> = card_sets
-            .iter()
-            .map(|cards| self.encode_cardset(*cards, device))
-            .collect();
+        let batch_size = card_sets.len();
+        let embed_dim = self.card_embedding.weight.shape().dims[1];
         
-        Tensor::cat(encodings, 0)
+        if batch_size == 0 {
+            return Tensor::zeros([0, embed_dim], device);
+        }
+        
+        // Collect ALL card indices and track which set they belong to
+        let mut all_card_indices = Vec::new();
+        let mut set_boundaries = vec![0]; // Start of each set in the flat array
+        
+        for card_set in card_sets {
+            for card in card_set.iter() {
+                all_card_indices.push(crate::low_level::card_to_index(card) as i32);
+            }
+            set_boundaries.push(all_card_indices.len());
+        }
+        
+        // Single embedding lookup for ALL cards at once
+        let result_tensor = if !all_card_indices.is_empty() {
+            let indices_tensor = Tensor::<B, 1, Int>::from_ints(all_card_indices.as_slice(), device);
+            let all_embeddings = self.card_embedding.forward(indices_tensor.unsqueeze()); // [total_cards, 1, embed_dim]
+            let all_embeddings = all_embeddings.squeeze::<2>(); // [total_cards, embed_dim]
+            
+            // Sum embeddings for each card set
+            let mut set_embeddings = Vec::with_capacity(batch_size);
+            for i in 0..batch_size {
+                let start = set_boundaries[i];
+                let end = set_boundaries[i + 1];
+                
+                if start == end {
+                    // Empty set
+                    set_embeddings.push(Tensor::zeros([1, embed_dim], device));
+                } else {
+                    // Sum embeddings for this set
+                    let set_slice = all_embeddings.clone().slice([start..end, 0..embed_dim]);
+                    let sum = set_slice.sum_dim(0).unsqueeze(); // [1, embed_dim]
+                    set_embeddings.push(sum);
+                }
+            }
+            
+            Tensor::cat(set_embeddings, 0)
+        } else {
+            // All sets are empty
+            Tensor::zeros([batch_size, embed_dim], device)
+        };
+        
+        result_tensor
     }
-}
-
-/// Convert card set encoding to Vec<f64> for compatibility with existing code
-pub fn cardset_to_embedding<B: Backend>(
-    encoder: &CardEncoder<B>,
-    cards: CardSet,
-    device: &B::Device,
-) -> Vec<f64> {
-    let tensor = encoder.encode_cardset(cards, device);
-    let data = tensor.to_data();
-    data.to_vec::<f32>().unwrap().iter().map(|&x| x as f64).collect()
 }
 
 #[cfg(test)]
@@ -185,10 +160,10 @@ mod tests {
         let card = Card::new(Spades, Ace);
         let embedding = encoder.embed_card(card, &device);
         
-        // Should produce [1, rank_dim + suit_dim] tensor
+        // Should produce [1, card_embed_dim] tensor
         let shape = embedding.shape();
         assert_eq!(shape.dims[0], 1);
-        assert_eq!(shape.dims[1], config.rank_embed_dim + config.suit_embed_dim);
+        assert_eq!(shape.dims[1], config.card_embed_dim);
     }
     
     #[test]
@@ -202,8 +177,8 @@ mod tests {
         
         let shape = encoding.shape();
         assert_eq!(shape.dims[0], 1);
-        // Simplified encoding: rank_embed(16) + suit_embed(8) = 24
-        assert_eq!(shape.dims[1], 24);
+        // Direct card embedding: 4-dim
+        assert_eq!(shape.dims[1], 4);
         
         // Should be all zeros
         let data = encoding.to_data().to_vec::<f32>().unwrap();
@@ -223,7 +198,7 @@ mod tests {
         
         let shape = encoding.shape();
         assert_eq!(shape.dims[0], 1);
-        assert_eq!(shape.dims[1], 24); // Simplified: rank(16) + suit(8)
+        assert_eq!(shape.dims[1], 4); // Direct card embedding: 4-dim
     }
     
     #[test]
@@ -241,7 +216,7 @@ mod tests {
         
         let shape = encoding.shape();
         assert_eq!(shape.dims[0], 1);
-        assert_eq!(shape.dims[1], 24); // Simplified: rank(16) + suit(8)
+        assert_eq!(shape.dims[1], 4); // Direct card embedding: 4-dim
     }
     
     #[test]
@@ -318,26 +293,8 @@ mod tests {
         
         let shape = batch_encoding.shape();
         assert_eq!(shape.dims[0], 3);
-        assert_eq!(shape.dims[1], 24); // Simplified: rank(16) + suit(8)
+        assert_eq!(shape.dims[1], 4); // Direct card embedding: 4-dim
     }
     
-    #[test]
-    fn test_cardset_to_embedding() {
-        let config = CardEncoderConfig::new();
-        let device = Default::default();
-        let encoder = config.init::<TestBackend>(&device);
-        
-        let cards = CardSet::empty()
-            .insert(Card::new(Spades, Ace))
-            .insert(Card::new(Hearts, King));
-        
-        let embedding = cardset_to_embedding(&encoder, cards, &device);
-        
-        assert_eq!(embedding.len(), 24); // Simplified: rank(16) + suit(8)
-        
-        // Should be valid floating point numbers
-        for &val in &embedding {
-            assert!(val.is_finite());
-        }
-    }
 }
+

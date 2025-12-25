@@ -60,6 +60,20 @@ impl SuitPermutation {
         heap_permute(&mut suits_mut, 4, &mut result);
         result
     }
+    
+    /// Generate 6 representative suit permutations for faster training
+    /// Provides good suit diversity with 4x less augmentation overhead
+    pub fn reduced_permutations() -> Vec<SuitPermutation> {
+        use Suit::*;
+        vec![
+            SuitPermutation::identity(),                              // Original
+            SuitPermutation::new(Clubs, Diamonds, Spades, Hearts),   // Full rotation
+            SuitPermutation::new(Hearts, Spades, Diamonds, Clubs),   // Double rotation
+            SuitPermutation::new(Diamonds, Hearts, Clubs, Spades),   // Triple rotation
+            SuitPermutation::new(Spades, Hearts, Clubs, Diamonds),   // Swap black/red
+            SuitPermutation::new(Clubs, Spades, Diamonds, Hearts),   // Alternate pattern
+        ]
+    }
 }
 
 impl Card {

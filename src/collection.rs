@@ -2,7 +2,6 @@ use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::rl;
 use crate::encoding_fast;
 use burn::prelude::*;
-use burn::tensor::Tensor;
 use rand::RngCore;
 use wyrand::WyRand;
 

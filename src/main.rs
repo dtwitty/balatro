@@ -73,7 +73,7 @@ struct Args {
     #[arg(long, default_value_t = 4, help = "Number of training epochs per iteration")]
     epochs: usize,
     
-    #[arg(long, default_value_t = 64, help = "Training batch size")]
+    #[arg(long, default_value_t = 128, help = "Training batch size")]
     batch_size: usize,
     
     // Exploration parameters
@@ -94,18 +94,17 @@ fn main() {
     println!("Model: hidden_size={}", args.hidden_size);
     println!("Training: lr={}, epochs={}, batch_size={}", args.learning_rate, args.epochs, args.batch_size);
     println!("Exploration: temperature={:.2}", args.temperature);
-    println!("Data: games_per_iteration={} ({}x augmented)", args.games_per_iteration, args.games_per_iteration * 24);
+    println!("Data: games_per_iteration={} ({}x augmented with 6 permutations)", args.games_per_iteration, args.games_per_iteration * 6);
     println!("Curriculum: {} -> {} (step: {}, threshold: {:.1}%)", 
         args.curriculum_start, args.curriculum_end, args.curriculum_step, args.curriculum_threshold * 100.0);
     println!("====================\n");
 
     let model_config = rl::ModelConfig { 
         hidden_size: args.hidden_size,
-        set_encoding_dim: 32,
     };
     
     // Use CPU for faster iteration with small models
-    let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+    let device = burn::backend::libtorch::LibTorchDevice::Mps;
     println!("Using device: {:?}", device);
     
     let mut model = model_config.init::<MyBackend>(&device);
@@ -152,7 +151,7 @@ fn main() {
         println!("Collecting {} games...", args.games_per_iteration);
         
         // Collect trajectories with scenarios
-        let (trajectories, game_data_vec, stats, scenario_stats) = collect_games_with_scenarios(
+        let (_trajectories, game_data_vec, stats, scenario_stats) = collect_games_with_scenarios(
             &args,
             &mut curriculum,
             &model,
@@ -176,36 +175,29 @@ fn main() {
         }
         
         // Generate hindsight experience replay trajectories from failures
+        let mut combined_game_data = game_data_vec.clone();
         let mut hindsight_count = 0;
-        let combined_game_data = game_data_vec.clone();
-        for traj in &trajectories {
-            if let Some(_hindsight) = traj.create_hindsight() {
+        
+        for game_data in &game_data_vec {
+            if let Some(hindsight) = game_data.create_hindsight() {
+                combined_game_data.push(hindsight);
                 hindsight_count += 1;
-                // Note: Hindsight trajectories need game data reconstruction
-                // For now, we skip augmenting hindsight trajectories with the new system
-                // This is a simplification - full implementation would reconstruct game data
             }
         }
         
         if hindsight_count > 0 {
             println!("Generated {} hindsight trajectories from failed attempts", hindsight_count);
-            println!("Note: Hindsight trajectories will be trained without augmentation in this version");
         }
         
-        // Augment game data with suit permutations
-        println!("Augmenting {} game trajectories with suit permutations...", combined_game_data.len());
+        // Augment game data with suit permutations (includes both original and hindsight)
+        println!("Augmenting {} game trajectories ({} original + {} hindsight) with suit permutations...", 
+            combined_game_data.len(), game_data_vec.len(), hindsight_count);
         let augmented_game_data = augmentation::augment_trajectories_with_game_data(&combined_game_data);
         
-        // Encode all augmented trajectories using the model's CardEncoder
-        println!("Encoding {} augmented trajectories...", augmented_game_data.len());
-        let mut augmented_trajectories = Vec::with_capacity(augmented_game_data.len());
-        for (idx, gd) in augmented_game_data.iter().enumerate() {
-            if (idx + 1) % 512 == 0 || idx == augmented_game_data.len() - 1 {
-                let progress_pct = ((idx + 1) as f64 / augmented_game_data.len() as f64) * 100.0;
-                println!("  [{:5.1}%] Encoded {}/{} trajectories...", progress_pct, idx + 1, augmented_game_data.len());
-            }
-            augmented_trajectories.push(augmentation::encode_trajectory_with_game_data(gd, &model.card_encoder, &device));
-        }
+        // Encode all augmented trajectories using batched encoding (much faster!)
+        println!("Encoding {} augmented trajectories in batch...", augmented_game_data.len());
+        let augmented_trajectories = augmentation::encode_trajectories_batch(&augmented_game_data, &model.card_encoder, &device);
+        println!("Batch encoding complete!");
         
         let augmented_steps: usize = augmented_trajectories.iter().map(|t| t.steps.len()).sum();
         println!("Generated {} augmented trajectories ({} total steps)", 
@@ -222,7 +214,7 @@ fn main() {
 /// Statistics from a collection run
 struct CollectionStats {
     win_rate: f64,
-    avg_reward: f64,
+    _avg_reward: f64,
     avg_score: f64,
     avg_steps: f64,
 }
@@ -301,7 +293,7 @@ fn collect_games_with_scenarios<B: Backend>(
     
     let stats = CollectionStats {
         win_rate: wins as f64 / args.games_per_iteration as f64,
-        avg_reward: total_reward / args.games_per_iteration as f64,
+        _avg_reward: total_reward / args.games_per_iteration as f64,
         avg_score: total_score as f64 / args.games_per_iteration as f64,
         avg_steps: total_steps as f64 / args.games_per_iteration as f64,
     };

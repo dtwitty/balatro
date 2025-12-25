@@ -2,7 +2,6 @@ use burn::prelude::*;
 use burn::tensor::Tensor;
 use crate::game::{BalatroState, BalatroMove};
 use crate::embedding::CardEncoder;
-use crate::rl;
 
 /// Fast state encoding that returns tensors directly (no Vec conversion)
 /// Returns tensor of shape [1, STATE_SIZE]
@@ -15,18 +14,51 @@ pub fn encode_state_tensor<B: Backend>(
     let scalars = state.encode_scalars();
     let scalar_tensor = Tensor::<B, 1>::from_floats(scalars.as_slice(), device);
     
-    // Encode hand [1, 24]
+    // Encode hand [1, 4]
     let hand_tensor = encoder.encode_cardset(state.hand(), device);
     
-    // Encode deck [1, 24]
+    // Encode deck [1, 4]
     let deck_tensor = encoder.encode_cardset(state.deck(), device);
     
-    // Concatenate: [scalars(3), hand(24), deck(24)] = [1, 51]
+    // Concatenate: [scalars(3), hand(4), deck(4)] = [1, 11]
     Tensor::cat(vec![
         scalar_tensor.unsqueeze(),
         hand_tensor,
         deck_tensor,
     ], 1)
+}
+
+/// Batch encode multiple states efficiently
+/// Returns tensor of shape [batch_size, STATE_SIZE]
+pub fn encode_states_batch<B: Backend>(
+    states: &[&BalatroState],
+    encoder: &CardEncoder<B>,
+    device: &B::Device,
+) -> Tensor<B, 2> {
+    let batch_size = states.len();
+    
+    // Collect all scalar features
+    let mut all_scalars = Vec::with_capacity(batch_size * 3);
+    for state in states {
+        all_scalars.extend(state.encode_scalars());
+    }
+    let scalar_tensor = Tensor::<B, 1>::from_floats(all_scalars.as_slice(), device)
+        .reshape([batch_size, 3]);
+    
+    // Batch encode all hands
+    let hands: Vec<crate::low_level::CardSet> = states.iter()
+        .map(|s| s.hand().clone())
+        .collect();
+    let hand_tensor = encoder.encode_cardset_batch(&hands, device);
+    
+    // Batch encode all decks
+    let decks: Vec<crate::low_level::CardSet> = states.iter()
+        .map(|s| s.deck().clone())
+        .collect();
+    let deck_tensor = encoder.encode_cardset_batch(&decks, device);
+    
+    // Concatenate: [scalars(3), hand(4), deck(4)] = [batch_size, 11]
+    Tensor::cat(vec![scalar_tensor, hand_tensor, deck_tensor], 1)
 }
 
 /// Fast batch action encoding that returns tensors directly
@@ -45,13 +77,13 @@ pub fn encode_actions_tensor<B: Backend>(
     let move_type_tensor = Tensor::<B, 1>::from_floats(move_types.as_slice(), device)
         .reshape([batch_size, 1]);
     
-    // Batch encode all card sets [batch_size, 24]
+    // Batch encode all card sets [batch_size, 4]
     let cardsets: Vec<crate::low_level::CardSet> = actions.iter()
         .map(|m| m.cardset())
         .collect();
     let cardset_tensor = encoder.encode_cardset_batch(&cardsets, device);
     
-    // Concatenate: [move_type(1), cardset(24)] = [batch_size, 25]
+    // Concatenate: [move_type(1), cardset(4)] = [batch_size, 5]
     Tensor::cat(vec![move_type_tensor, cardset_tensor], 1)
 }
 

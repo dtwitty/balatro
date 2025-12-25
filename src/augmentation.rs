@@ -19,7 +19,53 @@ pub struct TrajectoryWithGameData {
     pub target_score: u16,
 }
 
-/// Augment trajectories by applying all 24 suit permutations
+impl TrajectoryWithGameData {
+    /// Create a hindsight version where we pretend the goal was the achieved score
+    /// Only useful for failed trajectories - treats them as successes for a lower goal
+    pub fn create_hindsight(&self) -> Option<Self> {
+        // Only create hindsight for failures
+        if self.final_score >= self.target_score {
+            return None;
+        }
+        
+        // Don't create hindsight if we scored 0
+        if self.final_score == 0 {
+            return None;
+        }
+        
+        // Create hindsight with adjusted target score
+        let mut hindsight = self.clone();
+        hindsight.target_score = self.final_score;
+        
+        // Update states to reflect new target (adjust score_ratio in each state)
+        for state in &mut hindsight.states {
+            // Create new state with adjusted target_score
+            let mut adjusted_state = state.clone();
+            adjusted_state.target_score = self.final_score;
+            *state = adjusted_state;
+        }
+        
+        // Recompute terminal reward as if we won
+        let hands_left = if let Some(last_state) = hindsight.states.last() {
+            last_state.hands_left
+        } else {
+            0
+        };
+        let discards_left = if let Some(last_state) = hindsight.states.last() {
+            last_state.discards_left
+        } else {
+            0
+        };
+        
+        let resource_efficiency = (hands_left as f64 + discards_left as f64) / 13.0;
+        hindsight.terminal_reward = 1.0 + resource_efficiency * 0.5;
+        
+        Some(hindsight)
+    }
+}
+
+/// Augment trajectories by applying representative suit permutations
+/// Uses 6 instead of 24 permutations for 4x speedup with good coverage
 /// With the new embedding-based encoding, we need to permute at the game state level
 /// and then re-encode using the CardEncoder
 /// 
@@ -28,8 +74,8 @@ pub struct TrajectoryWithGameData {
 pub fn augment_trajectories_with_game_data(
     trajectories: &[TrajectoryWithGameData]
 ) -> Vec<TrajectoryWithGameData> {
-    let mut augmented = Vec::with_capacity(trajectories.len() * 24);
-    let permutations = SuitPermutation::all_permutations();
+    let mut augmented = Vec::with_capacity(trajectories.len() * 6);
+    let permutations = SuitPermutation::reduced_permutations();
     
     for traj in trajectories {
         for perm in &permutations {
@@ -72,49 +118,178 @@ pub fn augment_trajectories_with_game_data(
 }
 
 /// Convert TrajectoryWithGameData to rl::Trajectory by encoding with CardEncoder
+/// Batched encoding with chunking to avoid excessive memory usage
+/// Processes trajectories in chunks of ~100-200 for optimal throughput
+pub fn encode_trajectories_batch<B: Backend>(
+    traj_data_list: &[TrajectoryWithGameData],
+    card_encoder: &crate::embedding::CardEncoder<B>,
+    device: &B::Device,
+) -> Vec<rl::Trajectory> {
+    if traj_data_list.is_empty() {
+        return Vec::new();
+    }
+    
+    // Process in chunks to avoid excessive GPU memory usage
+    const CHUNK_SIZE: usize = 128;
+    let total = traj_data_list.len();
+    let mut all_trajectories = Vec::with_capacity(total);
+    
+    for (chunk_idx, chunk) in traj_data_list.chunks(CHUNK_SIZE).enumerate() {
+        let start = chunk_idx * CHUNK_SIZE;
+        let end = (start + chunk.len()).min(total);
+        println!("  Encoding trajectories {}-{}/{} ({:.1}%)...", 
+            start + 1, end, total, (end as f64 / total as f64) * 100.0);
+        
+        let chunk_result = encode_trajectories_batch_inner(chunk, card_encoder, device);
+        all_trajectories.extend(chunk_result);
+    }
+    
+    all_trajectories
+}
+
+/// Inner batch encoding function - processes a single chunk
+fn encode_trajectories_batch_inner<B: Backend>(
+    traj_data_list: &[TrajectoryWithGameData],
+    card_encoder: &crate::embedding::CardEncoder<B>,
+    device: &B::Device,
+) -> Vec<rl::Trajectory> {
+    if traj_data_list.is_empty() {
+        return Vec::new();
+    }
+    
+    use std::time::Instant;
+    let t0 = Instant::now();
+    
+    // Collect all states and actions across all trajectories
+    let mut all_states = Vec::new();
+    let mut all_chosen_actions = Vec::new();
+    let mut all_legal_actions_lists = Vec::new();
+    let mut state_trajectory_map = Vec::new(); // (traj_idx, step_idx)
+    
+    for (traj_idx, traj_data) in traj_data_list.iter().enumerate() {
+        for step_idx in 0..traj_data.states.len() {
+            all_states.push(&traj_data.states[step_idx]);
+            all_chosen_actions.push(traj_data.actions[step_idx]);
+            all_legal_actions_lists.push(&traj_data.all_actions_per_step[step_idx]);
+            state_trajectory_map.push((traj_idx, step_idx));
+        }
+    }
+    
+    let total_legal_actions: usize = all_legal_actions_lists.iter().map(|a| a.len()).sum();
+    println!("    [Chunk] {} states, {} chosen actions, {} total legal actions", 
+        all_states.len(), all_chosen_actions.len(), total_legal_actions);
+    
+    let t1 = Instant::now();
+    
+    // Batch encode all states at once
+    let all_states_tensor = crate::encoding_fast::encode_states_batch(
+        &all_states,
+        card_encoder,
+        device,
+    );
+    let all_states_data = all_states_tensor.to_data().to_vec::<f32>().unwrap();
+    
+    let t2 = Instant::now();
+    println!("    [Timing] State encoding: {:.3}s", (t2 - t1).as_secs_f64());
+    
+    // Batch encode all chosen actions at once
+    let all_chosen_actions_tensor = crate::encoding_fast::encode_actions_tensor(
+        &all_chosen_actions,
+        card_encoder,
+        device,
+    );
+    let all_chosen_actions_data = all_chosen_actions_tensor.to_data().to_vec::<f32>().unwrap();
+    
+    let t3 = Instant::now();
+    println!("    [Timing] Chosen action encoding: {:.3}s", (t3 - t2).as_secs_f64());
+    
+    // Batch encode all legal actions - this is the bottleneck
+    let mut all_legal_actions_flat = Vec::new();
+    let mut legal_actions_offsets = vec![0];
+    for legal_actions in &all_legal_actions_lists {
+        all_legal_actions_flat.extend(legal_actions.iter());
+        legal_actions_offsets.push(all_legal_actions_flat.len());
+    }
+    
+    // For large action sets, encode in sub-batches to avoid MPS memory issues
+    let all_legal_actions_data = if all_legal_actions_flat.len() > 5000 {
+        let mut result = Vec::new();
+        for sub_chunk in all_legal_actions_flat.chunks(5000) {
+            let tensor = crate::encoding_fast::encode_actions_tensor(sub_chunk, card_encoder, device);
+            result.extend(tensor.to_data().to_vec::<f32>().unwrap());
+        }
+        result
+    } else {
+        let tensor = crate::encoding_fast::encode_actions_tensor(&all_legal_actions_flat, card_encoder, device);
+        tensor.to_data().to_vec::<f32>().unwrap()
+    };
+    
+    let t4 = Instant::now();
+    println!("    [Timing] Legal action encoding: {:.3}s", (t4 - t3).as_secs_f64());
+    
+    // Now reconstruct individual trajectories from the batched data
+    let mut trajectories: Vec<rl::Trajectory> = traj_data_list.iter()
+        .map(|td| {
+            let mut traj = rl::Trajectory::new();
+            traj.terminal_reward = td.terminal_reward;
+            traj.final_score = td.final_score;
+            traj.target_score = td.target_score;
+            traj
+        })
+        .collect();
+    
+    for (flat_idx, &(traj_idx, step_idx)) in state_trajectory_map.iter().enumerate() {
+        let traj_data = &traj_data_list[traj_idx];
+        
+        // Extract state encoding
+        let state_start = flat_idx * crate::rl::STATE_SIZE;
+        let state_encoding: Vec<f64> = all_states_data[state_start..state_start + crate::rl::STATE_SIZE]
+            .iter().map(|&x| x as f64).collect();
+        
+        // Extract chosen action encoding
+        let action_start = flat_idx * crate::rl::ACTION_SIZE;
+        let action_encoding: Vec<f64> = all_chosen_actions_data[action_start..action_start + crate::rl::ACTION_SIZE]
+            .iter().map(|&x| x as f64).collect();
+        
+        // Extract all legal actions for this step
+        let legal_start_idx = legal_actions_offsets[flat_idx];
+        let legal_end_idx = legal_actions_offsets[flat_idx + 1];
+        let num_legal_actions = legal_end_idx - legal_start_idx;
+        
+        let all_actions_encoded: Vec<Vec<f64>> = (0..num_legal_actions)
+            .map(|i| {
+                let global_action_idx = legal_start_idx + i;
+                let data_start = global_action_idx * crate::rl::ACTION_SIZE;
+                all_legal_actions_data[data_start..data_start + crate::rl::ACTION_SIZE]
+                    .iter().map(|&x| x as f64).collect()
+            })
+            .collect();
+        
+        trajectories[traj_idx].add_step(rl::Step {
+            state: state_encoding,
+            action: action_encoding,
+            value: traj_data.values[step_idx],
+            log_prob: traj_data.log_probs[step_idx],
+            all_actions: all_actions_encoded,
+            action_index: traj_data.action_indices[step_idx],
+        });
+    }
+    
+    let t5 = Instant::now();
+    println!("    [Timing] Reconstruction: {:.3}s", (t5 - t4).as_secs_f64());
+    println!("    [Timing] Total chunk time: {:.3}s", (t5 - t0).as_secs_f64());
+    
+    trajectories
+}
+
+/// Single trajectory encoding (legacy, kept for compatibility)
 /// Uses fast tensor-based encoding for performance
 pub fn encode_trajectory_with_game_data<B: Backend>(
     traj_data: &TrajectoryWithGameData,
     card_encoder: &crate::embedding::CardEncoder<B>,
     device: &B::Device,
 ) -> rl::Trajectory {
-    let mut trajectory = rl::Trajectory::new();
-    trajectory.terminal_reward = traj_data.terminal_reward;
-    trajectory.final_score = traj_data.final_score;
-    trajectory.target_score = traj_data.target_score;
-    
-    for i in 0..traj_data.states.len() {
-        // Use fast tensor-based encoding (same as collection.rs)
-        let state_tensor = crate::encoding_fast::encode_state_tensor(&traj_data.states[i], card_encoder, device);
-        let state_encoding: Vec<f64> = state_tensor.to_data().to_vec::<f32>().unwrap()
-            .iter().map(|&x| x as f64).collect();
-        
-        let action_tensor = crate::encoding_fast::encode_actions_tensor(&[traj_data.actions[i]], card_encoder, device);
-        let action_data = action_tensor.to_data().to_vec::<f32>().unwrap();
-        let action_encoding: Vec<f64> = action_data[..crate::rl::ACTION_SIZE].iter().map(|&x| x as f64).collect();
-        
-        // Batch encode all actions for this step
-        let all_actions_tensor = crate::encoding_fast::encode_actions_tensor(&traj_data.all_actions_per_step[i], card_encoder, device);
-        let all_actions_data = all_actions_tensor.to_data().to_vec::<f32>().unwrap();
-        let num_actions = traj_data.all_actions_per_step[i].len();
-        let all_actions_encoded: Vec<Vec<f64>> = (0..num_actions)
-            .map(|j| {
-                let start = j * crate::rl::ACTION_SIZE;
-                all_actions_data[start..start + crate::rl::ACTION_SIZE].iter().map(|&x| x as f64).collect()
-            })
-            .collect();
-        
-        trajectory.add_step(rl::Step {
-            state: state_encoding,
-            action: action_encoding,
-            value: traj_data.values[i],
-            log_prob: traj_data.log_probs[i],
-            all_actions: all_actions_encoded,
-            action_index: traj_data.action_indices[i],
-        });
-    }
-    
-    trajectory
+    encode_trajectories_batch(&[traj_data.clone()], card_encoder, device).into_iter().next().unwrap()
 }
 
 

@@ -1,32 +1,28 @@
 use burn::prelude::{Backend, Config, Module};
 use crate::embedding::{CardEncoder, CardEncoderConfig};
 
-// State encoding using simple embedding sum:
+// State encoding using direct card embedding sum:
 // - score_ratio: 1
 // - hands_left: 1
 // - discards_left: 1
-// - hand_encoding: 24 (rank_embed 16 + suit_embed 8)
-// - deck_encoding: 24 (rank_embed 16 + suit_embed 8)
-pub const STATE_SIZE: usize = 3 + 24 + 24; // 51
+// - hand_encoding: 4 (direct card embedding)
+// - deck_encoding: 4 (direct card embedding)
+pub const STATE_SIZE: usize = 3 + 4 + 4; // 11
 
 // Action encoding without hand score:
 // - move_type: 1 (Play=1, Discard=0.5, Pass=0)
-// - hand_encoding: 24 (rank_embed 16 + suit_embed 8)
-pub const ACTION_SIZE: usize = 1 + 24; // 25
+// - hand_encoding: 4 (direct card embedding)
+pub const ACTION_SIZE: usize = 1 + 4; // 5
 
 #[derive(Config, Debug)]
 pub struct ModelConfig {
     pub hidden_size: usize,
-    #[config(default = "32")]
-    pub set_encoding_dim: usize,
 }
 
 impl ModelConfig {
     pub fn init<B: Backend>(&self, device: &B::Device) -> Model<B> {
-        // Initialize card encoder for DeepSets
-        let card_encoder_config = CardEncoderConfig::new()
-            .with_set_encoding_dim(self.set_encoding_dim);
-        let card_encoder = card_encoder_config.init(device);
+        // Initialize card encoder with direct 52-card embedding
+        let card_encoder = CardEncoderConfig::new().init(device);
         
         // Shared backbone for state encoding (2 hidden layers)
         let state_encoder1 = burn::nn::LinearConfig::new(STATE_SIZE, self.hidden_size).init(device);
@@ -151,6 +147,7 @@ impl Trajectory {
     
     /// Create a hindsight trajectory by pretending the goal was the achieved score
     /// Only useful for failed trajectories - treats them as successes for a lower goal
+    #[allow(dead_code)]
     pub fn create_hindsight(&self) -> Option<Self> {
         // Only create hindsight for failures (where final_score < target_score)
         if self.final_score >= self.target_score {
@@ -240,6 +237,7 @@ pub struct PPOConfig {
     pub value_coef: f64,
     pub entropy_coef: f64,
     pub clip_epsilon: f64,
+    #[allow(dead_code)]
     pub max_grad_norm: f64,
     pub epochs: usize,
     pub batch_size: usize,

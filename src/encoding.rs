@@ -6,6 +6,7 @@ use crate::rl;
 
 /// Encode a BalatroState into a full state vector using CardEncoder
 /// Returns: [score_ratio, hands_left, discards_left, hand_embedding(32), deck_embedding(32)]
+#[allow(dead_code)]
 pub fn encode_state<B: Backend>(
     state: &BalatroState,
     encoder: &CardEncoder<B>,
@@ -29,6 +30,7 @@ pub fn encode_state<B: Backend>(
 /// Encode a BalatroMove into a full action vector using CardEncoder
 /// Returns: [move_type, hand_embedding(32)]
 /// Note: Hand score feature removed - model must learn evaluation
+#[allow(dead_code)]
 pub fn encode_action<B: Backend>(
     action: &BalatroMove,
     encoder: &CardEncoder<B>,
@@ -45,6 +47,7 @@ pub fn encode_action<B: Backend>(
 }
 
 /// Encode a batch of states efficiently
+#[allow(dead_code)]
 pub fn encode_state_batch<B: Backend>(
     states: &[BalatroState],
     encoder: &CardEncoder<B>,
@@ -63,6 +66,7 @@ pub fn encode_state_batch<B: Backend>(
 }
 
 /// Encode a batch of actions efficiently
+#[allow(dead_code)]
 pub fn encode_action_batch<B: Backend>(
     actions: &[BalatroMove],
     encoder: &CardEncoder<B>,
@@ -166,7 +170,7 @@ mod tests {
         
         let discard_action = BalatroMove::Discard(hand);
         let discard_encoding = encode_action(&discard_action, &encoder, &device);
-        assert_eq!(discard_encoding[0], 0.5, "Discard action should have move_type=0.5");
+        assert_eq!(discard_encoding[0], 0.0, "Discard action should have move_type=0.0");
     }
     
     #[test]
@@ -185,9 +189,9 @@ mod tests {
         let action = BalatroMove::Play(hand);
         let encoding = encode_action(&action, &encoder, &device);
         
-        // Verify encoding is just [move_type] + [card_embedding(24)]
-        // Total size should be 1 + 24 = 25
-        assert_eq!(encoding.len(), 25);
+        // Verify encoding is just [move_type] + [card_embedding(4)]
+        // Total size should be 1 + 4 = 5
+        assert_eq!(encoding.len(), 5);
         
         // First element is move_type
         assert_eq!(encoding[0], 1.0);

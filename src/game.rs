@@ -75,11 +75,11 @@ impl BalatroMove {
         }
     }
     
-    /// Get the move type encoding (Play=1.0, Discard=0.5)
+    /// Get the move type encoding (Play=1.0, Discard=0.0)
     pub fn move_type_encoding(&self) -> f64 {
         match self {
             BalatroMove::Play(_) => 1.0,
-            BalatroMove::Discard(_) => 0.5,
+            BalatroMove::Discard(_) => 0.0,
         }
     }
     

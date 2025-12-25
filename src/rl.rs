@@ -243,3 +243,253 @@ impl Default for PPOConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_test_trajectory(steps: usize, values: Vec<f64>, terminal_reward: f64, target_score: u16, final_score: u16) -> Trajectory {
+        let mut traj = Trajectory::new();
+        traj.terminal_reward = terminal_reward;
+        traj.target_score = target_score;
+        traj.final_score = final_score;
+        
+        for i in 0..steps {
+            let mut state = vec![0.0; STATE_SIZE];
+            // Set score_ratio
+            state[0] = (i as f64) / (steps as f64);
+            // Set hands_left and discards_left
+            state[1] = 0.5;
+            state[2] = 0.3;
+            
+            traj.add_step(Step {
+                state,
+                action: vec![0.0; ACTION_SIZE],
+                value: values[i],
+                log_prob: -1.0,
+                all_actions: vec![vec![0.0; ACTION_SIZE]],
+                action_index: 0,
+            });
+        }
+        
+        traj
+    }
+
+    #[test]
+    fn test_compute_returns_single_step() {
+        let traj = create_test_trajectory(1, vec![0.5], 1.0, 300, 300);
+        let returns = compute_returns(&traj, 0.99);
+        
+        assert_eq!(returns.len(), 1);
+        assert!((returns[0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_compute_returns_two_steps() {
+        let traj = create_test_trajectory(2, vec![0.5, 0.7], 1.0, 300, 300);
+        let gamma = 0.99;
+        let returns = compute_returns(&traj, gamma);
+        
+        assert_eq!(returns.len(), 2);
+        // Last step gets terminal reward
+        assert!((returns[1] - 1.0).abs() < 1e-6);
+        // First step gets discounted terminal reward
+        assert!((returns[0] - gamma * 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_compute_returns_multiple_steps() {
+        let traj = create_test_trajectory(3, vec![0.3, 0.5, 0.7], 2.0, 300, 300);
+        let gamma = 0.9;
+        let returns = compute_returns(&traj, gamma);
+        
+        assert_eq!(returns.len(), 3);
+        // Work backwards: G_t = gamma^(T-t) * R_terminal
+        assert!((returns[2] - 2.0).abs() < 1e-6);
+        assert!((returns[1] - gamma * 2.0).abs() < 1e-6);
+        assert!((returns[0] - gamma * gamma * 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_compute_returns_zero_terminal_reward() {
+        let traj = create_test_trajectory(2, vec![0.5, 0.7], 0.0, 300, 150);
+        let returns = compute_returns(&traj, 0.99);
+        
+        // All returns should be 0 with zero terminal reward
+        assert!((returns[0] - 0.0).abs() < 1e-6);
+        assert!((returns[1] - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_compute_gae_single_step() {
+        let traj = create_test_trajectory(1, vec![0.8], 1.0, 300, 300);
+        let advantages = compute_gae(&traj, 0.99, 0.95);
+        
+        assert_eq!(advantages.len(), 1);
+        // TD error: reward + gamma * 0 - value = 1.0 + 0 - 0.8 = 0.2
+        let expected_advantage = 1.0 - 0.8;
+        assert!((advantages[0] - expected_advantage).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_compute_gae_two_steps() {
+        let traj = create_test_trajectory(2, vec![0.5, 0.7], 1.0, 300, 300);
+        let gamma = 0.99;
+        let lambda = 0.95;
+        let advantages = compute_gae(&traj, gamma, lambda);
+        
+        assert_eq!(advantages.len(), 2);
+        
+        // Last step: delta = 1.0 + gamma * 0 - 0.7 = 0.3
+        let delta_1 = 1.0 - 0.7;
+        let expected_adv_1 = delta_1;
+        
+        // First step: delta = 0 + gamma * 0.7 - 0.5
+        let delta_0 = gamma * 0.7 - 0.5;
+        let expected_adv_0 = delta_0 + gamma * lambda * delta_1;
+        
+        assert!((advantages[1] - expected_adv_1).abs() < 1e-6, 
+            "Expected {}, got {}", expected_adv_1, advantages[1]);
+        assert!((advantages[0] - expected_adv_0).abs() < 1e-6,
+            "Expected {}, got {}", expected_adv_0, advantages[0]);
+    }
+
+    #[test]
+    fn test_compute_gae_perfect_value_estimates() {
+        // If value estimates perfectly predict returns, advantages should be near zero
+        let gamma = 0.99;
+        let terminal_reward = 1.0;
+        
+        // Calculate perfect value estimates
+        let v0 = gamma * gamma * terminal_reward;
+        let v1 = gamma * terminal_reward;
+        let v2 = terminal_reward;
+        
+        let traj = create_test_trajectory(3, vec![v0, v1, v2], terminal_reward, 300, 300);
+        let advantages = compute_gae(&traj, gamma, 0.95);
+        
+        // All advantages should be near zero
+        for (i, &adv) in advantages.iter().enumerate() {
+            assert!(adv.abs() < 1e-6, "Step {}: advantage {} should be near zero", i, adv);
+        }
+    }
+
+    #[test]
+    fn test_hindsight_winning_trajectory() {
+        // Winning trajectories should not generate hindsight
+        let traj = create_test_trajectory(3, vec![0.5, 0.6, 0.7], 1.5, 300, 300);
+        let hindsight = traj.create_hindsight();
+        
+        assert!(hindsight.is_none(), "Winning trajectory should not create hindsight");
+    }
+
+    #[test]
+    fn test_hindsight_zero_score() {
+        // Zero score should not generate hindsight
+        let traj = create_test_trajectory(3, vec![0.5, 0.6, 0.7], 0.0, 300, 0);
+        let hindsight = traj.create_hindsight();
+        
+        assert!(hindsight.is_none(), "Zero score should not create hindsight");
+    }
+
+    #[test]
+    fn test_hindsight_losing_trajectory() {
+        let target = 300;
+        let achieved = 200;
+        let traj = create_test_trajectory(3, vec![0.5, 0.6, 0.7], 0.5, target, achieved);
+        let hindsight = traj.create_hindsight();
+        
+        assert!(hindsight.is_some(), "Losing trajectory should create hindsight");
+        
+        let h = hindsight.unwrap();
+        assert_eq!(h.target_score, achieved, "Hindsight target should equal achieved score");
+        assert_eq!(h.final_score, achieved);
+        assert_eq!(h.steps.len(), 3);
+        
+        // Check that state encodings were updated
+        for (i, step) in h.steps.iter().enumerate() {
+            let original_score = traj.steps[i].state[0] * target as f64;
+            let new_ratio = original_score / achieved as f64;
+            assert!((step.state[0] - new_ratio).abs() < 1e-6,
+                "Step {}: score_ratio should be updated to {}, got {}", i, new_ratio, step.state[0]);
+        }
+    }
+
+    #[test]
+    fn test_hindsight_reward_calculation() {
+        let target = 300;
+        let achieved = 150;
+        let mut traj = create_test_trajectory(3, vec![0.5, 0.6, 0.7], 0.2, target, achieved);
+        
+        // Set specific hands_left and discards_left in last step for predictable resource_efficiency
+        traj.steps[2].state[1] = 0.2; // 2 hands left out of 10
+        traj.steps[2].state[2] = 0.1; // 1 discard left out of 10
+        
+        let hindsight = traj.create_hindsight().unwrap();
+        
+        // Expected: base reward = 1.0 (since final_score == target_score in hindsight)
+        // resource_efficiency = (2 + 1) / 13 ≈ 0.2308
+        // total reward = 1.0 + 0.2308 * 0.5 ≈ 1.1154
+        let expected_resource_eff = (0.2 * 10.0 + 0.1 * 10.0) / 13.0;
+        let expected_reward = 1.0 + expected_resource_eff * 0.5;
+        
+        assert!((hindsight.terminal_reward - expected_reward).abs() < 1e-3,
+            "Expected hindsight reward {}, got {}", expected_reward, hindsight.terminal_reward);
+    }
+
+    #[test]
+    fn test_hindsight_state_ratio_progression() {
+        // Test that score ratios are correctly updated throughout trajectory
+        let target = 400;
+        let achieved = 200;
+        
+        let mut traj = create_test_trajectory(4, vec![0.4, 0.5, 0.6, 0.7], 0.3, target, achieved);
+        
+        // Set realistic score progression in original trajectory
+        traj.steps[0].state[0] = 50.0 / target as f64;   // 0.125
+        traj.steps[1].state[0] = 100.0 / target as f64;  // 0.25
+        traj.steps[2].state[0] = 150.0 / target as f64;  // 0.375
+        traj.steps[3].state[0] = 200.0 / target as f64;  // 0.5
+        
+        let hindsight = traj.create_hindsight().unwrap();
+        
+        // In hindsight, ratios should be relative to achieved score (200)
+        let expected_ratios = [
+            50.0 / achieved as f64,   // 0.25
+            100.0 / achieved as f64,  // 0.5
+            150.0 / achieved as f64,  // 0.75
+            200.0 / achieved as f64,  // 1.0
+        ];
+        
+        for (i, &expected) in expected_ratios.iter().enumerate() {
+            assert!((hindsight.steps[i].state[0] - expected).abs() < 1e-6,
+                "Step {}: expected ratio {}, got {}", i, expected, hindsight.steps[i].state[0]);
+        }
+    }
+
+    #[test]
+    fn test_trajectory_new() {
+        let traj = Trajectory::new();
+        assert_eq!(traj.steps.len(), 0);
+        assert_eq!(traj.terminal_reward, 0.0);
+        assert_eq!(traj.final_score, 0);
+        assert_eq!(traj.target_score, 0);
+    }
+
+    #[test]
+    fn test_trajectory_add_step() {
+        let mut traj = Trajectory::new();
+        let step = Step {
+            state: vec![0.5; STATE_SIZE],
+            action: vec![0.3; ACTION_SIZE],
+            value: 0.7,
+            log_prob: -1.5,
+            all_actions: vec![vec![0.3; ACTION_SIZE], vec![0.4; ACTION_SIZE]],
+            action_index: 0,
+        };
+        
+        traj.add_step(step);
+        assert_eq!(traj.steps.len(), 1);
+        assert_eq!(traj.steps[0].value, 0.7);
+    }
+}

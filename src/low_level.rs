@@ -742,4 +742,197 @@ mod tests {
         assert_eq!(deck.len(), 52);
         assert_eq!(permuted.len(), 52);
     }
+
+    #[test]
+    fn test_combinations_count_correct() {
+        // Test that combinations produce the correct number of results
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four))
+            .insert(Card::new(Clubs, Five))
+            .insert(Card::new(Spades, Six));
+        
+        // C(5,1) = 5
+        let combos_1: Vec<_> = set.combinations::<1>().collect();
+        assert_eq!(combos_1.len(), 5);
+        
+        // C(5,2) = 10
+        let combos_2: Vec<_> = set.combinations::<2>().collect();
+        assert_eq!(combos_2.len(), 10);
+        
+        // C(5,3) = 10
+        let combos_3: Vec<_> = set.combinations::<3>().collect();
+        assert_eq!(combos_3.len(), 10);
+        
+        // C(5,4) = 5
+        let combos_4: Vec<_> = set.combinations::<4>().collect();
+        assert_eq!(combos_4.len(), 5);
+        
+        // C(5,5) = 1
+        let combos_5: Vec<_> = set.combinations::<5>().collect();
+        assert_eq!(combos_5.len(), 1);
+    }
+
+    #[test]
+    fn test_combinations_all_unique() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four))
+            .insert(Card::new(Clubs, Five));
+        
+        let combos: Vec<_> = set.combinations::<2>().collect();
+        
+        // Check all combinations are unique
+        for i in 0..combos.len() {
+            for j in (i + 1)..combos.len() {
+                assert_ne!(combos[i].0, combos[j].0, 
+                    "Combinations {} and {} should be different", i, j);
+            }
+        }
+    }
+
+    #[test]
+    fn test_combinations_correct_size() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four));
+        
+        let combos: Vec<_> = set.combinations::<2>().collect();
+        
+        // Each combination should have exactly 2 cards
+        for combo in combos {
+            assert_eq!(combo.len(), 2);
+        }
+    }
+
+    #[test]
+    fn test_combinations_contains_original_cards() {
+        let card1 = Card::new(Spades, Two);
+        let card2 = Card::new(Hearts, Three);
+        let card3 = Card::new(Diamonds, Four);
+        
+        let set = CardSet::empty()
+            .insert(card1)
+            .insert(card2)
+            .insert(card3);
+        
+        let combos: Vec<_> = set.combinations::<2>().collect();
+        
+        // Each combination should only contain cards from original set
+        for combo in combos {
+            for card in combo.iter() {
+                assert!(card == card1 || card == card2 || card == card3,
+                    "Combination contains unexpected card: {:?}", card);
+            }
+        }
+    }
+
+    #[test]
+    fn test_combinations_specific_pairs() {
+        let card1 = Card::new(Spades, Two);
+        let card2 = Card::new(Hearts, Three);
+        let card3 = Card::new(Diamonds, Four);
+        
+        let set = CardSet::empty()
+            .insert(card1)
+            .insert(card2)
+            .insert(card3);
+        
+        let combos: Vec<_> = set.combinations::<2>().collect();
+        
+        // Expected pairs: {1,2}, {1,3}, {2,3}
+        let expected_pairs = vec![
+            CardSet::empty().insert(card1).insert(card2),
+            CardSet::empty().insert(card1).insert(card3),
+            CardSet::empty().insert(card2).insert(card3),
+        ];
+        
+        assert_eq!(combos.len(), 3);
+        for expected in &expected_pairs {
+            assert!(combos.contains(expected), 
+                "Missing expected combination");
+        }
+    }
+
+    #[test]
+    fn test_combinations_empty_set() {
+        let set = CardSet::empty();
+        let combos: Vec<_> = set.combinations::<1>().collect();
+        assert_eq!(combos.len(), 0);
+    }
+
+    #[test]
+    fn test_combinations_k_greater_than_n() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three));
+        
+        let combos: Vec<_> = set.combinations::<5>().collect();
+        assert_eq!(combos.len(), 0, "Should return empty when k > n");
+    }
+
+    #[test]
+    fn test_combinations_single_card() {
+        let card = Card::new(Spades, Ace);
+        let set = CardSet::empty().insert(card);
+        
+        let combos: Vec<_> = set.combinations::<1>().collect();
+        assert_eq!(combos.len(), 1);
+        assert_eq!(combos[0].len(), 1);
+        assert!(combos[0].contains(card));
+    }
+
+    #[test]
+    fn test_hands_iterator_produces_all_sizes() {
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four));
+        
+        let all_hands: Vec<_> = set.hands().collect();
+        
+        // Should have C(3,1) + C(3,2) + C(3,3) = 3 + 3 + 1 = 7
+        assert_eq!(all_hands.len(), 7);
+        
+        // Check we have hands of each size
+        let size_1 = all_hands.iter().filter(|h| h.len() == 1).count();
+        let size_2 = all_hands.iter().filter(|h| h.len() == 2).count();
+        let size_3 = all_hands.iter().filter(|h| h.len() == 3).count();
+        
+        assert_eq!(size_1, 3);
+        assert_eq!(size_2, 3);
+        assert_eq!(size_3, 1);
+    }
+
+    #[test]
+    fn test_hands_from_full_deck() {
+        let deck = CardSet::new_deck();
+        let all_hands: Vec<_> = deck.hands().collect();
+        
+        // C(52,1) + C(52,2) + C(52,3) + C(52,4) + C(52,5)
+        // = 52 + 1326 + 22100 + 270725 + 2598960 = 2893163
+        let expected = 52 + 1326 + 22100 + 270725 + 2598960;
+        assert_eq!(all_hands.len(), expected);
+    }
+
+    #[test]
+    fn test_combinations_deterministic() {
+        // Multiple runs should produce same order
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four));
+        
+        let combos1: Vec<_> = set.combinations::<2>().collect();
+        let combos2: Vec<_> = set.combinations::<2>().collect();
+        
+        assert_eq!(combos1.len(), combos2.len());
+        for i in 0..combos1.len() {
+            assert_eq!(combos1[i].0, combos2[i].0,
+                "Order should be deterministic");
+        }
+    }
 }

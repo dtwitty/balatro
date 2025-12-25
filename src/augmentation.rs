@@ -95,3 +95,244 @@ fn permute_card_bits(bits: &[f64], perm: &SuitPermutation) -> Vec<f64> {
     
     permuted
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::{Card, Rank, Suit};
+    use crate::game::{BalatroState, BalatroMove};
+    use crate::low_level::CardSet;
+    
+    fn create_test_state(score: u16, target: u16, hands: u8, discards: u8) -> BalatroState {
+        let mut hand = CardSet::empty();
+        hand = hand.insert(Card::new(Suit::Spades, Rank::Ace));
+        hand = hand.insert(Card::new(Suit::Hearts, Rank::King));
+        hand = hand.insert(Card::new(Suit::Diamonds, Rank::Queen));
+        
+        let mut deck = CardSet::empty();
+        deck = deck.insert(Card::new(Suit::Clubs, Rank::Two));
+        deck = deck.insert(Card::new(Suit::Spades, Rank::Three));
+        
+        BalatroState {
+            target_score: target,
+            score,
+            discards_left: discards,
+            hands_left: hands,
+            hand,
+            deck,
+        }
+    }
+
+    #[test]
+    fn test_augment_trajectories_count() {
+        let mut traj = rl::Trajectory::new();
+        traj.terminal_reward = 1.0;
+        traj.final_score = 300;
+        traj.target_score = 300;
+        
+        let state = create_test_state(300, 300, 4, 3);
+        let action = BalatroMove::Play(CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace)));
+        
+        traj.add_step(rl::Step {
+            state: state.encode(),
+            action: action.encode(),
+            value: 0.5,
+            log_prob: -1.0,
+            all_actions: vec![action.encode()],
+            action_index: 0,
+        });
+        
+        let trajectories = vec![traj];
+        let augmented = augment_trajectories(&trajectories);
+        
+        assert_eq!(augmented.len(), 24);
+    }
+
+    #[test]
+    fn test_augment_multiple_trajectories() {
+        let mut traj1 = rl::Trajectory::new();
+        traj1.terminal_reward = 1.0;
+        
+        let mut traj2 = rl::Trajectory::new();
+        traj2.terminal_reward = 0.5;
+        
+        let trajectories = vec![traj1, traj2];
+        let augmented = augment_trajectories(&trajectories);
+        
+        assert_eq!(augmented.len(), 48);
+    }
+
+    #[test]
+    fn test_augmentation_preserves_terminal_reward() {
+        let mut traj = rl::Trajectory::new();
+        traj.terminal_reward = 1.5;
+        traj.final_score = 350;
+        traj.target_score = 300;
+        
+        let trajectories = vec![traj];
+        let augmented = augment_trajectories(&trajectories);
+        
+        for aug_traj in augmented {
+            assert_eq!(aug_traj.terminal_reward, 1.5);
+            assert_eq!(aug_traj.final_score, 350);
+            assert_eq!(aug_traj.target_score, 300);
+        }
+    }
+
+    #[test]
+    fn test_augmentation_preserves_step_values() {
+        let mut traj = rl::Trajectory::new();
+        traj.terminal_reward = 1.0;
+        
+        let state = create_test_state(100, 300, 4, 3);
+        traj.add_step(rl::Step {
+            state: state.encode(),
+            action: vec![0.5; rl::ACTION_SIZE],
+            value: 0.7,
+            log_prob: -1.2,
+            all_actions: vec![vec![0.5; rl::ACTION_SIZE]],
+            action_index: 0,
+        });
+        
+        let trajectories = vec![traj];
+        let augmented = augment_trajectories(&trajectories);
+        
+        for aug_traj in augmented {
+            assert_eq!(aug_traj.steps.len(), 1);
+            assert_eq!(aug_traj.steps[0].value, 0.7);
+            assert_eq!(aug_traj.steps[0].log_prob, -1.2);
+            assert_eq!(aug_traj.steps[0].action_index, 0);
+        }
+    }
+
+    #[test]
+    fn test_permute_state_encoding_preserves_non_card_features() {
+        let state = create_test_state(150, 300, 4, 2);
+        let encoding = state.encode();
+        
+        let perm = SuitPermutation::identity();
+        let permuted = permute_state_encoding(&encoding, &perm);
+        
+        assert_eq!(permuted[0], encoding[0]);
+        assert_eq!(permuted[1], encoding[1]);
+        assert_eq!(permuted[2], encoding[2]);
+    }
+
+    #[test]
+    fn test_permute_action_encoding_preserves_move_type_and_score() {
+        let action = BalatroMove::Play(CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace)));
+        let encoding = action.encode();
+        
+        let perm = SuitPermutation::identity();
+        let permuted = permute_action_encoding(&encoding, &perm);
+        
+        assert_eq!(permuted[0], encoding[0]);
+        assert_eq!(permuted[1], encoding[1]);
+    }
+
+    #[test]
+    fn test_permute_card_bits_identity() {
+        let mut bits = vec![0.0; 52];
+        bits[0] = 1.0;
+        bits[13] = 1.0;
+        
+        let perm = SuitPermutation::identity();
+        let permuted = permute_card_bits(&bits, &perm);
+        
+        assert_eq!(bits, permuted);
+    }
+
+    #[test]
+    fn test_permute_card_bits_swaps_suits() {
+        let perm = SuitPermutation::new(Suit::Hearts, Suit::Clubs, Suit::Spades, Suit::Diamonds);
+        
+        let mut bits = vec![0.0; 52];
+        bits[12 * 4 + 0] = 1.0;
+        
+        let permuted = permute_card_bits(&bits, &perm);
+        
+        assert_eq!(permuted[12 * 4 + 2], 1.0);
+        assert_eq!(permuted[12 * 4 + 0], 0.0);
+    }
+
+    #[test]
+    fn test_permute_card_bits_preserves_count() {
+        let mut bits = vec![0.0; 52];
+        bits[0] = 1.0;
+        bits[5] = 1.0;
+        bits[10] = 1.0;
+        
+        let perm = SuitPermutation::new(Suit::Diamonds, Suit::Hearts, Suit::Clubs, Suit::Spades);
+        let permuted = permute_card_bits(&bits, &perm);
+        
+        let original_count: usize = bits.iter().filter(|&&x| x > 0.5).count();
+        let permuted_count: usize = permuted.iter().filter(|&&x| x > 0.5).count();
+        
+        assert_eq!(original_count, permuted_count);
+    }
+
+    #[test]
+    fn test_suit_permutation_all_24_exist() {
+        let perms = SuitPermutation::all_permutations();
+        assert_eq!(perms.len(), 24);
+    }
+
+    #[test]
+    fn test_suit_permutation_includes_identity() {
+        let perms = SuitPermutation::all_permutations();
+        let identity = SuitPermutation::identity();
+        
+        assert!(perms.contains(&identity));
+    }
+
+    #[test]
+    fn test_augmentation_with_multiple_steps() {
+        let mut traj = rl::Trajectory::new();
+        traj.terminal_reward = 1.0;
+        
+        let state1 = create_test_state(50, 300, 4, 3);
+        let state2 = create_test_state(100, 300, 3, 3);
+        let state3 = create_test_state(150, 300, 2, 2);
+        
+        traj.add_step(rl::Step {
+            state: state1.encode(),
+            action: vec![0.0; rl::ACTION_SIZE],
+            value: 0.3,
+            log_prob: -1.0,
+            all_actions: vec![vec![0.0; rl::ACTION_SIZE]],
+            action_index: 0,
+        });
+        
+        traj.add_step(rl::Step {
+            state: state2.encode(),
+            action: vec![0.0; rl::ACTION_SIZE],
+            value: 0.5,
+            log_prob: -1.1,
+            all_actions: vec![vec![0.0; rl::ACTION_SIZE]],
+            action_index: 0,
+        });
+        
+        traj.add_step(rl::Step {
+            state: state3.encode(),
+            action: vec![0.0; rl::ACTION_SIZE],
+            value: 0.7,
+            log_prob: -1.2,
+            all_actions: vec![vec![0.0; rl::ACTION_SIZE]],
+            action_index: 0,
+        });
+        
+        let trajectories = vec![traj];
+        let augmented = augment_trajectories(&trajectories);
+        
+        assert_eq!(augmented.len(), 24);
+        
+        for aug_traj in augmented {
+            assert_eq!(aug_traj.steps.len(), 3);
+            
+            for step in &aug_traj.steps {
+                assert!(step.state[1] > 0.0);
+                assert!(step.state[2] > 0.0);
+            }
+        }
+    }
+}

@@ -563,4 +563,240 @@ mod tests {
         let score = score_hand(hand);
         assert_eq!(score, 0);
     }
+
+    #[test]
+    fn test_terminal_reward_exact_win() {
+        let state = BalatroState {
+            target_score: 300,
+            score: 300,
+            discards_left: 0,
+            hands_left: 0,
+            hand: CardSet::empty(),
+            deck: CardSet::empty(),
+        };
+        let reward = state.terminal_reward();
+        
+        // score_ratio = 1.0, so (1.0^2 - 1.0).tanh() = 0.0
+        // base_reward = 1.0 + 0.0 = 1.0
+        assert!((reward - 1.0).abs() < 1e-6, "Expected reward ~1.0, got {}", reward);
+    }
+
+    #[test]
+    fn test_terminal_reward_big_win() {
+        let state = BalatroState {
+            target_score: 300,
+            score: 450,
+            discards_left: 2,
+            hands_left: 1,
+            hand: CardSet::empty(),
+            deck: CardSet::empty(),
+        };
+        let reward = state.terminal_reward();
+        
+        // score_ratio = 1.5, so (1.5^2 - 1.0).tanh() = (2.25 - 1.0).tanh() = 1.25.tanh() ≈ 0.848
+        // base_reward = 1.0 + 0.848 ≈ 1.848
+        let expected = 1.0 + (1.5_f64 * 1.5 - 1.0).tanh();
+        assert!((reward - expected).abs() < 1e-6, "Expected reward {}, got {}", expected, reward);
+    }
+
+    #[test]
+    fn test_terminal_reward_close_loss() {
+        let state = BalatroState {
+            target_score: 300,
+            score: 295,
+            discards_left: 0,
+            hands_left: 0,
+            hand: CardSet::empty(),
+            deck: CardSet::empty(),
+        };
+        let reward = state.terminal_reward();
+        
+        // score_ratio ≈ 0.983, so (0.983^2 - 1.0).tanh() ≈ (-0.033).tanh() ≈ -0.033
+        // base_reward ≈ 1.0 - 0.033 ≈ 0.967
+        let score_ratio = 295.0 / 300.0;
+        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
+        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
+    }
+
+    #[test]
+    fn test_terminal_reward_complete_loss() {
+        let state = BalatroState {
+            target_score: 300,
+            score: 0,
+            discards_left: 0,
+            hands_left: 0,
+            hand: CardSet::empty(),
+            deck: CardSet::empty(),
+        };
+        let reward = state.terminal_reward();
+        
+        // score_ratio = 0.0, so (0.0 - 1.0).tanh() = -1.0.tanh() ≈ -0.762
+        // base_reward ≈ 1.0 - 0.762 ≈ 0.238
+        let expected = 1.0 + (0.0_f64 * 0.0 - 1.0).tanh();
+        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
+    }
+
+    #[test]
+    fn test_terminal_reward_half_score() {
+        let state = BalatroState {
+            target_score: 300,
+            score: 150,
+            discards_left: 0,
+            hands_left: 0,
+            hand: CardSet::empty(),
+            deck: CardSet::empty(),
+        };
+        let reward = state.terminal_reward();
+        
+        // score_ratio = 0.5, so (0.25 - 1.0).tanh() = -0.75.tanh() ≈ -0.635
+        // base_reward ≈ 1.0 - 0.635 ≈ 0.365
+        let score_ratio = 150.0 / 300.0;
+        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
+        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
+    }
+
+    #[test]
+    fn test_terminal_reward_wasted_discards_penalty() {
+        let state = BalatroState {
+            target_score: 300,
+            score: 200,
+            discards_left: 3,
+            hands_left: 0,
+            hand: CardSet::empty(),
+            deck: CardSet::empty(),
+        };
+        let reward = state.terminal_reward();
+        
+        // score_ratio ≈ 0.667, base_reward ≈ 1.0 + (0.444 - 1.0).tanh() ≈ 1.0 - 0.505 ≈ 0.495
+        // discard_waste_penalty = (3 / 10) * 0.5 = 0.15
+        // total reward ≈ 0.495 - 0.15 ≈ 0.345
+        let score_ratio = 200.0 / 300.0;
+        let base_reward = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
+        let discard_waste_penalty = (3.0 / MAX_DISCARDS) * 0.5;
+        let expected = base_reward - discard_waste_penalty;
+        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
+    }
+
+    #[test]
+    fn test_terminal_reward_no_wasted_discards_on_win() {
+        let state = BalatroState {
+            target_score: 300,
+            score: 350,
+            discards_left: 3,
+            hands_left: 0,
+            hand: CardSet::empty(),
+            deck: CardSet::empty(),
+        };
+        let reward = state.terminal_reward();
+        
+        // Win, so no discard penalty even with leftover discards
+        let score_ratio = 350.0 / 300.0;
+        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
+        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
+    }
+
+    #[test]
+    fn test_terminal_reward_wasted_all_discards() {
+        let state = BalatroState {
+            target_score: 300,
+            score: 100,
+            discards_left: 10,
+            hands_left: 0,
+            hand: CardSet::empty(),
+            deck: CardSet::empty(),
+        };
+        let reward = state.terminal_reward();
+        
+        // Maximum discard penalty
+        let score_ratio = 100.0 / 300.0;
+        let base_reward = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
+        let max_penalty = (10.0 / MAX_DISCARDS) * 0.5;
+        let expected = base_reward - max_penalty;
+        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
+    }
+
+    #[test]
+    fn test_terminal_reward_various_targets() {
+        // Test that reward scales appropriately with different targets
+        let targets = vec![100, 300, 500, 1000, 1500];
+        
+        for target in targets {
+            // Win at exactly target
+            let state = BalatroState {
+                target_score: target,
+                score: target,
+                discards_left: 0,
+                hands_left: 0,
+                hand: CardSet::empty(),
+                deck: CardSet::empty(),
+            };
+            let reward = state.terminal_reward();
+            
+            // Reward should be approximately 1.0 for exact win regardless of target
+            assert!((reward - 1.0).abs() < 1e-6, 
+                "Target {}: expected reward ~1.0, got {}", target, reward);
+        }
+    }
+
+    #[test]
+    fn test_terminal_reward_monotonic_in_score() {
+        // Higher scores should give higher rewards (when below target)
+        let target = 300;
+        let scores = vec![50, 100, 150, 200, 250, 290];
+        
+        let mut prev_reward = -1.0;
+        for score in scores {
+            let state = BalatroState {
+                target_score: target,
+                score,
+                discards_left: 0,
+                hands_left: 0,
+                hand: CardSet::empty(),
+                deck: CardSet::empty(),
+            };
+            let reward = state.terminal_reward();
+            
+            assert!(reward > prev_reward, 
+                "Reward should increase with score: score {} gave reward {}, previous was {}", 
+                score, reward, prev_reward);
+            prev_reward = reward;
+        }
+    }
+
+    #[test]
+    fn test_terminal_reward_edge_case_zero_target() {
+        // Edge case: what if target is 0? (shouldn't happen in practice)
+        let state = BalatroState {
+            target_score: 1,
+            score: 0,
+            discards_left: 0,
+            hands_left: 0,
+            hand: CardSet::empty(),
+            deck: CardSet::empty(),
+        };
+        let reward = state.terminal_reward();
+        
+        // Should not panic and should give a low reward
+        assert!(reward < 1.0, "Zero score should give reward < 1.0, got {}", reward);
+    }
+
+    #[test]
+    fn test_terminal_reward_exactly_one_discard_left() {
+        let state = BalatroState {
+            target_score: 300,
+            score: 200,
+            discards_left: 1,
+            hands_left: 0,
+            hand: CardSet::empty(),
+            deck: CardSet::empty(),
+        };
+        let reward = state.terminal_reward();
+        
+        let score_ratio = 200.0 / 300.0;
+        let base_reward = 1.0 + (score_ratio * score_ratio - 1.0_f64).tanh();
+        let penalty = (1.0 / MAX_DISCARDS) * 0.5;
+        let expected = base_reward - penalty;
+        
+        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
+    }
 }

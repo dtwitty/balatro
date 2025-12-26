@@ -60,7 +60,7 @@ struct Args {
     #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
     iterations: usize,
 
-    #[arg(long, default_value_t = 256, help = "Number of games to collect per training iteration")]
+    #[arg(long, default_value_t = 128, help = "Number of games to collect per training iteration")]
     games_per_iteration: usize,
 
     // Model & Training Hyperparameters
@@ -72,11 +72,11 @@ struct Args {
     
     #[arg(long, default_value_t = 2, help = "Number of training epochs per iteration")]
     epochs: usize,
-    
+
     #[arg(long, default_value_t = 128, help = "Training batch size")]
     batch_size: usize,
     
-    #[arg(long, default_value_t = false, help = "Enable suit augmentation (6x data, slower)")]
+    #[arg(long, default_value_t = true, help = "Enable suit augmentation (6x data, slower)")]
     augmentation: bool,
 
     // Exploration parameters

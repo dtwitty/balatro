@@ -109,24 +109,24 @@ impl<B: Backend> CardEncoder<B> {
             let all_embeddings = self.card_embedding.forward(indices_tensor.unsqueeze()); // [1, total_cards, embed_dim]
             let all_embeddings = all_embeddings.reshape([total_cards, embed_dim]); // [total_cards, embed_dim]
             
-            // Sum embeddings for each card set
-            let mut set_embeddings = Vec::with_capacity(batch_size);
+            // Extract to CPU once, then sum on CPU (avoids O(n²) tensor clones)
+            let embeddings_data: Vec<f32> = all_embeddings.to_data().to_vec().unwrap();
+            
+            // Sum embeddings for each card set on CPU
+            let mut result_data = vec![0.0f32; batch_size * embed_dim];
             for i in 0..batch_size {
                 let start = set_boundaries[i];
                 let end = set_boundaries[i + 1];
                 
-                if start == end {
-                    // Empty set
-                    set_embeddings.push(Tensor::zeros([1, embed_dim], device));
-                } else {
-                    // Sum embeddings for this set
-                    let set_slice = all_embeddings.clone().slice([start..end, 0..embed_dim]);
-                    let sum = set_slice.sum_dim(0).unsqueeze(); // [1, embed_dim]
-                    set_embeddings.push(sum);
+                for card_idx in start..end {
+                    for dim in 0..embed_dim {
+                        result_data[i * embed_dim + dim] += embeddings_data[card_idx * embed_dim + dim];
+                    }
                 }
             }
             
-            Tensor::cat(set_embeddings, 0)
+            Tensor::<B, 1>::from_floats(result_data.as_slice(), device)
+                .reshape([batch_size, embed_dim])
         } else {
             // All sets are empty
             Tensor::zeros([batch_size, embed_dim], device)

@@ -140,7 +140,7 @@ impl<B: Backend> CardEncoder<B> {
 mod tests {
     use super::*;
     use crate::card::{Card, Rank::*, Suit::*};
-    type TestBackend = burn::backend::NdArray<f32>;
+    type TestBackend = burn::backend::LibTorch;
     
     #[test]
     fn test_card_encoder_init() {

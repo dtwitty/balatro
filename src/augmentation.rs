@@ -253,7 +253,7 @@ mod tests {
     use crate::card::{Card, Rank::*, Suit::*};
     use crate::low_level::CardSet;
     use crate::embedding::CardEncoderConfig;
-    type TestBackend = burn::backend::LibTorch;
+    type TestBackend = burn::backend::NdArray<f32>;
     
     fn create_test_state(score: u16, target: u16, hands: u8, discards: u8) -> BalatroState {
         use crate::card::{Rank, Suit};

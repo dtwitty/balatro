@@ -2,6 +2,7 @@ use crate::game::BalatroState;
 use crate::low_level::CardSet;
 use burn::prelude::*;
 use burn::optim::AdamConfig;
+use burn::module::AutodiffModule;
 use clap::Parser;
 use rand::RngCore;
 use wyrand::WyRand;
@@ -60,7 +61,7 @@ struct Args {
     #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
     iterations: usize,
 
-    #[arg(long, default_value_t = 256, help = "Number of games to collect per training iteration")]
+    #[arg(long, default_value_t = 128, help = "Number of games to collect per training iteration")]
     games_per_iteration: usize,
 
     // Model & Training Hyperparameters
@@ -73,7 +74,7 @@ struct Args {
     #[arg(long, default_value_t = 4, help = "Number of training epochs per iteration")]
     epochs: usize,
 
-    #[arg(long, default_value_t = 256, help = "Training batch size")]
+    #[arg(long, default_value_t = 64, help = "Training batch size")]
     batch_size: usize,
     
     #[arg(long, default_value_t = true, help = "Enable suit augmentation (6x data, slower)")]
@@ -84,7 +85,7 @@ struct Args {
     temperature: f64,
 }
 
-type MyBackend = burn::backend::Autodiff<burn::backend::LibTorch>;
+type MyBackend = burn::backend::Autodiff<burn::backend::NdArray<f32>>;
 
 fn main() {
     let args = Args::parse();
@@ -106,9 +107,9 @@ fn main() {
         hidden_size: args.hidden_size,
     };
     
-    // Use Metal (Apple GPU) device for LibTorch backend
-    let device = burn::backend::libtorch::LibTorchDevice::Mps;
-    println!("Using LibTorch backend with Metal (MPS) GPU");
+    // NdArray backend uses CPU-only computation
+    let device = Default::default();
+    println!("Using NdArray backend (CPU)");
     
     let mut model = model_config.init::<MyBackend>(&device);
     
@@ -241,7 +242,7 @@ struct CollectionStats {
 }
 
 /// Collect multiple game trajectories with scenario sampling (parallelized)
-fn collect_games_with_scenarios<B: Backend>(
+fn collect_games_with_scenarios<B: burn::tensor::backend::AutodiffBackend>(
     args: &Args,
     curriculum: &mut curriculum::CurriculumManager,
     model: &rl::Model<B>,
@@ -273,6 +274,9 @@ fn collect_games_with_scenarios<B: Backend>(
     
     println!("  Starting parallel collection: {} threads, ~{} games per thread", num_threads, chunk_size);
     
+    // Convert to inference model (inner backend, no autodiff) to avoid memory accumulation
+    let inference_model = model.valid();
+    
     let results: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = scenarios
             .chunks(chunk_size)
@@ -281,8 +285,8 @@ fn collect_games_with_scenarios<B: Backend>(
                 let scenario_chunk = scenario_chunk.to_vec();
                 let num_games = scenario_chunk.len();
                 
-                // Clone model and device for this thread (sequential but necessary)
-                let thread_model = model.clone();
+                // Clone inference model for this thread
+                let thread_model = inference_model.clone();
                 let thread_device = device.clone();
                 let args_clone = args.clone();
                 

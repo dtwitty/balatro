@@ -255,7 +255,7 @@ impl Default for PPOConfig {
             clip_epsilon: 0.2,
             max_grad_norm: 0.5,
             epochs: 4,
-            batch_size: 256,
+            batch_size: 64,  // Smaller for GPU memory
             weight_decay: 1e-4,
         }
     }

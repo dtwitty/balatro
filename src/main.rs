@@ -213,7 +213,12 @@ fn main() {
         // === STAGE 3: TRAINING ===
         let training_start = Instant::now();
         let (trained_model, train_info) = training::train_ppo(model, &augmented_trajectories, &ppo_config, &mut optim, &device);
-        model = trained_model;
+        
+        // Detach model to clear autodiff graph and prevent memory accumulation
+        // Convert to record (weights only) and reload into fresh model
+        let model_record = trained_model.into_record();
+        model = model_config.init::<MyBackend>(&device).load_record(model_record);
+        
         let training_time = training_start.elapsed();
         
         let total_time = iter_start.elapsed();

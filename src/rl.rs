@@ -251,11 +251,11 @@ impl Default for PPOConfig {
             gamma: 0.99,
             lambda: 0.95,
             value_coef: 0.5,
-            entropy_coef: 0.05,
+            entropy_coef: 0.01,  // Lower entropy for more exploitation
             clip_epsilon: 0.2,
             max_grad_norm: 0.5,
             epochs: 4,
-            batch_size: 8,
+            batch_size: 256,
             weight_decay: 1e-4,
         }
     }

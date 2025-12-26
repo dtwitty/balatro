@@ -60,27 +60,27 @@ struct Args {
     #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
     iterations: usize,
 
-    #[arg(long, default_value_t = 128, help = "Number of games to collect per training iteration")]
+    #[arg(long, default_value_t = 256, help = "Number of games to collect per training iteration")]
     games_per_iteration: usize,
 
     // Model & Training Hyperparameters
     #[arg(long, default_value_t = 256, help = "Model hidden layer size")]
     hidden_size: usize,
     
-    #[arg(long, default_value_t = 3e-3, help = "Learning rate for optimizer")]
+    #[arg(long, default_value_t = 1e-3, help = "Learning rate for optimizer")]
     learning_rate: f64,
     
-    #[arg(long, default_value_t = 2, help = "Number of training epochs per iteration")]
+    #[arg(long, default_value_t = 4, help = "Number of training epochs per iteration")]
     epochs: usize,
 
-    #[arg(long, default_value_t = 128, help = "Training batch size")]
+    #[arg(long, default_value_t = 256, help = "Training batch size")]
     batch_size: usize,
     
     #[arg(long, default_value_t = true, help = "Enable suit augmentation (6x data, slower)")]
     augmentation: bool,
 
     // Exploration parameters
-    #[arg(long, default_value_t = 1.2, help = "Softmax temperature for action sampling (higher = more exploration)")]
+    #[arg(long, default_value_t = 1.0, help = "Softmax temperature for action sampling (higher = more exploration)")]
     temperature: f64,
 }
 
@@ -266,9 +266,9 @@ fn collect_games_with_scenarios<B: Backend>(
         .collect();
     
     // Parallel game collection using thread pool
-    // With CPU backend, use fewer threads to avoid contention (physical cores / 2)
+    // With GPU backend, use all available cores for collection
     let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-    let num_threads = (max_threads / 2).max(4).min(scenarios.len());
+    let num_threads = max_threads.min(scenarios.len());
     let chunk_size = (scenarios.len() + num_threads - 1) / num_threads;
     
     println!("  Starting parallel collection: {} threads, ~{} games per thread", num_threads, chunk_size);

@@ -90,7 +90,7 @@ mod tests {
     use crate::card::{Card, Rank::*, Suit::*};
     use crate::low_level::CardSet;
     use crate::embedding::CardEncoderConfig;
-    type TestBackend = burn::backend::NdArray<f32>;
+    type TestBackend = burn::backend::LibTorch;
     
     fn create_test_state() -> BalatroState {
         let mut hand = CardSet::empty();

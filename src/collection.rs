@@ -1,10 +1,9 @@
 //! Trajectory collection: playing games with the policy to gather experience.
 //!
 //! This module handles the game-playing phase of PPO, collecting GameTrajectory
-//! objects that represent complete game episodes. These are later encoded and
-//! used for training.
+//! objects that represent complete game episodes. These trajectories contain
+//! game-level objects (BalatroState, BalatroMove) and are used directly for training.
 
-use crate::encoding;
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::rl;
 use crate::trajectory::{GameStep, GameTrajectory};
@@ -14,13 +13,8 @@ use wyrand::WyRand;
 
 /// Collect a single game trajectory using the model's policy.
 ///
-/// This is the core collection function that:
-/// 1. Plays a complete game using the neural network policy
-/// 2. Records all decision points as GameSteps
-/// 3. Returns a GameTrajectory ready for augmentation and encoding
-///
-/// The trajectory contains game-level objects (BalatroState, BalatroMove),
-/// not tensor encodings. Encoding happens later in the pipeline.
+/// Plays a complete game using the neural network policy and records all
+/// decision points as GameSteps. The model handles encoding internally.
 pub fn collect_trajectory<B: Backend>(
     mut state: BalatroState,
     model: &rl::Model<B>,
@@ -48,18 +42,16 @@ pub fn collect_trajectory<B: Backend>(
 
         let num_actions = legal_moves.len();
 
-        // Encode state and actions for policy evaluation
-        let state_tensor =
-            encoding::encode_state_tensor(&state, &model.card_encoder, device);
-        let actions_tensor =
-            encoding::encode_actions_tensor(&legal_moves, &model.card_encoder, device);
+        // Encode state and actions using model (embedding happens on GPU)
+        let state_tensor = model.encode_states(&[&state], device);
+        let actions_tensor = model.encode_actions(&legal_moves, device);
 
         // Get value estimate for current state
         let value = model.forward_value(state_tensor.clone());
         let value_estimate = value.into_scalar().elem::<f32>();
 
         // Batch policy forward pass (replicate state for all actions)
-        let states_batch = encoding::replicate_state_for_batch(state_tensor, num_actions);
+        let states_batch = model.replicate_state(state_tensor, num_actions);
         let scores = model.forward_policy(states_batch, actions_tensor);
         let scores_flat = scores.flatten::<1>(0, 1);
 

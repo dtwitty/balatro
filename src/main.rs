@@ -9,8 +9,7 @@
 //! 1. **Collection**: Play games using current policy → GameTrajectory
 //! 2. **Hindsight**: Generate hindsight experience from failures
 //! 3. **Augmentation**: Apply suit permutations for data diversity
-//! 4. **Encoding**: Convert game data to tensor format → EncodedTrajectory
-//! 5. **Training**: Update policy using PPO
+//! 4. **Training**: Update policy using PPO (encoding happens on GPU)
 
 use crate::game::BalatroState;
 use crate::low_level::CardSet;
@@ -39,7 +38,6 @@ mod card;
 mod collection;
 mod curriculum;
 mod embedding;
-mod encoding;
 mod game;
 pub mod hand_lut;
 mod low_level;
@@ -209,23 +207,15 @@ fn main() {
             all_trajectories
         };
 
-        // =====================================================================
-        // STEP 4: ENCODE FOR NEURAL NETWORK
-        // =====================================================================
-        let encoding_start = Instant::now();
-        let inference_encoder = model.card_encoder.valid();
-        let encoded = augmentation::encode_trajectories(&augmented, &inference_encoder, &device);
-        let encoding_time = encoding_start.elapsed();
-
-        let total_steps: usize = encoded.iter().map(|t| t.steps.len()).sum();
+        let total_steps: usize = augmented.iter().map(|t| t.len()).sum();
 
         // =====================================================================
-        // STEP 5: TRAIN WITH PPO
+        // STEP 4: TRAIN WITH PPO (encoding happens on GPU)
         // =====================================================================
         let training_start = Instant::now();
         let (trained_model, train_info) = training::train_ppo(
             model,
-            &encoded,
+            &augmented,
             &ppo_config,
             &model_config,
             &mut optim,
@@ -244,12 +234,11 @@ fn main() {
         println!("\n--- Iteration {} Summary ---", iteration);
         println!(
             "  Data: {} games + {} hindsight → {} augmented ({} steps)",
-            stats.num_games, hindsight_count, encoded.len(), total_steps
+            stats.num_games, hindsight_count, augmented.len(), total_steps
         );
         println!(
-            "  Timing: Collect={:.2}s | Encode={:.2}s | Train={:.2}s | Total={:.2}s",
+            "  Timing: Collect={:.2}s | Train={:.2}s | Total={:.2}s",
             collection_time.as_secs_f32(),
-            encoding_time.as_secs_f32(),
             training_time.as_secs_f32(),
             total_time.as_secs_f32()
         );

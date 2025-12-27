@@ -37,7 +37,10 @@ impl CardEmbeddingConfig {
 }
 
 impl<B: Backend> CardEmbedding<B> {
-    /// Encode multiple card sets in a single batched operation.
+    /// Encode multiple card sets in a single batched GPU operation.
+    ///
+    /// Uses matrix multiplication for GPU-native segment sum:
+    /// result = indicator_matrix @ embeddings
     ///
     /// # Arguments
     /// * `indices` - Flat tensor of card indices [total_cards]
@@ -64,25 +67,26 @@ impl<B: Backend> CardEmbedding<B> {
             return Tensor::zeros([num_sets, embed_dim], device);
         }
 
-        // Single embedding lookup for all cards
+        // Single embedding lookup for all cards (GPU)
         let all_embeddings = self.embedding.forward(indices.unsqueeze()); // [1, total_cards, embed_dim]
         let all_embeddings = all_embeddings.reshape([total_cards, embed_dim]); // [total_cards, embed_dim]
 
-        // Sum embeddings per set on CPU (avoids GPU sync issues with scatter)
-        let embeddings_data: Vec<f32> = all_embeddings.to_data().to_vec().unwrap();
-        let mut result_data = vec![0.0f32; num_sets * embed_dim];
-
+        // Build indicator matrix on CPU, transfer to GPU once
+        // indicator[i, j] = 1.0 if card j belongs to set i, else 0.0
+        let mut indicator_data = vec![0.0f32; num_sets * total_cards];
         for i in 0..num_sets {
             let start = boundaries[i];
             let end = boundaries[i + 1];
-            for card_idx in start..end {
-                for dim in 0..embed_dim {
-                    result_data[i * embed_dim + dim] += embeddings_data[card_idx * embed_dim + dim];
-                }
+            for j in start..end {
+                indicator_data[i * total_cards + j] = 1.0;
             }
         }
 
-        Tensor::<B, 1>::from_floats(result_data.as_slice(), device).reshape([num_sets, embed_dim])
+        // GPU matrix multiply: [num_sets, total_cards] @ [total_cards, embed_dim] = [num_sets, embed_dim]
+        let indicator = Tensor::<B, 1>::from_floats(indicator_data.as_slice(), device)
+            .reshape([num_sets, total_cards]);
+        
+        indicator.matmul(all_embeddings)
     }
 }
 

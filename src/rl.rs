@@ -272,6 +272,11 @@ mod tests {
     use crate::card::{Card, Rank, Suit};
     use crate::low_level::CardSet;
     use crate::trajectory::GameStep;
+    use burn::module::Module;
+    use burn::prelude::ElementConversion;
+    use burn::record::{FullPrecisionSettings, NamedMpkFileRecorder};
+
+    type TestBackend = burn::backend::LibTorch;
 
     fn create_test_state(score: u16, target: u16) -> BalatroState {
         BalatroState {
@@ -282,6 +287,218 @@ mod tests {
             hand: CardSet::empty(),
             deck: CardSet::empty(),
         }
+    }
+
+    fn create_state_with_cards() -> BalatroState {
+        let hand = CardSet::empty()
+            .insert(Card::new(Suit::Spades, Rank::Ace))
+            .insert(Card::new(Suit::Hearts, Rank::King))
+            .insert(Card::new(Suit::Diamonds, Rank::Queen));
+        let deck = CardSet::new_deck().remove_all(hand);
+        BalatroState {
+            target_score: 300,
+            score: 100,
+            discards_left: 3,
+            hands_left: 4,
+            hand,
+            deck,
+        }
+    }
+
+    // =========================================================================
+    // Integration Tests: Model Save/Load
+    // =========================================================================
+
+    #[test]
+    fn test_model_save_load_roundtrip() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let config = ModelConfig { hidden_size: 64 };
+        let model: Model<TestBackend> = config.init(&device);
+
+        // Save model to temp file
+        let temp_dir = std::env::temp_dir();
+        let model_path = temp_dir.join("test_model_roundtrip");
+        let recorder = NamedMpkFileRecorder::<FullPrecisionSettings>::new();
+        
+        model.clone().save_file(&model_path, &recorder)
+            .expect("Failed to save model");
+
+        // Load model back
+        let loaded_model: Model<TestBackend> = config
+            .init(&device)
+            .load_file(&model_path, &recorder, &device)
+            .expect("Failed to load model");
+
+        // Verify loaded model produces same output
+        let state = create_state_with_cards();
+        let states = vec![&state];
+        
+        let orig_state_tensor = Model::<TestBackend>::encode_states(&states, &device);
+        let orig_value = model.forward_value(orig_state_tensor.clone());
+        
+        let loaded_state_tensor = Model::<TestBackend>::encode_states(&states, &device);
+        let loaded_value = loaded_model.forward_value(loaded_state_tensor);
+
+        let orig_val: f32 = orig_value.into_scalar().elem();
+        let loaded_val: f32 = loaded_value.into_scalar().elem();
+        
+        assert!(
+            (orig_val - loaded_val).abs() < 1e-5,
+            "Loaded model produces different output: {} vs {}",
+            orig_val,
+            loaded_val
+        );
+
+        // Cleanup
+        let _ = std::fs::remove_file(format!("{}.mpk", model_path.display()));
+    }
+
+    // =========================================================================
+    // Integration Tests: Encoding
+    // =========================================================================
+
+    #[test]
+    fn test_encode_states_dimensions() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let state = create_state_with_cards();
+        let states = vec![&state];
+
+        let tensor = Model::<TestBackend>::encode_states(&states, &device);
+        let dims = tensor.dims();
+
+        assert_eq!(dims[0], 1, "Batch size should be 1");
+        assert_eq!(dims[1], STATE_SIZE, "State size should be {}", STATE_SIZE);
+    }
+
+    #[test]
+    fn test_encode_states_batch() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let state1 = create_state_with_cards();
+        let state2 = create_test_state(50, 300);
+        let states = vec![&state1, &state2];
+
+        let tensor = Model::<TestBackend>::encode_states(&states, &device);
+        let dims = tensor.dims();
+
+        assert_eq!(dims[0], 2, "Batch size should be 2");
+        assert_eq!(dims[1], STATE_SIZE, "State size should be {}", STATE_SIZE);
+    }
+
+    #[test]
+    fn test_encode_actions_dimensions() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let cards = CardSet::empty()
+            .insert(Card::new(Suit::Spades, Rank::Ace))
+            .insert(Card::new(Suit::Hearts, Rank::King));
+        let actions = vec![
+            BalatroMove::Play(cards),
+            BalatroMove::Discard(cards),
+        ];
+
+        let tensor = Model::<TestBackend>::encode_actions(&actions, &device);
+        let dims = tensor.dims();
+
+        assert_eq!(dims[0], 2, "Batch size should be 2");
+        assert_eq!(dims[1], ACTION_SIZE, "Action size should be {}", ACTION_SIZE);
+    }
+
+    // =========================================================================
+    // Integration Tests: Forward Pass
+    // =========================================================================
+
+    #[test]
+    fn test_forward_value_dimensions() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let config = ModelConfig { hidden_size: 64 };
+        let model: Model<TestBackend> = config.init(&device);
+
+        let state = create_state_with_cards();
+        let states = vec![&state];
+        let state_tensor = Model::<TestBackend>::encode_states(&states, &device);
+
+        let value = model.forward_value(state_tensor);
+        let dims = value.dims();
+
+        assert_eq!(dims[0], 1, "Batch size should be 1");
+        assert_eq!(dims[1], 1, "Value output should be scalar per batch");
+    }
+
+    #[test]
+    fn test_forward_policy_dimensions() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let config = ModelConfig { hidden_size: 64 };
+        let model: Model<TestBackend> = config.init(&device);
+
+        let state = create_state_with_cards();
+        let states = vec![&state];
+        let state_tensor = Model::<TestBackend>::encode_states(&states, &device);
+
+        let cards = CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace));
+        let actions = vec![BalatroMove::Play(cards)];
+        let action_tensor = Model::<TestBackend>::encode_actions(&actions, &device);
+
+        let policy = model.forward_policy(state_tensor, action_tensor);
+        let dims = policy.dims();
+
+        assert_eq!(dims[0], 1, "Batch size should be 1");
+        assert_eq!(dims[1], 1, "Policy output should be scalar per state-action");
+    }
+
+    #[test]
+    fn test_forward_policy_batch() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let config = ModelConfig { hidden_size: 64 };
+        let model: Model<TestBackend> = config.init(&device);
+
+        let state = create_state_with_cards();
+        let states = vec![&state];
+        let state_tensor = Model::<TestBackend>::encode_states(&states, &device);
+
+        // Multiple actions for same state
+        let cards1 = CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace));
+        let cards2 = CardSet::empty().insert(Card::new(Suit::Hearts, Rank::King));
+        let actions = vec![
+            BalatroMove::Play(cards1),
+            BalatroMove::Play(cards2),
+            BalatroMove::Discard(cards1),
+        ];
+        let action_tensor = Model::<TestBackend>::encode_actions(&actions, &device);
+
+        // Replicate state for each action
+        let expanded_state = Model::<TestBackend>::replicate_state(state_tensor, 3);
+        
+        let policy = model.forward_policy(expanded_state, action_tensor);
+        let dims = policy.dims();
+
+        assert_eq!(dims[0], 3, "Batch size should be 3");
+        assert_eq!(dims[1], 1, "Policy output should be scalar per state-action");
+    }
+
+    #[test]
+    fn test_model_deterministic() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let config = ModelConfig { hidden_size: 64 };
+        let model: Model<TestBackend> = config.init(&device);
+
+        let state = create_state_with_cards();
+        let states = vec![&state];
+
+        // Run forward pass twice
+        let tensor1 = Model::<TestBackend>::encode_states(&states, &device);
+        let value1 = model.forward_value(tensor1);
+
+        let tensor2 = Model::<TestBackend>::encode_states(&states, &device);
+        let value2 = model.forward_value(tensor2);
+
+        let v1: f32 = value1.into_scalar().elem();
+        let v2: f32 = value2.into_scalar().elem();
+
+        assert!(
+            (v1 - v2).abs() < 1e-6,
+            "Model should be deterministic: {} vs {}",
+            v1,
+            v2
+        );
     }
 
     fn create_test_trajectory(values: &[f32], terminal_reward: f32) -> GameTrajectory {

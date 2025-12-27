@@ -169,6 +169,12 @@ fn main() {
     let trajectories_path = work_dir.join("trajectories.bin");
 
     // Initialize model and save it
+    // Delete any existing model file to avoid format mismatch from previous runs
+    let model_file = format!("{}.mpk", model_path.display());
+    if std::path::Path::new(&model_file).exists() {
+        std::fs::remove_file(&model_file).expect("Failed to remove old model file");
+    }
+
     let model_config = rl::ModelConfig {
         hidden_size: args.hidden_size,
     };

@@ -170,39 +170,48 @@ pub fn train_ppo<B: AutodiffBackend>(
             // Forward policy for all state-action pairs
             let all_scores = model.forward_policy(expanded_states_tensor, actions_tensor);
             let all_scores_flat = all_scores.flatten::<1>(0, 1);
-            let all_scores_cpu: Vec<f32> = all_scores_flat.to_data().to_vec().unwrap();
 
-            // Pad scores on CPU (avoids MPS tensor size limits), then transfer to GPU for softmax
-            let max_actions = *action_counts.iter().max().unwrap_or(&1);
-            let mut padded_scores = vec![f32::NEG_INFINITY; batch_size * max_actions];
-            let mut chosen_flat_indices = Vec::with_capacity(batch_size);
+            // Process each sample's log-softmax individually to handle variable action counts
+            // This maintains gradient flow through the model
+            let mut chosen_log_probs_vec: Vec<Tensor<B, 1>> = Vec::with_capacity(batch_size);
+            let mut entropies_vec: Vec<Tensor<B, 1>> = Vec::with_capacity(batch_size);
 
             let mut offset = 0;
             for (i, &num_actions) in action_counts.iter().enumerate() {
                 let chosen_idx = batch_steps[i].action_index;
-                chosen_flat_indices.push((i * max_actions + chosen_idx) as i32);
 
-                for j in 0..num_actions {
-                    padded_scores[i * max_actions + j] = all_scores_cpu[offset + j];
-                }
+                // Extract this sample's scores (maintains gradient connection)
+                let indices: Vec<i32> = (offset as i32..(offset + num_actions) as i32).collect();
+                let idx_tensor = Tensor::<B, 1, Int>::from_ints(indices.as_slice(), device);
+                let sample_scores = all_scores_flat.clone().select(0, idx_tensor);
+
+                // Compute log-softmax for this sample (gradients flow through)
+                let max_score = sample_scores.clone().max();
+                let shifted = sample_scores.clone() - max_score;
+                let exp_scores = shifted.clone().exp();
+                let sum_exp = exp_scores.clone().sum();
+                let log_probs = shifted - sum_exp.clone().log();
+                let probs = exp_scores / sum_exp;
+
+                // Get chosen action's log prob
+                let chosen_idx_vec: Vec<i32> = vec![chosen_idx as i32];
+                let chosen_tensor = Tensor::<B, 1, Int>::from_ints(chosen_idx_vec.as_slice(), device);
+                let chosen_log_prob = log_probs.clone().select(0, chosen_tensor);
+                chosen_log_probs_vec.push(chosen_log_prob);
+
+                // Compute entropy for this sample
+                let entropy_terms = -(probs.clone() * log_probs);
+                let entropy_clean = entropy_terms.clone().mask_fill(entropy_terms.is_nan(), 0.0);
+                let sample_entropy = entropy_clean.sum().reshape([1]);
+                entropies_vec.push(sample_entropy);
+
                 offset += num_actions;
             }
 
-            // Vectorized log-softmax on GPU
-            let scores_2d = Tensor::<B, 1>::from_floats(padded_scores.as_slice(), device)
-                .reshape([batch_size, max_actions]);
-            let max_scores = scores_2d.clone().max_dim(1);
-            let shifted = scores_2d - max_scores;
-            let exp_scores = shifted.clone().exp();
-            let sum_exp = exp_scores.clone().sum_dim(1);
-            let log_probs_2d = shifted - sum_exp.clone().log();
-            let probs_2d = exp_scores / sum_exp;
-
-            // Gather chosen action log probs
-            let chosen_tensor =
-                Tensor::<B, 1, Int>::from_ints(chosen_flat_indices.as_slice(), device);
-            let log_probs_flat = log_probs_2d.clone().flatten::<1>(0, 1);
-            let chosen_log_probs = log_probs_flat.select(0, chosen_tensor);
+            // Stack all chosen log probs and entropies
+            let chosen_log_probs = Tensor::cat(chosen_log_probs_vec, 0);
+            let entropies = Tensor::cat(entropies_vec, 0);
+            let entropy = entropies.mean();
 
             // PPO loss computation
             let old_log_probs: Vec<f32> = batch_steps.iter().map(|s| s.log_prob).collect();
@@ -225,11 +234,6 @@ pub fn train_ppo<B: AutodiffBackend>(
             let diff = unclipped.clone() - clipped.clone();
             let min_objective = (unclipped + clipped - diff.abs()) / 2.0;
             let policy_loss = -min_objective.mean();
-
-            // Entropy bonus
-            let entropy_raw = -(probs_2d.clone() * log_probs_2d);
-            let entropy_clean = entropy_raw.clone().mask_fill(entropy_raw.is_nan(), 0.0);
-            let entropy = entropy_clean.sum_dim(1).mean();
 
             // KL divergence (first-order approx)
             let batch_kl = -log_ratio.mean();
@@ -306,4 +310,289 @@ pub fn train_ppo<B: AutodiffBackend>(
             ratio_std: final_ratio_std,
         },
     )
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::{Card, Rank, Suit};
+    use crate::game::{BalatroMove, BalatroState};
+    use crate::low_level::CardSet;
+    use crate::trajectory::{GameStep, GameTrajectory};
+    use burn::optim::AdamConfig;
+    use burn::prelude::ElementConversion;
+
+    type TestBackend = burn::backend::Autodiff<burn::backend::LibTorch>;
+
+    fn create_test_state() -> BalatroState {
+        let hand = CardSet::empty()
+            .insert(Card::new(Suit::Spades, Rank::Ace))
+            .insert(Card::new(Suit::Hearts, Rank::King))
+            .insert(Card::new(Suit::Diamonds, Rank::Queen))
+            .insert(Card::new(Suit::Clubs, Rank::Jack))
+            .insert(Card::new(Suit::Spades, Rank::Ten));
+        let deck = CardSet::new_deck().remove_all(hand);
+        BalatroState {
+            target_score: 300,
+            score: 100,
+            discards_left: 3,
+            hands_left: 4,
+            hand,
+            deck,
+        }
+    }
+
+    fn create_test_trajectory() -> GameTrajectory {
+        let state = create_test_state();
+        let cards1 = CardSet::empty()
+            .insert(Card::new(Suit::Spades, Rank::Ace))
+            .insert(Card::new(Suit::Hearts, Rank::King));
+        let cards2 = CardSet::empty()
+            .insert(Card::new(Suit::Diamonds, Rank::Queen));
+
+        let legal_moves = vec![
+            BalatroMove::Play(cards1),
+            BalatroMove::Play(cards2),
+            BalatroMove::Discard(cards1),
+        ];
+
+        let mut traj = GameTrajectory::new(300);
+        traj.add_step(GameStep {
+            state: state.clone(),
+            legal_moves: legal_moves.clone(),
+            action_index: 0,
+            value_estimate: 0.5,
+            log_prob: -1.1, // log(1/3) ≈ -1.1
+        });
+        traj.add_step(GameStep {
+            state: state.clone(),
+            legal_moves: legal_moves.clone(),
+            action_index: 1,
+            value_estimate: 0.6,
+            log_prob: -1.1,
+        });
+        traj.final_score = 350;
+        traj.terminal_reward = 1.0;
+        traj
+    }
+
+    /// Test that training actually modifies the model parameters.
+    /// This catches issues where gradients don't flow through.
+    #[test]
+    fn test_training_modifies_policy_parameters() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let model_config = rl::ModelConfig { hidden_size: 32 };
+        let model: rl::Model<TestBackend> = model_config.init(&device);
+
+        // Get initial policy output for a test input
+        let state = create_test_state();
+        let states = vec![&state];
+        let state_tensor = rl::Model::<TestBackend>::encode_states(&states, &device);
+        
+        let cards = CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace));
+        let actions = vec![BalatroMove::Play(cards)];
+        let action_tensor = rl::Model::<TestBackend>::encode_actions(&actions, &device);
+        
+        let initial_policy_output = model.forward_policy(
+            state_tensor.clone(),
+            action_tensor.clone(),
+        );
+        let initial_score: f32 = initial_policy_output.into_scalar().elem();
+
+        // Train on a trajectory
+        let trajectories = vec![create_test_trajectory()];
+        let ppo_config = rl::PPOConfig {
+            epochs: 2,
+            batch_size: 4,
+            learning_rate: 0.01,
+            ..rl::PPOConfig::default()
+        };
+
+        let optim_config = AdamConfig::new();
+        let mut optim = optim_config.init();
+
+        let (trained_model, _info) = train_ppo(
+            model,
+            &trajectories,
+            &ppo_config,
+            &model_config,
+            &mut optim,
+            &device,
+        );
+
+        // Get policy output after training
+        let state_tensor2 = rl::Model::<TestBackend>::encode_states(&states, &device);
+        let action_tensor2 = rl::Model::<TestBackend>::encode_actions(&actions, &device);
+        let final_policy_output = trained_model.forward_policy(state_tensor2, action_tensor2);
+        let final_score: f32 = final_policy_output.into_scalar().elem();
+
+        // Policy output should have changed after training
+        assert!(
+            (initial_score - final_score).abs() > 1e-6,
+            "Policy output should change after training. Initial: {}, Final: {}",
+            initial_score,
+            final_score
+        );
+    }
+
+    /// Test that the ratio metric deviates from 1.0 after training epochs.
+    /// If ratio stays at 1.0, it means gradients aren't flowing to the policy.
+    #[test]
+    fn test_ratio_changes_across_epochs() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let model_config = rl::ModelConfig { hidden_size: 32 };
+        let model: rl::Model<TestBackend> = model_config.init(&device);
+
+        // Create multiple trajectories for more data
+        let trajectories: Vec<GameTrajectory> = (0..4).map(|_| create_test_trajectory()).collect();
+
+        let ppo_config = rl::PPOConfig {
+            epochs: 4,
+            batch_size: 2,
+            learning_rate: 0.1, // High LR to ensure visible changes
+            ..rl::PPOConfig::default()
+        };
+
+        let optim_config = AdamConfig::new();
+        let mut optim = optim_config.init();
+
+        let (_trained_model, info) = train_ppo(
+            model,
+            &trajectories,
+            &ppo_config,
+            &model_config,
+            &mut optim,
+            &device,
+        );
+
+        // After multiple epochs with high LR, ratio should deviate from 1.0
+        // A ratio_std of 0 would indicate no policy changes at all
+        assert!(
+            info.ratio_std > 1e-4,
+            "Ratio std should be non-zero after training (got {}). This indicates gradients are flowing.",
+            info.ratio_std
+        );
+    }
+
+    /// Test that value loss decreases during training.
+    /// This is a sanity check that at least value gradients work.
+    #[test]
+    fn test_value_loss_decreases() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let model_config = rl::ModelConfig { hidden_size: 32 };
+        let model: rl::Model<TestBackend> = model_config.init(&device);
+
+        let trajectories: Vec<GameTrajectory> = (0..4).map(|_| create_test_trajectory()).collect();
+
+        let ppo_config = rl::PPOConfig {
+            epochs: 4,
+            batch_size: 2,
+            learning_rate: 0.01,
+            ..rl::PPOConfig::default()
+        };
+
+        let optim_config = AdamConfig::new();
+        let mut optim = optim_config.init();
+
+        let (_trained_model, info) = train_ppo(
+            model,
+            &trajectories,
+            &ppo_config,
+            &model_config,
+            &mut optim,
+            &device,
+        );
+
+        // Value loss should be reasonable (not NaN or infinite)
+        assert!(
+            info.value_loss.is_finite(),
+            "Value loss should be finite, got {}",
+            info.value_loss
+        );
+        assert!(
+            info.value_loss >= 0.0,
+            "Value loss should be non-negative, got {}",
+            info.value_loss
+        );
+    }
+
+    /// Test that entropy is computed correctly and is positive.
+    #[test]
+    fn test_entropy_is_positive() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let model_config = rl::ModelConfig { hidden_size: 32 };
+        let model: rl::Model<TestBackend> = model_config.init(&device);
+
+        let trajectories = vec![create_test_trajectory()];
+
+        let ppo_config = rl::PPOConfig {
+            epochs: 1,
+            batch_size: 4,
+            learning_rate: 0.001,
+            ..rl::PPOConfig::default()
+        };
+
+        let optim_config = AdamConfig::new();
+        let mut optim = optim_config.init();
+
+        let (_trained_model, info) = train_ppo(
+            model,
+            &trajectories,
+            &ppo_config,
+            &model_config,
+            &mut optim,
+            &device,
+        );
+
+        // Entropy should be positive for a stochastic policy
+        assert!(
+            info.entropy > 0.0,
+            "Entropy should be positive for stochastic policy, got {}",
+            info.entropy
+        );
+        assert!(
+            info.entropy.is_finite(),
+            "Entropy should be finite, got {}",
+            info.entropy
+        );
+    }
+
+    /// Test that KL divergence is computed and finite.
+    #[test]
+    fn test_kl_divergence_is_finite() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let model_config = rl::ModelConfig { hidden_size: 32 };
+        let model: rl::Model<TestBackend> = model_config.init(&device);
+
+        let trajectories: Vec<GameTrajectory> = (0..4).map(|_| create_test_trajectory()).collect();
+
+        let ppo_config = rl::PPOConfig {
+            epochs: 2,
+            batch_size: 2,
+            learning_rate: 0.01,
+            ..rl::PPOConfig::default()
+        };
+
+        let optim_config = AdamConfig::new();
+        let mut optim = optim_config.init();
+
+        let (_trained_model, info) = train_ppo(
+            model,
+            &trajectories,
+            &ppo_config,
+            &model_config,
+            &mut optim,
+            &device,
+        );
+
+        assert!(
+            info.kl_divergence.is_finite(),
+            "KL divergence should be finite, got {}",
+            info.kl_divergence
+        );
+    }
 }

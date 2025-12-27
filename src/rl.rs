@@ -1,18 +1,36 @@
+//! Neural network model and encoded trajectory types for PPO training.
+//!
+//! This module contains:
+//! - The actor-critic neural network model
+//! - Encoded trajectory types (tensor-ready data for training)
+//! - PPO configuration
+//!
+//! For game-level trajectory types, see the `trajectory` module.
+
 use burn::prelude::{Backend, Config, Module};
 use crate::embedding::{CardEncoder, CardEncoderConfig};
+use crate::trajectory::GameTrajectory;
 
-// State encoding using direct card embedding sum:
-// - score_ratio: 1
-// - hands_left: 1
-// - discards_left: 1
-// - hand_encoding: 4 (direct card embedding)
-// - deck_encoding: 4 (direct card embedding)
+// ============================================================================
+// Encoding Constants
+// ============================================================================
+
+/// State encoding size:
+/// - score_ratio: 1
+/// - hands_left: 1  
+/// - discards_left: 1
+/// - hand_encoding: 4 (card embedding sum)
+/// - deck_encoding: 4 (card embedding sum)
 pub const STATE_SIZE: usize = 3 + 4 + 4; // 11
 
-// Action encoding without hand score:
-// - move_type: 1 (Play=1, Discard=0.5, Pass=0)
-// - hand_encoding: 4 (direct card embedding)
+/// Action encoding size:
+/// - move_type: 1 (Play=1.0, Discard=0.0)
+/// - card_encoding: 4 (card embedding sum)
 pub const ACTION_SIZE: usize = 1 + 4; // 5
+
+// ============================================================================
+// Neural Network Model
+// ============================================================================
 
 #[derive(Config, Debug)]
 pub struct ModelConfig {
@@ -111,27 +129,44 @@ impl<B: Backend> Model<B> {
     }
 }
 
-/// A single step in a trajectory
+// ============================================================================
+// Encoded Trajectory Types (for training)
+// ============================================================================
+
+/// A single step with tensor-encoded state and actions.
+///
+/// This is the NN-ready format used during training. For game-level
+/// representations, see `trajectory::GameStep`.
 #[derive(Debug, Clone)]
-pub struct Step {
+pub struct EncodedStep {
+    /// Encoded state vector [STATE_SIZE]
     pub state: Vec<f32>,
+    /// Encoded chosen action vector [ACTION_SIZE]
     pub action: Vec<f32>,
+    /// Value estimate from critic
     pub value: f32,
+    /// Log probability of chosen action
     pub log_prob: f32,
-    pub all_actions: Vec<Vec<f32>>, // All legal action encodings for recomputing probabilities
-    pub action_index: usize, // Which action was chosen
+    /// All legal action encodings (for recomputing probabilities)
+    pub all_actions: Vec<Vec<f32>>,
+    /// Index of chosen action in `all_actions`
+    pub action_index: usize,
 }
 
-/// A complete game trajectory
+/// A trajectory with tensor-encoded states and actions.
+///
+/// This is created by encoding a `GameTrajectory` and is used directly
+/// for PPO training.
 #[derive(Debug, Clone)]
-pub struct Trajectory {
-    pub steps: Vec<Step>,
+pub struct EncodedTrajectory {
+    pub steps: Vec<EncodedStep>,
     pub terminal_reward: f32,
     pub final_score: u16,
     pub target_score: u16,
 }
 
-impl Trajectory {
+impl EncodedTrajectory {
+    /// Create a new empty encoded trajectory
     pub fn new() -> Self {
         Self {
             steps: Vec::new(),
@@ -140,107 +175,146 @@ impl Trajectory {
             target_score: 0,
         }
     }
-    
-    pub fn add_step(&mut self, step: Step) {
+
+    /// Add an encoded step
+    pub fn add_step(&mut self, step: EncodedStep) {
         self.steps.push(step);
     }
-    
-    /// Create a hindsight trajectory by pretending the goal was the achieved score
-    /// Only useful for failed trajectories - treats them as successes for a lower goal
-    #[allow(dead_code)]
-    pub fn create_hindsight(&self) -> Option<Self> {
-        // Only create hindsight for failures (where final_score < target_score)
-        if self.final_score >= self.target_score {
-            return None;
-        }
-        
-        // Don't create hindsight if we scored 0 (no useful learning signal)
-        if self.final_score == 0 {
-            return None;
-        }
-        
-        let mut hindsight = self.clone();
-        hindsight.target_score = self.final_score;
-        
-        // Recompute terminal reward as if we won (since final_score now equals target)
-        // score_ratio = 1.0 since final_score == target_score in hindsight
-        let resource_efficiency = hindsight.steps.last().map_or(0.0, |s| {
-            // Extract hands_left and discards_left from state encoding
-            // State encoding: [score_ratio, hands_left, discards_left, ...]
-            let hands_left = s.state[1] * 10.0; // Denormalize
-            let discards_left = s.state[2] * 10.0; // Denormalize
-            (hands_left + discards_left) / 13.0 // MAX_HANDS + MAX_DISCARDS = 10 + 3 = 13
-        });
-        hindsight.terminal_reward = 1.0 + resource_efficiency * 0.5;
-        
-        // Update state encodings to reflect new target
-        // State encoding: [score_ratio, hands_left, discards_left, deck_bits..., hand_bits...]
-        for step in &mut hindsight.steps {
-            // Extract current score from the original encoding
-            // score_ratio was: score / original_target
-            // We need: score / new_target (which is final_score)
-            let original_score = step.state[0] * self.target_score as f32;
-            let new_ratio = original_score / self.final_score as f32;
-            step.state[0] = new_ratio;
-        }
-        
-        Some(hindsight)
+
+    /// Check if the game was won
+    pub fn is_win(&self) -> bool {
+        self.final_score >= self.target_score
     }
 }
 
-/// Compute Generalized Advantage Estimation (GAE)
-pub fn compute_gae(trajectory: &Trajectory, gamma: f32, lambda: f32) -> Vec<f32> {
+// ============================================================================
+// Generalized Advantage Estimation (GAE)
+// ============================================================================
+
+/// Compute Generalized Advantage Estimation for an encoded trajectory.
+///
+/// GAE balances bias and variance in advantage estimation:
+/// - `gamma`: discount factor (typically 0.99)
+/// - `lambda`: GAE parameter (typically 0.95)
+///
+/// Returns advantages for each step.
+pub fn compute_gae(trajectory: &EncodedTrajectory, gamma: f32, lambda: f32) -> Vec<f32> {
     let n = trajectory.steps.len();
     let mut advantages = vec![0.0; n];
     let mut gae = 0.0;
-    
+
     for t in (0..n).rev() {
         let reward = if t == n - 1 {
             trajectory.terminal_reward
         } else {
-            0.0  // Only terminal rewards
+            0.0 // Only terminal rewards in this formulation
         };
-        
+
         let next_value = if t == n - 1 {
             0.0
         } else {
             trajectory.steps[t + 1].value
         };
-        
+
         let delta = reward + gamma * next_value - trajectory.steps[t].value;
         gae = delta + gamma * lambda * gae;
         advantages[t] = gae;
     }
-    
+
     advantages
 }
 
-/// Compute returns for each step
-pub fn compute_returns(trajectory: &Trajectory, gamma: f32) -> Vec<f32> {
+/// Compute discounted returns for each step.
+///
+/// Returns G_t = gamma^(T-t) * R_terminal for each step t.
+pub fn compute_returns(trajectory: &EncodedTrajectory, gamma: f32) -> Vec<f32> {
     let n = trajectory.steps.len();
     let mut returns = vec![0.0; n];
     let mut g = trajectory.terminal_reward;
-    
+
     for t in (0..n).rev() {
         returns[t] = g;
         g *= gamma;
     }
-    
+
     returns
 }
 
-/// PPO training configuration
+/// Compute GAE from a game-level trajectory using provided value estimates.
+///
+/// This allows computing GAE before full encoding, using only the value estimates
+/// that were computed during collection.
+pub fn compute_gae_from_game_trajectory(
+    trajectory: &GameTrajectory,
+    gamma: f32,
+    lambda: f32,
+) -> Vec<f32> {
+    let n = trajectory.steps.len();
+    let mut advantages = vec![0.0; n];
+    let mut gae = 0.0;
+
+    for t in (0..n).rev() {
+        let reward = if t == n - 1 {
+            trajectory.terminal_reward
+        } else {
+            0.0
+        };
+
+        let next_value = if t == n - 1 {
+            0.0
+        } else {
+            trajectory.steps[t + 1].value_estimate
+        };
+
+        let delta = reward + gamma * next_value - trajectory.steps[t].value_estimate;
+        gae = delta + gamma * lambda * gae;
+        advantages[t] = gae;
+    }
+
+    advantages
+}
+
+/// Compute discounted returns from a game-level trajectory.
+pub fn compute_returns_from_game_trajectory(trajectory: &GameTrajectory, gamma: f32) -> Vec<f32> {
+    let n = trajectory.steps.len();
+    let mut returns = vec![0.0; n];
+    let mut g = trajectory.terminal_reward;
+
+    for t in (0..n).rev() {
+        returns[t] = g;
+        g *= gamma;
+    }
+
+    returns
+}
+
+// ============================================================================
+// PPO Configuration
+// ============================================================================
+
+/// Configuration for PPO (Proximal Policy Optimization) training.
+#[derive(Debug, Clone)]
 pub struct PPOConfig {
+    /// Learning rate for optimizer
     pub learning_rate: f64,
+    /// Discount factor for future rewards
     pub gamma: f64,
+    /// GAE lambda parameter
     pub lambda: f64,
+    /// Value loss coefficient
     pub value_coef: f64,
+    /// Entropy bonus coefficient (encourages exploration)
     pub entropy_coef: f64,
+    /// PPO clipping epsilon
     pub clip_epsilon: f64,
+    /// Maximum gradient norm (for clipping)
     #[allow(dead_code)]
     pub max_grad_norm: f64,
+    /// Number of training epochs per iteration
     pub epochs: usize,
+    /// Mini-batch size for training
     pub batch_size: usize,
+    /// Weight decay for regularization
     pub weight_decay: f64,
 }
 
@@ -251,35 +325,43 @@ impl Default for PPOConfig {
             gamma: 0.99,
             lambda: 0.95,
             value_coef: 0.5,
-            entropy_coef: 0.01,  // Lower entropy for more exploitation
+            entropy_coef: 0.01,
             clip_epsilon: 0.2,
             max_grad_norm: 0.5,
             epochs: 4,
-            batch_size: 64,  // Smaller for GPU memory
+            batch_size: 64,
             weight_decay: 1e-4,
         }
     }
 }
 
+// ============================================================================
+// Tests
+// ============================================================================
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn create_test_trajectory(steps: usize, values: Vec<f32>, terminal_reward: f32, target_score: u16, final_score: u16) -> Trajectory {
-        let mut traj = Trajectory::new();
+    fn create_test_encoded_trajectory(
+        steps: usize,
+        values: Vec<f32>,
+        terminal_reward: f32,
+        target_score: u16,
+        final_score: u16,
+    ) -> EncodedTrajectory {
+        let mut traj = EncodedTrajectory::new();
         traj.terminal_reward = terminal_reward;
         traj.target_score = target_score;
         traj.final_score = final_score;
-        
+
         for i in 0..steps {
             let mut state = vec![0.0f32; STATE_SIZE];
-            // Set score_ratio
-            state[0] = (i as f32) / (steps as f32);
-            // Set hands_left and discards_left
-            state[1] = 0.5;
-            state[2] = 0.3;
-            
-            traj.add_step(Step {
+            state[0] = (i as f32) / (steps as f32); // score_ratio
+            state[1] = 0.5; // hands_left
+            state[2] = 0.3; // discards_left
+
+            traj.add_step(EncodedStep {
                 state,
                 action: vec![0.0f32; ACTION_SIZE],
                 value: values[i],
@@ -288,40 +370,37 @@ mod tests {
                 action_index: 0,
             });
         }
-        
+
         traj
     }
 
     #[test]
     fn test_compute_returns_single_step() {
-        let traj = create_test_trajectory(1, vec![0.5], 1.0, 300, 300);
+        let traj = create_test_encoded_trajectory(1, vec![0.5], 1.0, 300, 300);
         let returns = compute_returns(&traj, 0.99);
-        
+
         assert_eq!(returns.len(), 1);
         assert!((returns[0] - 1.0).abs() < 1e-6);
     }
 
     #[test]
     fn test_compute_returns_two_steps() {
-        let traj = create_test_trajectory(2, vec![0.5, 0.7], 1.0, 300, 300);
+        let traj = create_test_encoded_trajectory(2, vec![0.5, 0.7], 1.0, 300, 300);
         let gamma = 0.99;
         let returns = compute_returns(&traj, gamma);
-        
+
         assert_eq!(returns.len(), 2);
-        // Last step gets terminal reward
         assert!((returns[1] - 1.0).abs() < 1e-6);
-        // First step gets discounted terminal reward
         assert!((returns[0] - gamma * 1.0).abs() < 1e-6);
     }
 
     #[test]
     fn test_compute_returns_multiple_steps() {
-        let traj = create_test_trajectory(3, vec![0.3, 0.5, 0.7], 2.0, 300, 300);
+        let traj = create_test_encoded_trajectory(3, vec![0.3, 0.5, 0.7], 2.0, 300, 300);
         let gamma = 0.9;
         let returns = compute_returns(&traj, gamma);
-        
+
         assert_eq!(returns.len(), 3);
-        // Work backwards: G_t = gamma^(T-t) * R_terminal
         assert!((returns[2] - 2.0).abs() < 1e-6);
         assert!((returns[1] - gamma * 2.0).abs() < 1e-6);
         assert!((returns[0] - gamma * gamma * 2.0).abs() < 1e-6);
@@ -329,164 +408,77 @@ mod tests {
 
     #[test]
     fn test_compute_returns_zero_terminal_reward() {
-        let traj = create_test_trajectory(2, vec![0.5, 0.7], 0.0, 300, 150);
+        let traj = create_test_encoded_trajectory(2, vec![0.5, 0.7], 0.0, 300, 150);
         let returns = compute_returns(&traj, 0.99);
-        
-        // All returns should be 0 with zero terminal reward
+
         assert!((returns[0] - 0.0).abs() < 1e-6);
         assert!((returns[1] - 0.0).abs() < 1e-6);
     }
 
     #[test]
     fn test_compute_gae_single_step() {
-        let traj = create_test_trajectory(1, vec![0.8], 1.0, 300, 300);
+        let traj = create_test_encoded_trajectory(1, vec![0.8], 1.0, 300, 300);
         let advantages = compute_gae(&traj, 0.99, 0.95);
-        
+
         assert_eq!(advantages.len(), 1);
-        // TD error: reward + gamma * 0 - value = 1.0 + 0 - 0.8 = 0.2
         let expected_advantage = 1.0 - 0.8;
         assert!((advantages[0] - expected_advantage).abs() < 1e-6);
     }
 
     #[test]
     fn test_compute_gae_two_steps() {
-        let traj = create_test_trajectory(2, vec![0.5, 0.7], 1.0, 300, 300);
+        let traj = create_test_encoded_trajectory(2, vec![0.5, 0.7], 1.0, 300, 300);
         let gamma = 0.99;
         let lambda = 0.95;
         let advantages = compute_gae(&traj, gamma, lambda);
-        
+
         assert_eq!(advantages.len(), 2);
-        
-        // Last step: delta = 1.0 + gamma * 0 - 0.7 = 0.3
+
         let delta_1 = 1.0 - 0.7;
         let expected_adv_1 = delta_1;
-        
-        // First step: delta = 0 + gamma * 0.7 - 0.5
+
         let delta_0 = gamma * 0.7 - 0.5;
         let expected_adv_0 = delta_0 + gamma * lambda * delta_1;
-        
-        assert!((advantages[1] - expected_adv_1).abs() < 1e-6, 
-            "Expected {}, got {}", expected_adv_1, advantages[1]);
-        assert!((advantages[0] - expected_adv_0).abs() < 1e-6,
-            "Expected {}, got {}", expected_adv_0, advantages[0]);
+
+        assert!(
+            (advantages[1] - expected_adv_1).abs() < 1e-6,
+            "Expected {}, got {}",
+            expected_adv_1,
+            advantages[1]
+        );
+        assert!(
+            (advantages[0] - expected_adv_0).abs() < 1e-6,
+            "Expected {}, got {}",
+            expected_adv_0,
+            advantages[0]
+        );
     }
 
     #[test]
     fn test_compute_gae_perfect_value_estimates() {
-        // If value estimates perfectly predict returns, advantages should be near zero
         let gamma: f32 = 0.99;
         let terminal_reward: f32 = 1.0;
-        
-        // Calculate perfect value estimates
+
         let v0 = gamma * gamma * terminal_reward;
         let v1 = gamma * terminal_reward;
         let v2 = terminal_reward;
-        
-        let traj = create_test_trajectory(3, vec![v0, v1, v2], terminal_reward, 300, 300);
+
+        let traj = create_test_encoded_trajectory(3, vec![v0, v1, v2], terminal_reward, 300, 300);
         let advantages = compute_gae(&traj, gamma, 0.95);
-        
-        // All advantages should be near zero
+
         for (i, &adv) in advantages.iter().enumerate() {
-            assert!(adv.abs() < 1e-5, "Step {}: advantage {} should be near zero", i, adv);
+            assert!(
+                adv.abs() < 1e-5,
+                "Step {}: advantage {} should be near zero",
+                i,
+                adv
+            );
         }
     }
 
     #[test]
-    fn test_hindsight_winning_trajectory() {
-        // Winning trajectories should not generate hindsight
-        let traj = create_test_trajectory(3, vec![0.5, 0.6, 0.7], 1.5, 300, 300);
-        let hindsight = traj.create_hindsight();
-        
-        assert!(hindsight.is_none(), "Winning trajectory should not create hindsight");
-    }
-
-    #[test]
-    fn test_hindsight_zero_score() {
-        // Zero score should not generate hindsight
-        let traj = create_test_trajectory(3, vec![0.5, 0.6, 0.7], 0.0, 300, 0);
-        let hindsight = traj.create_hindsight();
-        
-        assert!(hindsight.is_none(), "Zero score should not create hindsight");
-    }
-
-    #[test]
-    fn test_hindsight_losing_trajectory() {
-        let target: u16 = 300;
-        let achieved: u16 = 200;
-        let traj = create_test_trajectory(3, vec![0.5, 0.6, 0.7], 0.5, target, achieved);
-        let hindsight = traj.create_hindsight();
-        
-        assert!(hindsight.is_some(), "Losing trajectory should create hindsight");
-        
-        let h = hindsight.unwrap();
-        assert_eq!(h.target_score, achieved, "Hindsight target should equal achieved score");
-        assert_eq!(h.final_score, achieved);
-        assert_eq!(h.steps.len(), 3);
-        
-        // Check that state encodings were updated
-        for (i, step) in h.steps.iter().enumerate() {
-            let original_score = traj.steps[i].state[0] * target as f32;
-            let new_ratio = original_score / achieved as f32;
-            assert!((step.state[0] - new_ratio).abs() < 1e-5,
-                "Step {}: score_ratio should be updated to {}, got {}", i, new_ratio, step.state[0]);
-        }
-    }
-
-    #[test]
-    fn test_hindsight_reward_calculation() {
-        let target: u16 = 300;
-        let achieved: u16 = 150;
-        let mut traj = create_test_trajectory(3, vec![0.5, 0.6, 0.7], 0.2, target, achieved);
-        
-        // Set specific hands_left and discards_left in last step for predictable resource_efficiency
-        traj.steps[2].state[1] = 0.2; // 2 hands left out of 10
-        traj.steps[2].state[2] = 0.1; // 1 discard left out of 10
-        
-        let hindsight = traj.create_hindsight().unwrap();
-        
-        // Expected: base reward = 1.0 (since final_score == target_score in hindsight)
-        // resource_efficiency = (2 + 1) / 13 ≈ 0.2308
-        // total reward = 1.0 + 0.2308 * 0.5 ≈ 1.1154
-        let expected_resource_eff: f32 = (0.2 * 10.0 + 0.1 * 10.0) / 13.0;
-        let expected_reward: f32 = 1.0 + expected_resource_eff * 0.5;
-        
-        assert!((hindsight.terminal_reward - expected_reward).abs() < 1e-3,
-            "Expected hindsight reward {}, got {}", expected_reward, hindsight.terminal_reward);
-    }
-
-    #[test]
-    fn test_hindsight_state_ratio_progression() {
-        // Test that score ratios are correctly updated throughout trajectory
-        let target: u16 = 400;
-        let achieved: u16 = 200;
-        
-        let mut traj = create_test_trajectory(4, vec![0.4, 0.5, 0.6, 0.7], 0.3, target, achieved);
-        
-        // Set realistic score progression in original trajectory
-        traj.steps[0].state[0] = 50.0 / target as f32;   // 0.125
-        traj.steps[1].state[0] = 100.0 / target as f32;  // 0.25
-        traj.steps[2].state[0] = 150.0 / target as f32;  // 0.375
-        traj.steps[3].state[0] = 200.0 / target as f32;  // 0.5
-        
-        let hindsight = traj.create_hindsight().unwrap();
-        
-        // In hindsight, ratios should be relative to achieved score (200)
-        let expected_ratios: [f32; 4] = [
-            50.0 / achieved as f32,   // 0.25
-            100.0 / achieved as f32,  // 0.5
-            150.0 / achieved as f32,  // 0.75
-            200.0 / achieved as f32,  // 1.0
-        ];
-        
-        for (i, &expected) in expected_ratios.iter().enumerate() {
-            assert!((hindsight.steps[i].state[0] - expected).abs() < 1e-5,
-                "Step {}: expected ratio {}, got {}", i, expected, hindsight.steps[i].state[0]);
-        }
-    }
-
-    #[test]
-    fn test_trajectory_new() {
-        let traj = Trajectory::new();
+    fn test_encoded_trajectory_new() {
+        let traj = EncodedTrajectory::new();
         assert_eq!(traj.steps.len(), 0);
         assert_eq!(traj.terminal_reward, 0.0);
         assert_eq!(traj.final_score, 0);
@@ -494,9 +486,9 @@ mod tests {
     }
 
     #[test]
-    fn test_trajectory_add_step() {
-        let mut traj = Trajectory::new();
-        let step = Step {
+    fn test_encoded_trajectory_add_step() {
+        let mut traj = EncodedTrajectory::new();
+        let step = EncodedStep {
             state: vec![0.5; STATE_SIZE],
             action: vec![0.3; ACTION_SIZE],
             value: 0.7,
@@ -504,9 +496,139 @@ mod tests {
             all_actions: vec![vec![0.3; ACTION_SIZE], vec![0.4; ACTION_SIZE]],
             action_index: 0,
         };
-        
+
         traj.add_step(step);
         assert_eq!(traj.steps.len(), 1);
         assert_eq!(traj.steps[0].value, 0.7);
+    }
+
+    #[test]
+    fn test_encoded_trajectory_is_win() {
+        let mut traj = EncodedTrajectory::new();
+        traj.target_score = 300;
+        traj.final_score = 350;
+        assert!(traj.is_win());
+
+        traj.final_score = 200;
+        assert!(!traj.is_win());
+    }
+
+    // Tests for GAE from game trajectory
+    mod game_trajectory_tests {
+        use super::*;
+        use crate::card::{Card, Rank, Suit};
+        use crate::game::{BalatroMove, BalatroState};
+        use crate::low_level::CardSet;
+        use crate::trajectory::GameStep;
+
+        fn create_test_state(score: u16, target: u16) -> BalatroState {
+            BalatroState {
+                target_score: target,
+                score,
+                discards_left: 3,
+                hands_left: 4,
+                hand: CardSet::empty(),
+                deck: CardSet::empty(),
+            }
+        }
+
+        fn create_game_trajectory(
+            value_estimates: &[f32],
+            terminal_reward: f32,
+        ) -> GameTrajectory {
+            let mut traj = GameTrajectory::new(300);
+            let action =
+                BalatroMove::Play(CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace)));
+
+            for (i, &value) in value_estimates.iter().enumerate() {
+                traj.add_step(GameStep {
+                    state: create_test_state(i as u16 * 50, 300),
+                    legal_moves: vec![action],
+                    action_index: 0,
+                    value_estimate: value,
+                    log_prob: -1.0,
+                });
+            }
+            traj.final_score = 300;
+            traj.terminal_reward = terminal_reward;
+            traj
+        }
+
+        #[test]
+        fn test_gae_from_game_trajectory_single_step() {
+            let traj = create_game_trajectory(&[0.8], 1.0);
+            let advantages = compute_gae_from_game_trajectory(&traj, 0.99, 0.95);
+
+            assert_eq!(advantages.len(), 1);
+            let expected = 1.0 - 0.8;
+            assert!((advantages[0] - expected).abs() < 1e-6);
+        }
+
+        #[test]
+        fn test_gae_from_game_trajectory_two_steps() {
+            let traj = create_game_trajectory(&[0.5, 0.7], 1.0);
+            let gamma = 0.99;
+            let lambda = 0.95;
+            let advantages = compute_gae_from_game_trajectory(&traj, gamma, lambda);
+
+            assert_eq!(advantages.len(), 2);
+
+            let delta_1 = 1.0 - 0.7;
+            let delta_0 = gamma * 0.7 - 0.5;
+            let expected_adv_1 = delta_1;
+            let expected_adv_0 = delta_0 + gamma * lambda * delta_1;
+
+            assert!((advantages[1] - expected_adv_1).abs() < 1e-6);
+            assert!((advantages[0] - expected_adv_0).abs() < 1e-6);
+        }
+
+        #[test]
+        fn test_returns_from_game_trajectory_single_step() {
+            let traj = create_game_trajectory(&[0.5], 1.0);
+            let returns = compute_returns_from_game_trajectory(&traj, 0.99);
+
+            assert_eq!(returns.len(), 1);
+            assert!((returns[0] - 1.0).abs() < 1e-6);
+        }
+
+        #[test]
+        fn test_returns_from_game_trajectory_multiple_steps() {
+            let traj = create_game_trajectory(&[0.3, 0.5, 0.7], 2.0);
+            let gamma = 0.9;
+            let returns = compute_returns_from_game_trajectory(&traj, gamma);
+
+            assert_eq!(returns.len(), 3);
+            assert!((returns[2] - 2.0).abs() < 1e-6);
+            assert!((returns[1] - gamma * 2.0).abs() < 1e-6);
+            assert!((returns[0] - gamma * gamma * 2.0).abs() < 1e-6);
+        }
+
+        #[test]
+        fn test_gae_matches_between_encoded_and_game() {
+            // Create game trajectory
+            let game_traj = create_game_trajectory(&[0.5, 0.6, 0.7], 1.0);
+
+            // Create equivalent encoded trajectory
+            let mut encoded_traj = EncodedTrajectory::new();
+            encoded_traj.terminal_reward = 1.0;
+            for &v in &[0.5, 0.6, 0.7] {
+                encoded_traj.add_step(EncodedStep {
+                    state: vec![0.0; STATE_SIZE],
+                    action: vec![0.0; ACTION_SIZE],
+                    value: v,
+                    log_prob: -1.0,
+                    all_actions: vec![],
+                    action_index: 0,
+                });
+            }
+
+            let game_gae = compute_gae_from_game_trajectory(&game_traj, 0.99, 0.95);
+            let encoded_gae = compute_gae(&encoded_traj, 0.99, 0.95);
+
+            // Should produce identical results
+            for (g, e) in game_gae.iter().zip(encoded_gae.iter()) {
+                assert!((g - e).abs() < 1e-6);
+            }
+        }
     }
 }

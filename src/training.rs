@@ -1,11 +1,17 @@
-use crate::rl;
-use burn::prelude::*;
-use burn::tensor::Tensor;
-use burn::tensor::backend::AutodiffBackend;
+//! PPO training implementation.
+//!
+//! This module handles the neural network training phase using PPO
+//! (Proximal Policy Optimization). It takes encoded trajectories and
+//! performs gradient updates to improve the policy.
+
+use crate::rl::{self, EncodedTrajectory};
 use burn::optim::{GradientsParams, Optimizer};
+use burn::prelude::*;
+use burn::tensor::backend::AutodiffBackend;
+use burn::tensor::Tensor;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
-use sysinfo::{System, Pid};
+use sysinfo::{Pid, System};
 
 fn get_memory_mb() -> f64 {
     let mut sys = System::new();
@@ -27,10 +33,15 @@ pub struct TrainingInfo {
     pub clip_fraction: f32,
 }
 
-/// Train the model using PPO on collected trajectories
+/// Train the model using PPO on collected trajectories.
+///
+/// Takes encoded trajectories (tensor-ready format) and performs multiple
+/// epochs of mini-batch gradient descent using the PPO objective.
+///
+/// Returns the updated model and training metrics.
 pub fn train_ppo<B: AutodiffBackend>(
     model: rl::Model<B>,
-    trajectories: &[rl::Trajectory],
+    trajectories: &[EncodedTrajectory],
     config: &rl::PPOConfig,
     model_config: &rl::ModelConfig,
     optim: &mut impl Optimizer<rl::Model<B>, B>,

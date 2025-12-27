@@ -188,12 +188,10 @@ pub fn train_ppo<B: AutodiffBackend>(
 
             // Create mask for valid positions (1.0 for valid, 0.0 for padding)
             let mut mask_data = vec![0.0f32; padded_size];
-            let mut offset = 0;
             for (i, &num_actions) in action_counts.iter().enumerate() {
                 for j in 0..num_actions {
                     mask_data[i * max_actions + j] = 1.0;
                 }
-                offset += num_actions;
             }
             let mask = Tensor::<B, 1>::from_floats(mask_data.as_slice(), device)
                 .reshape([batch_size, max_actions]);

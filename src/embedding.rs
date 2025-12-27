@@ -94,7 +94,7 @@ impl<B: Backend> CardEmbedding<B> {
 mod tests {
     use super::*;
 
-    type TestBackend = burn::backend::NdArray;
+    type TestBackend = burn::backend::LibTorch;
 
     #[test]
     fn test_embedding_init() {

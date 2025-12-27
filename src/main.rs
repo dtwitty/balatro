@@ -100,7 +100,7 @@ struct Args {
     temperature: f64,
 }
 
-type MyBackend = burn::backend::Autodiff<burn::backend::NdArray>;
+type MyBackend = burn::backend::Autodiff<burn::backend::LibTorch>;
 
 fn main() {
     let args = Args::parse();
@@ -122,9 +122,9 @@ fn main() {
         hidden_size: args.hidden_size,
     };
     
-    // Use NdArray backend (pure Rust)
-    let device = burn::backend::ndarray::NdArrayDevice::Cpu;
-    println!("Using NdArray backend (CPU)");
+    // Use LibTorch backend with MPS (Metal Performance Shaders) for Apple Silicon
+    let device = burn::backend::libtorch::LibTorchDevice::Mps;
+    println!("Using LibTorch backend (MPS)");
     
     let mut model = model_config.init::<MyBackend>(&device);
     

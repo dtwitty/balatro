@@ -45,7 +45,7 @@ struct Args {
     #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
     iterations: usize,
 
-    #[arg(long, default_value_t = 64, help = "Number of games to collect per training iteration")]
+    #[arg(long, default_value_t = 256, help = "Number of games to collect per training iteration")]
     games_per_iteration: usize,
 
     #[arg(long, default_value_t = 300, help = "Target score for games")]

@@ -9,10 +9,9 @@
 //! The model accepts card indices directly and performs embedding lookup
 //! on the GPU as part of the forward pass.
 
-use burn::prelude::{Backend, Config, Module, Tensor, Int};
-use crate::embedding::{CardEmbedding, CardEmbeddingConfig, CARD_EMBED_DIM};
+use burn::prelude::{Backend, Config, Module, Tensor};
+use crate::embedding::{encode_cardset_binary, CARD_SET_DIM};
 use crate::game::{BalatroMove, BalatroState};
-use crate::low_level::card_to_index;
 use crate::trajectory::GameTrajectory;
 
 // ============================================================================
@@ -22,11 +21,11 @@ use crate::trajectory::GameTrajectory;
 /// Number of scalar features in state encoding
 pub const NUM_SCALARS: usize = 3; // score_ratio, hands_left, discards_left
 
-/// State encoding size: scalars + hand_embed + deck_embed
-pub const STATE_SIZE: usize = NUM_SCALARS + CARD_EMBED_DIM + CARD_EMBED_DIM; // 11
+/// State encoding size: scalars + hand_binary + deck_binary
+pub const STATE_SIZE: usize = NUM_SCALARS + CARD_SET_DIM + CARD_SET_DIM; // 3 + 52 + 52 = 107
 
-/// Action encoding size: move_type + cards_embed
-pub const ACTION_SIZE: usize = 1 + CARD_EMBED_DIM; // 5
+/// Action encoding size: move_type + cards_binary
+pub const ACTION_SIZE: usize = 1 + CARD_SET_DIM; // 1 + 52 = 53
 
 // ============================================================================
 // Neural Network Model
@@ -39,8 +38,6 @@ pub struct ModelConfig {
 
 impl ModelConfig {
     pub fn init<B: Backend>(&self, device: &B::Device) -> Model<B> {
-        let card_embedding = CardEmbeddingConfig::new().init(device);
-        
         // Shared backbone for state encoding (2 hidden layers)
         let state_encoder1 = burn::nn::LinearConfig::new(STATE_SIZE, self.hidden_size).init(device);
         let gelu1 = burn::nn::Gelu::new();
@@ -58,7 +55,6 @@ impl ModelConfig {
         let value_output = burn::nn::LinearConfig::new(self.hidden_size, 1).init(device);
 
         Model {
-            card_embedding,
             state_encoder1,
             gelu1,
             state_encoder2,
@@ -75,9 +71,6 @@ impl ModelConfig {
 
 #[derive(Module, Debug)]
 pub struct Model<B: Backend> {
-    /// Card embedding layer (shared for all card sets)
-    pub card_embedding: CardEmbedding<B>,
-    
     // Shared state encoder (2 hidden layers)
     state_encoder1: burn::nn::Linear<B>,
     gelu1: burn::nn::Gelu,
@@ -122,85 +115,50 @@ impl<B: Backend> Model<B> {
         self.value_output.forward(x)
     }
 
-    /// Encode a batch of states into tensor format.
-    ///
-    /// Performs embedding lookup for card sets on GPU.
-    pub fn encode_states(&self, states: &[&BalatroState], device: &B::Device) -> Tensor<B, 2> {
+    /// Encode a batch of states into tensor format using binary card encoding.
+    pub fn encode_states(states: &[&BalatroState], device: &B::Device) -> Tensor<B, 2> {
         let batch_size = states.len();
         if batch_size == 0 {
             return Tensor::zeros([0, STATE_SIZE], device);
         }
 
-        // Collect scalars
-        let mut scalars = Vec::with_capacity(batch_size * NUM_SCALARS);
+        // Build flat buffer: [scalars, hand_binary, deck_binary] for each state
+        let mut data = Vec::with_capacity(batch_size * STATE_SIZE);
         for state in states {
-            scalars.extend_from_slice(&state.encode_scalars());
+            // Scalars
+            data.extend_from_slice(&state.encode_scalars());
+            // Hand binary encoding
+            data.extend_from_slice(&encode_cardset_binary(&state.hand));
+            // Deck binary encoding
+            data.extend_from_slice(&encode_cardset_binary(&state.deck));
         }
-        let scalars_tensor = Tensor::<B, 1>::from_floats(scalars.as_slice(), device)
-            .reshape([batch_size, NUM_SCALARS]);
 
-        // Collect hand indices
-        let mut hand_indices = Vec::new();
-        let mut hand_boundaries = vec![0];
-        for state in states {
-            for card in state.hand.iter() {
-                hand_indices.push(card_to_index(card) as i32);
-            }
-            hand_boundaries.push(hand_indices.len());
-        }
-        let hand_indices_tensor = Tensor::<B, 1, Int>::from_ints(hand_indices.as_slice(), device);
-        let hand_embeds = self.card_embedding.encode_cardsets_batched(hand_indices_tensor, &hand_boundaries, device);
-
-        // Collect deck indices
-        let mut deck_indices = Vec::new();
-        let mut deck_boundaries = vec![0];
-        for state in states {
-            for card in state.deck.iter() {
-                deck_indices.push(card_to_index(card) as i32);
-            }
-            deck_boundaries.push(deck_indices.len());
-        }
-        let deck_indices_tensor = Tensor::<B, 1, Int>::from_ints(deck_indices.as_slice(), device);
-        let deck_embeds = self.card_embedding.encode_cardsets_batched(deck_indices_tensor, &deck_boundaries, device);
-
-        // Concatenate: [scalars, hand_embed, deck_embed]
-        Tensor::cat(vec![scalars_tensor, hand_embeds, deck_embeds], 1)
+        Tensor::<B, 1>::from_floats(data.as_slice(), device).reshape([batch_size, STATE_SIZE])
     }
 
-    /// Encode a batch of actions into tensor format.
-    pub fn encode_actions(&self, actions: &[BalatroMove], device: &B::Device) -> Tensor<B, 2> {
+    /// Encode a batch of actions into tensor format using binary card encoding.
+    pub fn encode_actions(actions: &[BalatroMove], device: &B::Device) -> Tensor<B, 2> {
         let batch_size = actions.len();
         if batch_size == 0 {
             return Tensor::zeros([0, ACTION_SIZE], device);
         }
 
-        // Collect move types
-        let mut move_types = Vec::with_capacity(batch_size);
-        let mut card_indices = Vec::new();
-        let mut card_boundaries = vec![0];
-
+        // Build flat buffer: [move_type, cards_binary] for each action
+        let mut data = Vec::with_capacity(batch_size * ACTION_SIZE);
         for action in actions {
             let (move_type, cards) = match action {
                 BalatroMove::Play(cards) => (1.0f32, *cards),
                 BalatroMove::Discard(cards) => (0.0f32, *cards),
             };
-            move_types.push(move_type);
-            for card in cards.iter() {
-                card_indices.push(card_to_index(card) as i32);
-            }
-            card_boundaries.push(card_indices.len());
+            data.push(move_type);
+            data.extend_from_slice(&encode_cardset_binary(&cards));
         }
 
-        let move_types_tensor = Tensor::<B, 1>::from_floats(move_types.as_slice(), device)
-            .reshape([batch_size, 1]);
-        let card_indices_tensor = Tensor::<B, 1, Int>::from_ints(card_indices.as_slice(), device);
-        let card_embeds = self.card_embedding.encode_cardsets_batched(card_indices_tensor, &card_boundaries, device);
-
-        Tensor::cat(vec![move_types_tensor, card_embeds], 1)
+        Tensor::<B, 1>::from_floats(data.as_slice(), device).reshape([batch_size, ACTION_SIZE])
     }
 
     /// Replicate a state tensor for batched policy evaluation with multiple actions.
-    pub fn replicate_state(&self, state: Tensor<B, 2>, num_actions: usize) -> Tensor<B, 2> {
+    pub fn replicate_state(state: Tensor<B, 2>, num_actions: usize) -> Tensor<B, 2> {
         state.repeat_dim(0, num_actions)
     }
 }

@@ -132,8 +132,8 @@ pub fn train_ppo<B: AutodiffBackend>(
             let batch_states: Vec<&crate::game::BalatroState> =
                 batch_steps.iter().map(|s| s.state).collect();
 
-            // Encode states ONCE using model (GPU embedding lookup)
-            let state_tensor = model.encode_states(&batch_states, device);
+            // Encode states using binary card encoding
+            let state_tensor = rl::Model::<B>::encode_states(&batch_states, device);
 
             // Get value predictions
             let batch_values = model.forward_value(state_tensor.clone()).flatten::<1>(0, 1);
@@ -165,7 +165,7 @@ pub fn train_ppo<B: AutodiffBackend>(
             }
             let expansion_tensor = Tensor::<B, 1, Int>::from_ints(expansion_indices.as_slice(), device);
             let expanded_states_tensor = state_tensor.select(0, expansion_tensor);
-            let actions_tensor = model.encode_actions(&all_actions, device);
+            let actions_tensor = rl::Model::<B>::encode_actions(&all_actions, device);
 
             // Forward policy for all state-action pairs
             let all_scores = model.forward_policy(expanded_states_tensor, actions_tensor);

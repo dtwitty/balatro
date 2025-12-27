@@ -42,16 +42,16 @@ pub fn collect_trajectory<B: Backend>(
 
         let num_actions = legal_moves.len();
 
-        // Encode state and actions using model (embedding happens on GPU)
-        let state_tensor = model.encode_states(&[&state], device);
-        let actions_tensor = model.encode_actions(&legal_moves, device);
+        // Encode state and actions using binary card encoding
+        let state_tensor = rl::Model::<B>::encode_states(&[&state], device);
+        let actions_tensor = rl::Model::<B>::encode_actions(&legal_moves, device);
 
         // Get value estimate for current state
         let value = model.forward_value(state_tensor.clone());
         let value_estimate = value.into_scalar().elem::<f32>();
 
         // Batch policy forward pass (replicate state for all actions)
-        let states_batch = model.replicate_state(state_tensor, num_actions);
+        let states_batch = rl::Model::<B>::replicate_state(state_tensor, num_actions);
         let scores = model.forward_policy(states_batch, actions_tensor);
         let scores_flat = scores.flatten::<1>(0, 1);
 

@@ -6,6 +6,18 @@ use burn::module::AutodiffModule;
 use clap::Parser;
 use rand::RngCore;
 use wyrand::WyRand;
+use sysinfo::{System, Pid};
+
+fn get_memory_mb() -> f64 {
+    let mut sys = System::new();
+    let pid = Pid::from_u32(std::process::id());
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    if let Some(process) = sys.process(pid) {
+        process.memory() as f64 / 1024.0 / 1024.0
+    } else {
+        0.0
+    }
+}
 
 mod augmentation;
 mod card;
@@ -85,7 +97,7 @@ struct Args {
     temperature: f64,
 }
 
-type MyBackend = burn::backend::Autodiff<burn::backend::LibTorch>;
+type MyBackend = burn::backend::Autodiff<burn::backend::NdArray>;
 
 fn main() {
     let args = Args::parse();
@@ -107,9 +119,9 @@ fn main() {
         hidden_size: args.hidden_size,
     };
     
-    // Use Metal (Apple GPU) device for LibTorch backend
-    let device = burn::backend::libtorch::LibTorchDevice::Mps;
-    println!("Using LibTorch backend with Metal (MPS) GPU");
+    // Use NdArray backend (pure Rust)
+    let device = burn::backend::ndarray::NdArrayDevice::Cpu;
+    println!("Using NdArray backend (CPU)");
     
     let mut model = model_config.init::<MyBackend>(&device);
     
@@ -119,9 +131,8 @@ fn main() {
         batch_size: args.batch_size,
         ..rl::PPOConfig::default()
     };
-    let mut optim = AdamConfig::new()
-        .with_weight_decay(Some(burn::optim::decay::WeightDecayConfig::new(ppo_config.weight_decay as f32)))
-        .init();
+    let optim_config = AdamConfig::new()
+        .with_weight_decay(Some(burn::optim::decay::WeightDecayConfig::new(ppo_config.weight_decay as f32)));
     
     println!("Starting PPO training with curriculum learning...");
     
@@ -137,11 +148,14 @@ fn main() {
     );
     
     for iteration in 0..args.iterations {
+        // Create fresh optimizer each iteration to avoid memory accumulation from momentum buffers
+        let mut optim = optim_config.clone().init();
         use std::time::Instant;
         let iter_start = Instant::now();
         let mut rng = WyRand::new(seed + iteration as u64);
         
         println!("\n========== ITERATION {} ==========", iteration);
+        println!("  [MEM] Start: {:.1} MB", get_memory_mb());
         
         let is_exam = curriculum.is_in_exam();
         if is_exam {
@@ -168,6 +182,7 @@ fn main() {
         );
         
         let collection_time = collection_start.elapsed();
+        println!("  [MEM] After collection: {:.1} MB", get_memory_mb());
         
         // Print collection summary
         if is_exam {
@@ -204,20 +219,25 @@ fn main() {
             combined_game_data
         };
         
-        // Encode all trajectories
-        let augmented_trajectories = augmentation::encode_trajectories_batch(&augmented_game_data, &model.card_encoder, &device);
+        // Encode all trajectories using inference encoder (no autodiff) to avoid gradient graph accumulation
+        let inference_encoder = model.card_encoder.valid();
+        let augmented_trajectories = augmentation::encode_trajectories_batch(&augmented_game_data, &inference_encoder, &device);
         
         let augmented_steps: usize = augmented_trajectories.iter().map(|t| t.steps.len()).sum();
+        println!("  [MEM] After encoding: {:.1} MB", get_memory_mb());
         let processing_time = processing_start.elapsed();
         
         // === STAGE 3: TRAINING ===
         let training_start = Instant::now();
-        let (trained_model, train_info) = training::train_ppo(model, &augmented_trajectories, &ppo_config, &mut optim, &device);
+        let (trained_model, train_info) = training::train_ppo(model, &augmented_trajectories, &ppo_config, &model_config, &mut optim, &device);
+        
+        println!("  [MEM] After training: {:.1} MB", get_memory_mb());
         
         // Detach model to clear autodiff graph and prevent memory accumulation
         // Convert to record (weights only) and reload into fresh model
         let model_record = trained_model.into_record();
         model = model_config.init::<MyBackend>(&device).load_record(model_record);
+        println!("  [MEM] After detach: {:.1} MB", get_memory_mb());
         
         let training_time = training_start.elapsed();
         
@@ -271,71 +291,41 @@ fn collect_games_with_scenarios<B: burn::tensor::backend::AutodiffBackend>(
         })
         .collect();
     
-    // Parallel game collection using thread pool
-    // With GPU backend, use all available cores for collection
-    let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-    let num_threads = max_threads.min(scenarios.len());
-    let chunk_size = (scenarios.len() + num_threads - 1) / num_threads;
-    
-    println!("  Starting parallel collection: {} threads, ~{} games per thread", num_threads, chunk_size);
+    // Single-threaded game collection to avoid GPU memory issues
+    println!("  Collecting {} games sequentially...", scenarios.len());
     
     // Convert to inference model (inner backend, no autodiff) to avoid memory accumulation
     let inference_model = model.valid();
     
-    let results: Vec<_> = std::thread::scope(|s| {
-        let handles: Vec<_> = scenarios
-            .chunks(chunk_size)
-            .enumerate()
-            .map(|(thread_id, scenario_chunk)| {
-                let scenario_chunk = scenario_chunk.to_vec();
-                let num_games = scenario_chunk.len();
-                
-                // Clone inference model for this thread
-                let thread_model = inference_model.clone();
-                let thread_device = device.clone();
-                let args_clone = args.clone();
-                
-                s.spawn(move || {
-                    let thread_start = std::time::Instant::now();
-                    let mut thread_results = Vec::new();
-                    let mut thread_rng = WyRand::new(rand::rng().next_u64());
-                    
-                    for scenario in scenario_chunk {
-                        let initial_state = create_initial_state_with_scenario(
-                            &args_clone,
-                            current_target,
-                            scenario.clone(),
-                            &mut thread_rng
-                        );
-                        
-                        let (trajectory, game_data) = collection::collect_trajectory(
-                            initial_state,
-                            &thread_model,
-                            &thread_device,
-                            &mut thread_rng,
-                            temperature
-                        );
-                        
-                        let won = trajectory.terminal_reward >= 1.0;
-                        let final_score = trajectory.final_score;
-                        
-                        thread_results.push((trajectory, game_data, won, final_score, scenario.name.to_string()));
-                    }
-                    
-                    let thread_time = thread_start.elapsed();
-                    println!("    [Thread {}] Completed {} games in {:.2}s ({:.2}s/game)", 
-                        thread_id, num_games, thread_time.as_secs_f32(), 
-                        thread_time.as_secs_f32() / num_games as f32);
-                    
-                    thread_results
-                })
-            })
-            .collect();
+    let mut results = Vec::new();
+    for (i, scenario) in scenarios.into_iter().enumerate() {
+        let initial_state = create_initial_state_with_scenario(
+            args,
+            current_target,
+            scenario.clone(),
+            rng
+        );
         
-        handles.into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect()
-    });
+        let (trajectory, game_data) = collection::collect_trajectory(
+            initial_state,
+            &inference_model,
+            device,
+            rng,
+            temperature
+        );
+        
+        let won = trajectory.terminal_reward >= 1.0;
+        let final_score = trajectory.final_score;
+        
+        results.push((trajectory, game_data, won, final_score, scenario.name.to_string()));
+        
+        // Progress update every 25%
+        if (i + 1) % (args.games_per_iteration / 4).max(1) == 0 {
+            print!(".");
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        }
+    }
+    println!();
     
     // Aggregate results
     let mut trajectories = Vec::new();
@@ -369,8 +359,8 @@ fn collect_games_with_scenarios<B: burn::tensor::backend::AutodiffBackend>(
         game_data_vec.push(game_data);
     }
     
-    // Print summary after parallel collection
-    println!("  [100.0%] Collected {} games in parallel", args.games_per_iteration);
+    // Print summary after collection
+    println!("  Collected {} games", args.games_per_iteration);
     
     let stats = CollectionStats {
         win_rate: wins as f64 / args.games_per_iteration as f64,

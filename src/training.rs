@@ -5,6 +5,18 @@ use burn::tensor::backend::AutodiffBackend;
 use burn::optim::{GradientsParams, Optimizer};
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
+use sysinfo::{System, Pid};
+
+fn get_memory_mb() -> f64 {
+    let mut sys = System::new();
+    let pid = Pid::from_u32(std::process::id());
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    if let Some(process) = sys.process(pid) {
+        process.memory() as f64 / 1024.0 / 1024.0
+    } else {
+        0.0
+    }
+}
 
 /// Training information returned after PPO update
 pub struct TrainingInfo {
@@ -20,6 +32,7 @@ pub fn train_ppo<B: AutodiffBackend>(
     model: rl::Model<B>,
     trajectories: &[rl::Trajectory],
     config: &rl::PPOConfig,
+    model_config: &rl::ModelConfig,
     optim: &mut impl Optimizer<rl::Model<B>, B>,
     device: &B::Device,
 ) -> (rl::Model<B>, TrainingInfo) {
@@ -83,11 +96,10 @@ pub fn train_ppo<B: AutodiffBackend>(
         let mut num_batches = 0;
         
         let total_batches = (total_samples + config.batch_size - 1) / config.batch_size;
-        print!("  Epoch {}/{} ({} batches): ", epoch + 1, config.epochs, total_batches);
-        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        println!("  Epoch {}/{} ({} batches) - Start mem: {:.1} MB", epoch + 1, config.epochs, total_batches, get_memory_mb());
         
         // Mini-batch training with shuffled indices
-        for batch_indices in indices.chunks(config.batch_size) {
+        for (batch_idx, batch_indices) in indices.chunks(config.batch_size).enumerate() {
             let batch_size = batch_indices.len();
             
             // Gather data using shuffled indices
@@ -220,21 +232,21 @@ pub fn train_ppo<B: AutodiffBackend>(
             let value_errors = (batch_values - batch_returns_tensor).powf_scalar(2.0);
             let value_loss = value_errors.mean();
             
-            // Extract scalars for logging (keep as f32)
-            let policy_loss_scalar = policy_loss.clone().into_scalar().elem::<f32>();
-            let value_loss_scalar = value_loss.clone().into_scalar().elem::<f32>();
-            let kl_scalar = batch_kl.clone().into_scalar().elem::<f32>();
-            let entropy_scalar = entropy.clone().into_scalar().elem::<f32>();
-            
             // Compute total loss for backprop (subtract entropy to encourage exploration)
-            let total_loss = policy_loss + value_loss * config.value_coef - entropy_bonus;
+            let total_loss = policy_loss.clone() + value_loss.clone() * config.value_coef - entropy_bonus;
             
-            // Backward pass
+            // Backward pass - this consumes the graph
             let grads = total_loss.backward();
             let grads = GradientsParams::from_grads(grads, &model);
             
             // Apply optimizer step
             model = optim.step(config.learning_rate, model, grads);
+            
+            // Extract scalars AFTER backward (tensors are now detached from graph)
+            let policy_loss_scalar = policy_loss.into_scalar().elem::<f32>();
+            let value_loss_scalar = value_loss.into_scalar().elem::<f32>();
+            let kl_scalar = batch_kl.into_scalar().elem::<f32>();
+            let entropy_scalar = entropy.into_scalar().elem::<f32>();
             
             epoch_policy_loss += policy_loss_scalar;
             epoch_value_loss += value_loss_scalar;
@@ -244,11 +256,14 @@ pub fn train_ppo<B: AutodiffBackend>(
             epoch_total_samples += batch_size;
             num_batches += 1;
             
-            // Print progress every 25% of batches
-            if num_batches % (total_batches / 4).max(1) == 0 {
-                print!(".");
-                std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            // Log memory every 10 batches
+            if batch_idx % 10 == 0 {
+                println!("    Batch {}: {:.1} MB", batch_idx, get_memory_mb());
             }
+            
+            // Detach model after each batch to prevent autodiff graph accumulation
+            let model_record = model.into_record();
+            model = model_config.init::<B>(device).load_record(model_record);
         }
         
         // Store final epoch metrics

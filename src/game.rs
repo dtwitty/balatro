@@ -2,6 +2,7 @@
 
 use crate::hand_lut;
 use crate::low_level::{CardSet, SuitPermutation};
+use serde::{Deserialize, Serialize};
 use std::hash::Hash;
 use wyrand::WyRand;
 
@@ -9,7 +10,7 @@ const MAX_SCORE: f64 = 3000.0;
 const MAX_HANDS: f64 = 10.0;
 const MAX_DISCARDS: f64 = 10.0;
 
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+#[derive(Debug, Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BalatroState {
     pub target_score: u16,
     pub score: u16,
@@ -46,7 +47,7 @@ impl BalatroState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BalatroMove {
     Play(CardSet),
     Discard(CardSet),

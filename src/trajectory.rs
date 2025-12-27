@@ -12,6 +12,7 @@
 //! ```
 
 use crate::game::{BalatroMove, BalatroState};
+use serde::{Deserialize, Serialize};
 
 /// A single step in a game trajectory.
 ///
@@ -20,7 +21,7 @@ use crate::game::{BalatroMove, BalatroState};
 /// - All legal actions available
 /// - The action that was chosen
 /// - Value estimate and log probability from the policy (for PPO)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameStep {
     /// The game state at this decision point
     pub state: BalatroState,
@@ -44,7 +45,7 @@ impl GameStep {
 /// A complete game trajectory from start to terminal state.
 ///
 /// Represents one full game episode with all decision points.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameTrajectory {
     /// All steps in the trajectory (in chronological order)
     pub steps: Vec<GameStep>,

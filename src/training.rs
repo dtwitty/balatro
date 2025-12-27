@@ -157,51 +157,28 @@ pub fn train_ppo<B: AutodiffBackend>(
 
             // Forward policy for all state-action pairs
             let all_scores = model.forward_policy(expanded_states_tensor, actions_tensor);
-            let all_scores_flat = all_scores.flatten::<1>(0, 1); // [total_actions]
+            let all_scores_flat = all_scores.flatten::<1>(0, 1);
+            let all_scores_cpu: Vec<f32> = all_scores_flat.to_data().to_vec().unwrap();
 
-            // Build GPU-native padded softmax using scatter matrix
-            // scatter_matrix[padded_idx, flat_idx] = 1.0 maps flat scores to padded positions
+            // Pad scores on CPU (avoids MPS tensor size limits), then transfer to GPU for softmax
             let max_actions = *action_counts.iter().max().unwrap_or(&1);
-            let total_actions = all_actions.len();
-            let padded_size = batch_size * max_actions;
-
-            // Build scatter matrix and chosen indices on CPU, transfer once
-            let mut scatter_data = vec![0.0f32; padded_size * total_actions];
+            let mut padded_scores = vec![f32::NEG_INFINITY; batch_size * max_actions];
             let mut chosen_flat_indices = Vec::with_capacity(batch_size);
+
             let mut offset = 0;
             for (i, &num_actions) in action_counts.iter().enumerate() {
                 let chosen_idx = batch_steps[i].action_index;
                 chosen_flat_indices.push((i * max_actions + chosen_idx) as i32);
 
                 for j in 0..num_actions {
-                    let padded_idx = i * max_actions + j;
-                    scatter_data[padded_idx * total_actions + offset + j] = 1.0;
+                    padded_scores[i * max_actions + j] = all_scores_cpu[offset + j];
                 }
                 offset += num_actions;
             }
 
-            // GPU scatter: [padded_size, total_actions] @ [total_actions, 1] = [padded_size, 1]
-            let scatter_matrix = Tensor::<B, 1>::from_floats(scatter_data.as_slice(), device)
-                .reshape([padded_size, total_actions]);
-            let scores_col = all_scores_flat.clone().reshape([total_actions, 1]);
-            let padded_scores_col = scatter_matrix.matmul(scores_col); // [padded_size, 1]
-
-            // Create mask for valid positions (1.0 for valid, 0.0 for padding)
-            let mut mask_data = vec![0.0f32; padded_size];
-            for (i, &num_actions) in action_counts.iter().enumerate() {
-                for j in 0..num_actions {
-                    mask_data[i * max_actions + j] = 1.0;
-                }
-            }
-            let mask = Tensor::<B, 1>::from_floats(mask_data.as_slice(), device)
+            // Vectorized log-softmax on GPU
+            let scores_2d = Tensor::<B, 1>::from_floats(padded_scores.as_slice(), device)
                 .reshape([batch_size, max_actions]);
-
-            // Apply mask: set padding positions to -inf for softmax
-            let scores_2d = padded_scores_col.reshape([batch_size, max_actions]);
-            let neg_inf = Tensor::<B, 2>::full([batch_size, max_actions], f32::NEG_INFINITY, device);
-            let scores_2d = scores_2d * mask.clone() + neg_inf * (mask.clone().neg() + 1.0);
-
-            // Vectorized log-softmax (all on GPU)
             let max_scores = scores_2d.clone().max_dim(1);
             let shifted = scores_2d - max_scores;
             let exp_scores = shifted.clone().exp();
@@ -209,7 +186,7 @@ pub fn train_ppo<B: AutodiffBackend>(
             let log_probs_2d = shifted - sum_exp.clone().log();
             let probs_2d = exp_scores / sum_exp;
 
-            // Gather chosen action log probs (GPU select)
+            // Gather chosen action log probs
             let chosen_tensor =
                 Tensor::<B, 1, Int>::from_ints(chosen_flat_indices.as_slice(), device);
             let log_probs_flat = log_probs_2d.clone().flatten::<1>(0, 1);
@@ -282,14 +259,6 @@ pub fn train_ppo<B: AutodiffBackend>(
             epoch_entropy += entropy_scalar;
             epoch_clip_frac += batch_clip_frac;
             num_batches += 1;
-
-            if batch_idx % 10 == 0 {
-                println!("    Batch {}: {:.1} MB", batch_idx, get_memory_mb());
-            }
-
-            // Detach model to prevent autodiff graph accumulation
-            let model_record = model.into_record();
-            model = model_config.init::<B>(device).load_record(model_record);
         }
 
         final_policy_loss = epoch_policy_loss / num_batches as f32;

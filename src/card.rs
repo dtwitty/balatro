@@ -1,7 +1,8 @@
+use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 use strum::{EnumIter, VariantArray};
 
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter, VariantArray)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter, VariantArray, Serialize, Deserialize)]
 pub enum Suit {
     Spades,
     Clubs,
@@ -9,7 +10,7 @@ pub enum Suit {
     Diamonds,
 }
 
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter, VariantArray)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter, VariantArray, Serialize, Deserialize)]
 pub enum Rank {
     Two,
     Three,
@@ -44,7 +45,7 @@ impl Rank {
     }
 }
 
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct Card {
     suit: Suit,
     rank: Rank,

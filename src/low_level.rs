@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 use crate::card::{Card, Rank, Suit};
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
 /// Represents a permutation of the four suits.
@@ -83,7 +84,7 @@ impl Card {
     }
 }
 
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CardSet(pub u64);
 
 impl CardSet {

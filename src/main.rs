@@ -63,8 +63,11 @@ struct Args {
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
 
-    #[arg(long, default_value_t = 1e-3, help = "Learning rate for optimizer")]
+    #[arg(long, default_value_t = 0.003, help = "Learning rate for optimizer")]
     learning_rate: f64,
+
+    #[arg(long, default_value_t = 0.5, help = "Max gradient norm for clipping (0 = disabled)")]
+    max_grad_norm: f64,
 
     #[arg(long, default_value_t = 4, help = "Number of training epochs per iteration")]
     epochs: usize,
@@ -264,6 +267,8 @@ fn main() {
             .arg(args.epochs.to_string())
             .arg("--batch-size")
             .arg(args.batch_size.to_string())
+            .arg("--max-grad-norm")
+            .arg(args.max_grad_norm.to_string())
             .arg("--augmentation")
             .arg(args.augmentation.to_string())
             .arg("--device")

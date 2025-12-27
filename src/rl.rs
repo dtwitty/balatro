@@ -283,20 +283,23 @@ pub struct PPOConfig {
     pub batch_size: usize,
     /// Weight decay for regularization
     pub weight_decay: f64,
+    /// Maximum gradient norm for clipping (0.0 = disabled)
+    pub max_grad_norm: f64,
 }
 
 impl Default for PPOConfig {
     fn default() -> Self {
         Self {
-            learning_rate: 1e-3,
+            learning_rate: 0.003, // Moderate LR for stable learning with larger embeddings
             gamma: 0.99,
             lambda: 0.95,
             value_coef: 0.5,
-            entropy_coef: 0.01,
+            entropy_coef: 0.0,    // Disabled while testing larger embeddings
             clip_epsilon: 0.2,
             epochs: 4,
             batch_size: 64,
             weight_decay: 1e-4,
+            max_grad_norm: 0.5,
         }
     }
 }

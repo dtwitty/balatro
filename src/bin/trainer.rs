@@ -38,7 +38,7 @@ struct Args {
     hidden_size: usize,
 
     /// Learning rate
-    #[arg(long, default_value_t = 1e-3)]
+    #[arg(long, default_value_t = 0.003)]
     learning_rate: f64,
 
     /// Number of training epochs
@@ -46,8 +46,12 @@ struct Args {
     epochs: usize,
 
     /// Batch size
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = 128)]
     batch_size: usize,
+
+    /// Maximum gradient norm for clipping (0 = disabled)
+    #[arg(long, default_value_t = 0.5)]
+    max_grad_norm: f64,
 
     /// Enable suit augmentation
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -121,6 +125,7 @@ fn main() {
         learning_rate: args.learning_rate,
         epochs: args.epochs,
         batch_size: args.batch_size,
+        max_grad_norm: args.max_grad_norm,
         ..PPOConfig::default()
     };
 
@@ -140,12 +145,14 @@ fn main() {
     );
 
     eprintln!(
-        "Training complete: Policy={:.4} | Value={:.4} | KL={:.6} | Entropy={:.3} | Clip={:.1}%",
+        "Training complete: Policy={:.4} | Value={:.4} | KL={:.6} | Entropy={:.3} | Clip={:.1}% | Ratio={:.4}±{:.4}",
         train_info.policy_loss,
         train_info.value_loss,
         train_info.kl_divergence,
         train_info.entropy,
-        train_info.clip_fraction * 100.0
+        train_info.clip_fraction * 100.0,
+        train_info.ratio_mean,
+        train_info.ratio_std
     );
 
     // Save model

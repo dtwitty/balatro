@@ -21,6 +21,8 @@ pub struct TrainingInfo {
     pub kl_divergence: f32,
     pub entropy: f32,
     pub clip_fraction: f32,
+    pub ratio_mean: f32,
+    pub ratio_std: f32,
 }
 
 /// A flattened step reference for batch processing
@@ -67,16 +69,22 @@ pub fn train_ppo<B: AutodiffBackend>(
     }
 
     // Normalize advantages
-    let mean: f32 = all_steps.iter().map(|s| s.advantage).sum::<f32>() / all_steps.len() as f32;
-    let variance: f32 = all_steps
+    let adv_mean: f32 = all_steps.iter().map(|s| s.advantage).sum::<f32>() / all_steps.len() as f32;
+    let adv_variance: f32 = all_steps
         .iter()
-        .map(|s| (s.advantage - mean).powi(2))
+        .map(|s| (s.advantage - adv_mean).powi(2))
         .sum::<f32>()
         / all_steps.len() as f32;
-    let std = (variance + 1e-8).sqrt();
+    let adv_std = (adv_variance + 1e-8).sqrt();
+
+    // Log advantage stats before normalization
+    let adv_min = all_steps.iter().map(|s| s.advantage).fold(f32::INFINITY, f32::min);
+    let adv_max = all_steps.iter().map(|s| s.advantage).fold(f32::NEG_INFINITY, f32::max);
+    eprintln!("  [ADV] pre-norm: mean={:.3}, std={:.3}, min={:.3}, max={:.3}", 
+              adv_mean, adv_std, adv_min, adv_max);
 
     for step in &mut all_steps {
-        step.advantage = (step.advantage - mean) / std;
+        step.advantage = (step.advantage - adv_mean) / adv_std;
     }
 
     let total_samples = all_steps.len();
@@ -87,6 +95,8 @@ pub fn train_ppo<B: AutodiffBackend>(
     let mut final_kl_divergence = 0.0f32;
     let mut final_entropy = 0.0f32;
     let mut final_clip_fraction = 0.0f32;
+    let mut final_ratio_mean = 0.0f32;
+    let mut final_ratio_std = 0.0f32;
 
     let mut indices: Vec<usize> = (0..total_samples).collect();
     let mut rng = rand::rngs::StdRng::seed_from_u64(42);
@@ -99,6 +109,8 @@ pub fn train_ppo<B: AutodiffBackend>(
         let mut epoch_kl_div = 0.0f32;
         let mut epoch_entropy = 0.0f32;
         let mut epoch_clip_frac = 0.0f32;
+        let mut epoch_ratio_mean = 0.0f32;
+        let mut epoch_ratio_var = 0.0f32;
         let mut num_batches = 0;
 
         let total_batches = (total_samples + config.batch_size - 1) / config.batch_size;
@@ -222,6 +234,11 @@ pub fn train_ppo<B: AutodiffBackend>(
             // KL divergence (first-order approx)
             let batch_kl = -log_ratio.mean();
 
+            // Ratio statistics for diagnostics
+            let ratio_mean_scalar = ratio.clone().mean().into_scalar().elem::<f32>();
+            let ratio_centered = ratio.clone() - ratio_mean_scalar;
+            let ratio_var_scalar = (ratio_centered.clone() * ratio_centered).mean().into_scalar().elem::<f32>();
+
             // Clip fraction tracking (GPU-native)
             let clip_low = 1.0 - config.clip_epsilon as f32;
             let clip_high = 1.0 + config.clip_epsilon as f32;
@@ -258,6 +275,8 @@ pub fn train_ppo<B: AutodiffBackend>(
             epoch_kl_div += kl_scalar;
             epoch_entropy += entropy_scalar;
             epoch_clip_frac += batch_clip_frac;
+            epoch_ratio_mean += ratio_mean_scalar;
+            epoch_ratio_var += ratio_var_scalar;
             num_batches += 1;
         }
 
@@ -266,8 +285,13 @@ pub fn train_ppo<B: AutodiffBackend>(
         final_kl_divergence = epoch_kl_div / num_batches as f32;
         final_entropy = epoch_entropy / num_batches as f32;
         final_clip_fraction = epoch_clip_frac / num_batches as f32;
+        final_ratio_mean = epoch_ratio_mean / num_batches as f32;
+        final_ratio_std = (epoch_ratio_var / num_batches as f32).sqrt();
 
-        println!(" done");
+        eprintln!("    Policy={:.4} Value={:.4} KL={:.6} Ent={:.3} Clip={:.1}% Ratio={:.4}±{:.4}",
+                  final_policy_loss, final_value_loss, final_kl_divergence, 
+                  final_entropy, final_clip_fraction * 100.0,
+                  final_ratio_mean, final_ratio_std);
     }
 
     (
@@ -278,6 +302,8 @@ pub fn train_ppo<B: AutodiffBackend>(
             kl_divergence: final_kl_divergence,
             entropy: final_entropy,
             clip_fraction: final_clip_fraction,
+            ratio_mean: final_ratio_mean,
+            ratio_std: final_ratio_std,
         },
     )
 }

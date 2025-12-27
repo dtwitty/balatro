@@ -8,12 +8,12 @@ use burn::nn::{Embedding, EmbeddingConfig};
 use burn::prelude::*;
 
 /// Dimension of card embeddings
-pub const CARD_EMBED_DIM: usize = 4;
+pub const CARD_EMBED_DIM: usize = 16;
 
 /// Configuration for the card embedding layer
 #[derive(Config, Debug)]
 pub struct CardEmbeddingConfig {
-    #[config(default = "4")]
+    #[config(default = "16")]
     pub embed_dim: usize,
 }
 

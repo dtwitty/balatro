@@ -1,6 +1,6 @@
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::rl;
-use crate::encoding_fast;
+use crate::encoding;
 use burn::prelude::*;
 use rand::RngCore;
 use wyrand::WyRand;
@@ -47,15 +47,15 @@ pub fn collect_trajectory<B: Backend>(
         let num_actions = legal_moves.len();
         
         // FAST PATH: Encode state and actions as tensors (no Vec conversions)
-        let state_tensor = encoding_fast::encode_state_tensor(&state, &model.card_encoder, device);
-        let actions_tensor = encoding_fast::encode_actions_tensor(&legal_moves, &model.card_encoder, device);
+        let state_tensor = encoding::encode_state_tensor(&state, &model.card_encoder, device);
+        let actions_tensor = encoding::encode_actions_tensor(&legal_moves, &model.card_encoder, device);
         
         // Get value estimate for current state
         let value = model.forward_value(state_tensor.clone());
         let value_estimate = value.into_scalar().elem::<f32>();
         
         // Batch policy forward pass (replicate state for all actions)
-        let states_batch = encoding_fast::replicate_state_for_batch(state_tensor.clone(), num_actions);
+        let states_batch = encoding::replicate_state_for_batch(state_tensor.clone(), num_actions);
         let scores = model.forward_policy(states_batch, actions_tensor.clone());
         let scores_flat = scores.flatten::<1>(0, 1);
         

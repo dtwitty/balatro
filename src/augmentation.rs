@@ -152,7 +152,7 @@ fn encode_trajectories_batch_inner<B: Backend>(
     }
     
     // Batch encode all states at once
-    let all_states_tensor = crate::encoding_fast::encode_states_batch(
+    let all_states_tensor = crate::encoding::encode_states_batch(
         &all_states,
         card_encoder,
         device,
@@ -160,7 +160,7 @@ fn encode_trajectories_batch_inner<B: Backend>(
     let all_states_data = all_states_tensor.to_data().to_vec::<f32>().unwrap();
     
     // Batch encode all chosen actions at once
-    let all_chosen_actions_tensor = crate::encoding_fast::encode_actions_tensor(
+    let all_chosen_actions_tensor = crate::encoding::encode_actions_tensor(
         &all_chosen_actions,
         card_encoder,
         device,
@@ -179,12 +179,12 @@ fn encode_trajectories_batch_inner<B: Backend>(
     let all_legal_actions_data = if all_legal_actions_flat.len() > 5000 {
         let mut result = Vec::new();
         for sub_chunk in all_legal_actions_flat.chunks(5000) {
-            let tensor = crate::encoding_fast::encode_actions_tensor(sub_chunk, card_encoder, device);
+            let tensor = crate::encoding::encode_actions_tensor(sub_chunk, card_encoder, device);
             result.extend(tensor.to_data().to_vec::<f32>().unwrap());
         }
         result
     } else {
-        let tensor = crate::encoding_fast::encode_actions_tensor(&all_legal_actions_flat, card_encoder, device);
+        let tensor = crate::encoding::encode_actions_tensor(&all_legal_actions_flat, card_encoder, device);
         tensor.to_data().to_vec::<f32>().unwrap()
     };
     

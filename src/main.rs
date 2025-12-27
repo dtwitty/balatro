@@ -25,7 +25,6 @@ mod collection;
 mod curriculum;
 mod embedding;
 mod encoding;
-mod encoding_fast;
 mod game;
 pub mod hand_lut;
 mod low_level;

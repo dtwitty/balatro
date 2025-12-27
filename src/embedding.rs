@@ -75,14 +75,19 @@ impl<B: Backend> CardEncoder<B> {
         embedding_sum.unwrap()
     }
     
-    /// Encode a batch of card sets efficiently with a single embedding lookup
+    /// Encode a batch of card sets efficiently using bitmap matrix multiplication
+    /// 
+    /// Instead of iterating through cards and summing embeddings, we:
+    /// 1. Convert each CardSet bitmap to a [52] binary vector
+    /// 2. Stack into [batch_size, 52] tensor
+    /// 3. Single matmul: [batch_size, 52] @ [52, embed_dim] = [batch_size, embed_dim]
     /// 
     /// # Arguments
     /// * `card_sets` - Vector of CardSets to encode
     /// * `device` - The device to use for computation
     /// 
     /// # Returns
-    /// Tensor of shape [batch_size, set_encoding_dim]
+    /// Tensor of shape [batch_size, embed_dim]
     pub fn encode_cardset_batch(&self, card_sets: &[CardSet], device: &B::Device) -> Tensor<B, 2> {
         let batch_size = card_sets.len();
         let embed_dim = self.card_embedding.weight.shape().dims[1];
@@ -91,48 +96,23 @@ impl<B: Backend> CardEncoder<B> {
             return Tensor::zeros([0, embed_dim], device);
         }
         
-        // Collect ALL card indices and track which set they belong to
-        let mut all_card_indices = Vec::new();
-        let mut set_boundaries = vec![0]; // Start of each set in the flat array
-        
-        for card_set in card_sets {
-            for card in card_set.iter() {
-                all_card_indices.push(crate::low_level::card_to_index(card) as i32);
+        // Convert bitmaps directly to [batch_size, 52] binary tensor
+        let mut bitmap_data = vec![0.0f32; batch_size * 52];
+        for (i, card_set) in card_sets.iter().enumerate() {
+            let mut bits = card_set.0;
+            while bits != 0 {
+                let bit_pos = bits.trailing_zeros() as usize;
+                bitmap_data[i * 52 + bit_pos] = 1.0;
+                bits &= bits - 1;
             }
-            set_boundaries.push(all_card_indices.len());
         }
         
-        // Single embedding lookup for ALL cards at once
-        let result_tensor = if !all_card_indices.is_empty() {
-            let total_cards = all_card_indices.len();
-            let indices_tensor = Tensor::<B, 1, Int>::from_ints(all_card_indices.as_slice(), device);
-            let all_embeddings = self.card_embedding.forward(indices_tensor.unsqueeze()); // [1, total_cards, embed_dim]
-            let all_embeddings = all_embeddings.reshape([total_cards, embed_dim]); // [total_cards, embed_dim]
-            
-            // Extract to CPU once, then sum on CPU (avoids O(n²) tensor clones)
-            let embeddings_data: Vec<f32> = all_embeddings.to_data().to_vec().unwrap();
-            
-            // Sum embeddings for each card set on CPU
-            let mut result_data = vec![0.0f32; batch_size * embed_dim];
-            for i in 0..batch_size {
-                let start = set_boundaries[i];
-                let end = set_boundaries[i + 1];
-                
-                for card_idx in start..end {
-                    for dim in 0..embed_dim {
-                        result_data[i * embed_dim + dim] += embeddings_data[card_idx * embed_dim + dim];
-                    }
-                }
-            }
-            
-            Tensor::<B, 1>::from_floats(result_data.as_slice(), device)
-                .reshape([batch_size, embed_dim])
-        } else {
-            // All sets are empty
-            Tensor::zeros([batch_size, embed_dim], device)
-        };
+        let bitmap_tensor = Tensor::<B, 1>::from_floats(bitmap_data.as_slice(), device)
+            .reshape([batch_size, 52]);
         
-        result_tensor
+        // Single matmul: [batch, 52] @ [52, embed_dim] = [batch, embed_dim]
+        // This computes sum of embeddings for each card in the set
+        bitmap_tensor.matmul(self.card_embedding.weight.val())
     }
 }
 

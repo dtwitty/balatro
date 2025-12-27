@@ -14,24 +14,13 @@
 use crate::game::BalatroState;
 use crate::low_level::CardSet;
 use crate::trajectory::GameTrajectory;
+use crate::util::get_memory_mb;
 use burn::module::AutodiffModule;
 use burn::optim::AdamConfig;
 use burn::prelude::*;
 use clap::Parser;
 use rand::RngCore;
-use sysinfo::{Pid, System};
 use wyrand::WyRand;
-
-fn get_memory_mb() -> f64 {
-    let mut sys = System::new();
-    let pid = Pid::from_u32(std::process::id());
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-    if let Some(process) = sys.process(pid) {
-        process.memory() as f64 / 1024.0 / 1024.0
-    } else {
-        0.0
-    }
-}
 
 mod augmentation;
 mod card;
@@ -45,6 +34,7 @@ mod played_hand;
 mod rl;
 mod trajectory;
 mod training;
+mod util;
 
 #[derive(Parser, Debug, Clone)]
 #[command(name = "balatro")]

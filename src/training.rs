@@ -6,24 +6,13 @@
 
 use crate::rl;
 use crate::trajectory::GameTrajectory;
+use crate::util::get_memory_mb;
 use burn::optim::{GradientsParams, Optimizer};
 use burn::prelude::*;
 use burn::tensor::backend::AutodiffBackend;
 use burn::tensor::Tensor;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
-use sysinfo::{Pid, System};
-
-fn get_memory_mb() -> f64 {
-    let mut sys = System::new();
-    let pid = Pid::from_u32(std::process::id());
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-    if let Some(process) = sys.process(pid) {
-        process.memory() as f64 / 1024.0 / 1024.0
-    } else {
-        0.0
-    }
-}
 
 /// Training information returned after PPO update
 pub struct TrainingInfo {
@@ -132,15 +121,13 @@ pub fn train_ppo<B: AutodiffBackend>(
             let batch_states: Vec<&crate::game::BalatroState> =
                 batch_steps.iter().map(|s| s.state).collect();
 
-            // Encode states using model (GPU embedding lookup)
+            // Encode states ONCE using model (GPU embedding lookup)
             let state_tensor = model.encode_states(&batch_states, device);
 
             // Get value predictions
             let batch_values = model.forward_value(state_tensor.clone()).flatten::<1>(0, 1);
 
-            // For policy: we need to score all legal actions for each state
-            // Build flattened state-action pairs
-            let mut all_states_expanded: Vec<&crate::game::BalatroState> = Vec::new();
+            // For policy: collect action counts and all actions
             let mut all_actions: Vec<crate::game::BalatroMove> = Vec::new();
             let mut action_counts: Vec<usize> = Vec::new();
             let mut chosen_indices_in_flat: Vec<usize> = Vec::new();
@@ -152,14 +139,23 @@ pub fn train_ppo<B: AutodiffBackend>(
                 chosen_indices_in_flat.push(flat_idx + step.action_index);
 
                 for action in step.legal_moves {
-                    all_states_expanded.push(step.state);
                     all_actions.push(*action);
                 }
                 flat_idx += num_actions;
             }
 
-            // Encode expanded states and actions
-            let expanded_states_tensor = model.encode_states(&all_states_expanded, device);
+            // Replicate encoded states for each action (avoids re-encoding!)
+            let state_data: Vec<f32> = state_tensor.to_data().to_vec().unwrap();
+            let mut expanded_state_data = Vec::with_capacity(all_actions.len() * rl::STATE_SIZE);
+            for (i, &num_actions) in action_counts.iter().enumerate() {
+                let state_start = i * rl::STATE_SIZE;
+                let state_slice = &state_data[state_start..state_start + rl::STATE_SIZE];
+                for _ in 0..num_actions {
+                    expanded_state_data.extend_from_slice(state_slice);
+                }
+            }
+            let expanded_states_tensor = Tensor::<B, 1>::from_floats(expanded_state_data.as_slice(), device)
+                .reshape([all_actions.len(), rl::STATE_SIZE]);
             let actions_tensor = model.encode_actions(&all_actions, device);
 
             // Forward policy for all state-action pairs

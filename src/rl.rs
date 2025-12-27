@@ -134,10 +134,7 @@ impl<B: Backend> Model<B> {
         // Collect scalars
         let mut scalars = Vec::with_capacity(batch_size * NUM_SCALARS);
         for state in states {
-            let encoded = state.encode_scalars();
-            scalars.push(encoded[0] as f32);
-            scalars.push(encoded[1] as f32);
-            scalars.push(encoded[2] as f32);
+            scalars.extend_from_slice(&state.encode_scalars());
         }
         let scalars_tensor = Tensor::<B, 1>::from_floats(scalars.as_slice(), device)
             .reshape([batch_size, NUM_SCALARS]);
@@ -280,9 +277,6 @@ pub struct PPOConfig {
     pub entropy_coef: f64,
     /// PPO clipping epsilon
     pub clip_epsilon: f64,
-    /// Maximum gradient norm (for clipping)
-    #[allow(dead_code)]
-    pub max_grad_norm: f64,
     /// Number of training epochs per iteration
     pub epochs: usize,
     /// Mini-batch size for training
@@ -300,7 +294,6 @@ impl Default for PPOConfig {
             value_coef: 0.5,
             entropy_coef: 0.01,
             clip_epsilon: 0.2,
-            max_grad_norm: 0.5,
             epochs: 4,
             batch_size: 64,
             weight_decay: 1e-4,

@@ -3,41 +3,24 @@
 //! This module defines trajectories using game concepts (BalatroState, BalatroMove)
 //! rather than neural network encodings. This separation allows:
 //! - Clear semantics: trajectories represent game histories, not tensor data
-//! - Efficient augmentation: suit permutations work on game objects directly
 //! - Late encoding: convert to tensors only when needed for training
-//!
-//! # Architecture
-//! ```text
-//! Game Play → GameTrajectory → (augmentation) → EncodedTrajectory → Training
-//! ```
-
-#![allow(dead_code)]
 
 use crate::game::{BalatroMove, BalatroState};
 use serde::{Deserialize, Serialize};
 
-/// A single step in a game trajectory.
+/// A single step in a trajectory.
 ///
-/// Contains all information needed to reconstruct the decision point:
-/// - The game state when the decision was made
-/// - All legal actions available
-/// - The action that was chosen
-/// - Value estimate and log probability from the policy (for PPO)
+/// Only stores state and chosen action index - CEM learns from elite filtering
+/// so no value estimates or log probabilities are needed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GameStep {
+pub struct CEMStep {
     /// The game state at this decision point
     pub state: BalatroState,
-    /// Index of the chosen action in the legal moves (computed from state)
+    /// Index of the chosen action in the legal moves
     pub action_index: usize,
-    /// Value estimate from the critic network
-    pub value_estimate: f32,
-    /// Log probability of the chosen action under the policy
-    pub log_prob: f32,
-    /// Shaping reward for this step (e.g., discard improvement bonus)
-    pub step_reward: f32,
 }
 
-impl GameStep {
+impl CEMStep {
     /// Get the legal moves for this step (computed from state)
     pub fn legal_moves(&self) -> Vec<BalatroMove> {
         self.state.legal_moves().collect()
@@ -49,34 +32,41 @@ impl GameStep {
     }
 }
 
-/// A complete game trajectory from start to terminal state.
+/// A complete game trajectory for CEM training.
 ///
-/// Represents one full game episode with all decision points.
+/// Includes metadata needed for elite selection: hands/discards remaining,
+/// and the seed used for deck shuffling (to normalize luck across trajectories).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GameTrajectory {
+pub struct CEMTrajectory {
     /// All steps in the trajectory (in chronological order)
-    pub steps: Vec<GameStep>,
+    pub steps: Vec<CEMStep>,
     /// The target score for this game
     pub target_score: u16,
     /// The final score achieved
     pub final_score: u16,
-    /// Terminal reward received at end of game
-    pub terminal_reward: f32,
+    /// Number of hands remaining at game end
+    pub hands_left: u8,
+    /// Number of discards remaining at game end
+    pub discards_left: u8,
+    /// The random seed used for this game's deck shuffle
+    pub seed: u64,
 }
 
-impl GameTrajectory {
-    /// Create a new empty trajectory
-    pub fn new(target_score: u16) -> Self {
+impl CEMTrajectory {
+    /// Create a new empty CEM trajectory
+    pub fn new(target_score: u16, seed: u64) -> Self {
         Self {
             steps: Vec::new(),
             target_score,
             final_score: 0,
-            terminal_reward: 0.0,
+            hands_left: 0,
+            discards_left: 0,
+            seed,
         }
     }
 
     /// Add a step to the trajectory
-    pub fn add_step(&mut self, step: GameStep) {
+    pub fn add_step(&mut self, step: CEMStep) {
         self.steps.push(step);
     }
 
@@ -94,51 +84,13 @@ impl GameTrajectory {
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty()
     }
-}
 
-/// Create a hindsight trajectory by pretending the goal was the achieved score.
-///
-/// This implements Hindsight Experience Replay (HER) - treating failed games
-/// as successful games for a lower target. This provides positive learning
-/// signal from failures.
-///
-/// Returns `None` if:
-/// - The trajectory was already a win (no need for hindsight)
-/// - The final score was 0 (no useful learning signal)
-pub fn create_hindsight_trajectory(trajectory: &GameTrajectory) -> Option<GameTrajectory> {
-    // Only create hindsight for failures
-    if trajectory.is_win() {
-        return None;
+    /// Finalize trajectory with end-game state
+    pub fn finalize(&mut self, final_score: u16, hands_left: u8, discards_left: u8) {
+        self.final_score = final_score;
+        self.hands_left = hands_left;
+        self.discards_left = discards_left;
     }
-
-    // Don't create hindsight if we scored 0
-    if trajectory.final_score == 0 {
-        return None;
-    }
-
-    // Clone and adjust target to match achieved score
-    let mut hindsight = trajectory.clone();
-    hindsight.target_score = trajectory.final_score;
-
-    // Update states to reflect new target
-    for step in &mut hindsight.steps {
-        let mut adjusted_state = step.state.clone();
-        adjusted_state.target_score = trajectory.final_score;
-        step.state = adjusted_state;
-    }
-
-    // Recompute terminal reward as if we won
-    // Resource efficiency bonus for leftover hands/discards
-    let resource_efficiency = if let Some(last_step) = hindsight.steps.last() {
-        let hands_left = last_step.state.hands_left as f32;
-        let discards_left = last_step.state.discards_left as f32;
-        (hands_left + discards_left) / 13.0 // MAX_HANDS + MAX_DISCARDS
-    } else {
-        0.0
-    };
-    hindsight.terminal_reward = 1.0 + resource_efficiency * 0.5;
-
-    Some(hindsight)
 }
 
 #[cfg(test)]
@@ -162,55 +114,29 @@ mod tests {
         }
     }
 
-    fn create_test_trajectory(
-        scores: &[u16],
-        target: u16,
-        final_score: u16,
-        terminal_reward: f32,
-    ) -> GameTrajectory {
-        let mut traj = GameTrajectory::new(target);
-        for &score in scores {
-            let state = create_test_state(score, target, 4, 3);
-            let action = BalatroMove::Play(CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace)));
-            traj.add_step(GameStep {
-                state,
-                action_index: 0,
-                value_estimate: 0.5,
-                log_prob: -1.0,
-                step_reward: 0.0,
-            });
-        }
-        traj.final_score = final_score;
-        traj.terminal_reward = terminal_reward;
-        traj
-    }
-
     #[test]
     fn test_trajectory_new() {
-        let traj = GameTrajectory::new(300);
+        let traj = CEMTrajectory::new(300, 42);
         assert_eq!(traj.target_score, 300);
+        assert_eq!(traj.seed, 42);
         assert_eq!(traj.final_score, 0);
         assert!(traj.is_empty());
     }
 
     #[test]
-    fn test_trajectory_add_step() {
-        let mut traj = GameTrajectory::new(300);
+    fn test_cem_trajectory_add_step() {
+        let mut traj = CEMTrajectory::new(300, 42);
         let state = create_test_state(100, 300, 4, 3);
-        let action = BalatroMove::Play(CardSet::empty());
-        traj.add_step(GameStep {
+        traj.add_step(CEMStep {
             state,
             action_index: 0,
-            value_estimate: 0.5,
-            log_prob: -1.0,
-            step_reward: 0.0,
         });
         assert_eq!(traj.len(), 1);
     }
 
     #[test]
-    fn test_trajectory_is_win() {
-        let mut traj = GameTrajectory::new(300);
+    fn test_cem_trajectory_is_win() {
+        let mut traj = CEMTrajectory::new(300, 42);
         traj.final_score = 350;
         assert!(traj.is_win());
 
@@ -219,149 +145,48 @@ mod tests {
     }
 
     #[test]
-    fn test_trajectory_exact_win() {
-        let mut traj = GameTrajectory::new(300);
-        traj.final_score = 300;
+    fn test_cem_trajectory_finalize() {
+        let mut traj = CEMTrajectory::new(300, 42);
+        let state = create_test_state(100, 300, 4, 3);
+        traj.add_step(CEMStep { state, action_index: 0 });
+        
+        traj.finalize(350, 2, 1);
+        
+        assert_eq!(traj.final_score, 350);
+        assert_eq!(traj.hands_left, 2);
+        assert_eq!(traj.discards_left, 1);
         assert!(traj.is_win());
     }
 
     #[test]
-    fn test_chosen_action() {
+    fn test_cem_step_chosen_action() {
         let state = create_test_state(100, 300, 4, 3);
         let legal_moves: Vec<_> = state.legal_moves().collect();
-        let step = GameStep {
+        let step = CEMStep {
             state,
             action_index: 1,
-            value_estimate: 0.5,
-            log_prob: -1.0,
-            step_reward: 0.0,
         };
         assert_eq!(step.chosen_action(), legal_moves[1]);
     }
 
     #[test]
-    fn test_chosen_action_first() {
+    fn test_cem_trajectory_serialization() {
+        let mut traj = CEMTrajectory::new(300, 12345);
         let state = create_test_state(100, 300, 4, 3);
-        let legal_moves: Vec<_> = state.legal_moves().collect();
-        let step = GameStep {
-            state,
-            action_index: 0,
-            value_estimate: 0.5,
-            log_prob: -1.0,
-            step_reward: 0.0,
-        };
-        assert_eq!(step.chosen_action(), legal_moves[0]);
-    }
+        traj.add_step(CEMStep { state, action_index: 0 });
+        traj.finalize(350, 2, 1);
 
-    #[test]
-    fn test_hindsight_winning_trajectory_returns_none() {
-        let traj = create_test_trajectory(&[100, 200, 300], 300, 300, 1.0);
-        assert!(create_hindsight_trajectory(&traj).is_none());
-    }
-
-    #[test]
-    fn test_hindsight_zero_score_returns_none() {
-        let traj = create_test_trajectory(&[0], 300, 0, 0.0);
-        assert!(create_hindsight_trajectory(&traj).is_none());
-    }
-
-    #[test]
-    fn test_hindsight_adjusts_target() {
-        let traj = create_test_trajectory(&[50, 100, 150], 300, 150, 0.3);
-        let hindsight = create_hindsight_trajectory(&traj).unwrap();
-
-        assert_eq!(hindsight.target_score, 150);
-        assert_eq!(hindsight.final_score, 150);
-
-        // All states should have updated target
-        for step in &hindsight.steps {
-            assert_eq!(step.state.target_score, 150);
-        }
-    }
-
-    #[test]
-    fn test_hindsight_positive_reward() {
-        let traj = create_test_trajectory(&[50, 100, 150], 300, 150, 0.3);
-        let hindsight = create_hindsight_trajectory(&traj).unwrap();
-
-        // Hindsight reward should be positive (we "won" at 150)
-        assert!(hindsight.terminal_reward >= 1.0);
-    }
-
-    #[test]
-    fn test_hindsight_preserves_step_count() {
-        let traj = create_test_trajectory(&[50, 100, 150, 200], 500, 200, 0.3);
-        let hindsight = create_hindsight_trajectory(&traj).unwrap();
-
-        assert_eq!(hindsight.steps.len(), traj.steps.len());
-    }
-
-    #[test]
-    fn test_hindsight_preserves_action_indices() {
-        let state = create_test_state(100, 300, 4, 3);
-        let action1 = BalatroMove::Play(CardSet::empty());
-        let action2 = BalatroMove::Discard(CardSet::empty());
-
-        let mut traj = GameTrajectory::new(300);
-        traj.add_step(GameStep {
-            state: state.clone(),
-            action_index: 1, // Chose discard
-            value_estimate: 0.5,
-            log_prob: -1.0,
-            step_reward: 0.0,
-        });
-        traj.final_score = 150;
-        traj.terminal_reward = 0.3;
-
-        let hindsight = create_hindsight_trajectory(&traj).unwrap();
-        assert_eq!(hindsight.steps[0].action_index, 1);
-    }
-
-    #[test]
-    fn test_trajectory_multiple_steps() {
-        let mut traj = GameTrajectory::new(300);
+        // Serialize
+        let serialized = bincode::serialize(&traj).expect("Failed to serialize");
         
-        for i in 0..5 {
-            let state = create_test_state(i * 50, 300, 4 - (i as u8 / 2), 3);
-            let action = BalatroMove::Play(CardSet::empty());
-            traj.add_step(GameStep {
-                state,
-                action_index: 0,
-                value_estimate: 0.5 + i as f32 * 0.1,
-                log_prob: -1.0 - i as f32 * 0.1,
-                step_reward: 0.0,
-            });
-        }
+        // Deserialize
+        let restored: CEMTrajectory = bincode::deserialize(&serialized).expect("Failed to deserialize");
         
-        assert_eq!(traj.len(), 5);
-        assert!(!traj.is_empty());
-        
-        // Check value estimates are preserved
-        assert!((traj.steps[0].value_estimate - 0.5).abs() < 1e-6);
-        assert!((traj.steps[4].value_estimate - 0.9).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_hindsight_with_resources_remaining() {
-        // Create trajectory with resources remaining (hands_left, discards_left)
-        let mut traj = GameTrajectory::new(300);
-        let state = create_test_state(100, 300, 2, 1); // 2 hands, 1 discard left
-        let action = BalatroMove::Play(CardSet::empty());
-        traj.add_step(GameStep {
-            state,
-            action_index: 0,
-            value_estimate: 0.5,
-            log_prob: -1.0,
-            step_reward: 0.0,
-        });
-        traj.final_score = 100;
-        traj.terminal_reward = 0.3;
-
-        let hindsight = create_hindsight_trajectory(&traj).unwrap();
-        
-        // With 2 hands + 1 discard = 3 resources, efficiency = 3/13 ≈ 0.23
-        // Reward = 1.0 + 0.23 * 0.5 ≈ 1.115
-        assert!(hindsight.terminal_reward > 1.0);
-        assert!(hindsight.terminal_reward < 1.5);
+        assert_eq!(restored.target_score, traj.target_score);
+        assert_eq!(restored.final_score, traj.final_score);
+        assert_eq!(restored.seed, traj.seed);
+        assert_eq!(restored.hands_left, traj.hands_left);
+        assert_eq!(restored.discards_left, traj.discards_left);
+        assert_eq!(restored.len(), traj.len());
     }
 }

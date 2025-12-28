@@ -27,20 +27,25 @@ use serde::{Deserialize, Serialize};
 pub struct GameStep {
     /// The game state at this decision point
     pub state: BalatroState,
-    /// All legal moves available at this state
-    pub legal_moves: Vec<BalatroMove>,
-    /// Index of the chosen action in `legal_moves`
+    /// Index of the chosen action in the legal moves (computed from state)
     pub action_index: usize,
     /// Value estimate from the critic network
     pub value_estimate: f32,
     /// Log probability of the chosen action under the policy
     pub log_prob: f32,
+    /// Shaping reward for this step (e.g., discard improvement bonus)
+    pub step_reward: f32,
 }
 
 impl GameStep {
+    /// Get the legal moves for this step (computed from state)
+    pub fn legal_moves(&self) -> Vec<BalatroMove> {
+        self.state.legal_moves().collect()
+    }
+
     /// Get the chosen action
     pub fn chosen_action(&self) -> BalatroMove {
-        self.legal_moves[self.action_index]
+        self.state.legal_moves().nth(self.action_index).unwrap()
     }
 }
 
@@ -169,10 +174,10 @@ mod tests {
             let action = BalatroMove::Play(CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace)));
             traj.add_step(GameStep {
                 state,
-                legal_moves: vec![action],
                 action_index: 0,
                 value_estimate: 0.5,
                 log_prob: -1.0,
+                step_reward: 0.0,
             });
         }
         traj.final_score = final_score;
@@ -195,10 +200,10 @@ mod tests {
         let action = BalatroMove::Play(CardSet::empty());
         traj.add_step(GameStep {
             state,
-            legal_moves: vec![action],
             action_index: 0,
             value_estimate: 0.5,
             log_prob: -1.0,
+            step_reward: 0.0,
         });
         assert_eq!(traj.len(), 1);
     }
@@ -223,31 +228,29 @@ mod tests {
     #[test]
     fn test_chosen_action() {
         let state = create_test_state(100, 300, 4, 3);
-        let action1 = BalatroMove::Play(CardSet::empty());
-        let action2 = BalatroMove::Discard(CardSet::empty());
+        let legal_moves: Vec<_> = state.legal_moves().collect();
         let step = GameStep {
             state,
-            legal_moves: vec![action1, action2],
             action_index: 1,
             value_estimate: 0.5,
             log_prob: -1.0,
+            step_reward: 0.0,
         };
-        assert_eq!(step.chosen_action(), action2);
+        assert_eq!(step.chosen_action(), legal_moves[1]);
     }
 
     #[test]
     fn test_chosen_action_first() {
         let state = create_test_state(100, 300, 4, 3);
-        let action1 = BalatroMove::Play(CardSet::empty());
-        let action2 = BalatroMove::Discard(CardSet::empty());
+        let legal_moves: Vec<_> = state.legal_moves().collect();
         let step = GameStep {
             state,
-            legal_moves: vec![action1, action2],
             action_index: 0,
             value_estimate: 0.5,
             log_prob: -1.0,
+            step_reward: 0.0,
         };
-        assert_eq!(step.chosen_action(), action1);
+        assert_eq!(step.chosen_action(), legal_moves[0]);
     }
 
     #[test]
@@ -302,10 +305,10 @@ mod tests {
         let mut traj = GameTrajectory::new(300);
         traj.add_step(GameStep {
             state: state.clone(),
-            legal_moves: vec![action1, action2],
             action_index: 1, // Chose discard
             value_estimate: 0.5,
             log_prob: -1.0,
+            step_reward: 0.0,
         });
         traj.final_score = 150;
         traj.terminal_reward = 0.3;
@@ -323,10 +326,10 @@ mod tests {
             let action = BalatroMove::Play(CardSet::empty());
             traj.add_step(GameStep {
                 state,
-                legal_moves: vec![action],
                 action_index: 0,
                 value_estimate: 0.5 + i as f32 * 0.1,
                 log_prob: -1.0 - i as f32 * 0.1,
+                step_reward: 0.0,
             });
         }
         
@@ -346,10 +349,10 @@ mod tests {
         let action = BalatroMove::Play(CardSet::empty());
         traj.add_step(GameStep {
             state,
-            legal_moves: vec![action],
             action_index: 0,
             value_estimate: 0.5,
             log_prob: -1.0,
+            step_reward: 0.0,
         });
         traj.final_score = 100;
         traj.terminal_reward = 0.3;

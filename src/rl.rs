@@ -182,10 +182,11 @@ pub fn compute_gae(trajectory: &GameTrajectory, gamma: f32, lambda: f32) -> Vec<
     let mut gae = 0.0;
 
     for t in (0..n).rev() {
+        // Terminal reward at last step, plus any step-level shaping rewards
         let reward = if t == n - 1 {
-            trajectory.terminal_reward
+            trajectory.terminal_reward + trajectory.steps[t].step_reward
         } else {
-            0.0 // Only terminal rewards in this formulation
+            trajectory.steps[t].step_reward
         };
 
         let next_value = if t == n - 1 {
@@ -250,12 +251,12 @@ pub struct PPOConfig {
 impl Default for PPOConfig {
     fn default() -> Self {
         Self {
-            learning_rate: 0.0001, // Low LR for stable learning
+            learning_rate: 0.0003, // Higher LR for faster learning
             gamma: 0.99,
             lambda: 0.95,
             value_coef: 0.5,
-            entropy_coef: 0.02,   // Entropy bonus to prevent policy collapse
-            clip_epsilon: 0.2,
+            entropy_coef: 0.1,    // Higher entropy to prevent collapse at hard targets
+            clip_epsilon: 0.3,    // Larger clip range to allow bigger updates when stuck
             epochs: 1,            // Single epoch to slow policy updates
             batch_size: 64,
             weight_decay: 1e-4,
@@ -510,10 +511,10 @@ mod tests {
         for (i, &value) in values.iter().enumerate() {
             traj.add_step(GameStep {
                 state: create_test_state(i as u16 * 50, 300),
-                legal_moves: vec![action],
                 action_index: 0,
                 value_estimate: value,
                 log_prob: -1.0,
+                step_reward: 0.0,
             });
         }
         traj.final_score = 300;

@@ -59,11 +59,7 @@ fn permute_game_trajectory(traj: &GameTrajectory, perm: &SuitPermutation) -> Gam
     for step in &traj.steps {
         permuted.add_step(GameStep {
             state: step.state.permute_suits(perm),
-            legal_moves: step
-                .legal_moves
-                .iter()
-                .map(|m| m.permute_suits(perm))
-                .collect(),
+            step_reward: step.step_reward,
             action_index: step.action_index,
             value_estimate: step.value_estimate,
             log_prob: step.log_prob,
@@ -112,10 +108,10 @@ mod tests {
         let mut traj = GameTrajectory::new(target);
         traj.add_step(GameStep {
             state,
-            legal_moves: vec![action],
             action_index: 0,
             value_estimate: 0.5,
             log_prob: -1.0,
+            step_reward: 0.0,
         });
         traj.final_score = score;
         traj.terminal_reward = terminal_reward;
@@ -163,10 +159,10 @@ mod tests {
         let mut traj = GameTrajectory::new(300);
         traj.add_step(GameStep {
             state,
-            legal_moves: vec![action],
             action_index: 0,
             value_estimate: 0.7,
             log_prob: -1.2,
+            step_reward: 0.0,
         });
         traj.final_score = 100;
         traj.terminal_reward = 0.5;

@@ -55,7 +55,7 @@ struct Args {
     #[arg(long, default_value_t = 1000, help = "Maximum target score for curriculum")]
     end_target: u16,
 
-    #[arg(long, default_value_t = 0.70, help = "Win rate threshold to advance curriculum")]
+    #[arg(long, default_value_t = 0.60, help = "Win rate threshold to advance curriculum")]
     advance_threshold: f64,
 
     #[arg(long, default_value_t = 5, help = "Number of iterations to average for advancement")]
@@ -73,7 +73,7 @@ struct Args {
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
 
-    #[arg(long, default_value_t = 0.0001, help = "Learning rate for optimizer")]
+    #[arg(long, default_value_t = 0.0003, help = "Learning rate for optimizer")]
     learning_rate: f64,
 
     #[arg(long, default_value_t = 0.5, help = "Max gradient norm for clipping (0 = disabled)")]
@@ -82,7 +82,7 @@ struct Args {
     #[arg(long, default_value_t = 1, help = "Number of training epochs per iteration")]
     epochs: usize,
 
-    #[arg(long, default_value_t = 0.02, help = "Entropy coefficient to prevent policy collapse")]
+    #[arg(long, default_value_t = 0.1, help = "Entropy coefficient to prevent policy collapse")]
     entropy_coef: f64,
 
     #[arg(long, default_value_t = 64, help = "Training batch size")]

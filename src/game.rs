@@ -159,6 +159,12 @@ pub fn score_hand(hand: CardSet) -> u16 {
     hand_lut::lookup_score(hand)
 }
 
+/// Compute the best playable hand score from a CardSet.
+/// Iterates through all possible 1-5 card combinations and returns the maximum score.
+pub fn best_hand_score(cards: CardSet) -> u16 {
+    cards.hands().map(|h| hand_lut::lookup_score(h)).max().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

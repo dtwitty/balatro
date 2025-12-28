@@ -6,12 +6,16 @@
 
 #![allow(dead_code)]
 
-use crate::game::{BalatroMove, BalatroState, Outcome};
+use crate::game::{best_hand_score, BalatroMove, BalatroState, Outcome};
 use crate::rl;
 use crate::trajectory::{GameStep, GameTrajectory};
 use burn::prelude::*;
 use rand::RngCore;
 use wyrand::WyRand;
+
+/// Scaling factor for discard improvement reward.
+/// Normalized by a typical high hand score (~1000) to keep rewards in reasonable range.
+const DISCARD_IMPROVEMENT_SCALE: f32 = 0.5 / 1000.0;
 
 /// Collect a single game trajectory using the model's policy.
 ///
@@ -66,18 +70,31 @@ pub fn collect_trajectory<B: Backend>(
         let action_idx = select_action(&state, &legal_moves, &probs, rng);
         let log_prob = probs[action_idx].ln();
 
+        // Apply the chosen action
+        let chosen_action = legal_moves[action_idx];
+        let old_best_score = best_hand_score(state.hand);
+        let next_state = state.apply_move(chosen_action, rng);
+
+        // Compute step reward for discards that improve the best available hand
+        let step_reward = match chosen_action {
+            BalatroMove::Discard(_) => {
+                let new_best_score = best_hand_score(next_state.hand);
+                let improvement = new_best_score.saturating_sub(old_best_score) as f32;
+                improvement * DISCARD_IMPROVEMENT_SCALE
+            }
+            BalatroMove::Play(_) => 0.0,
+        };
+
         // Record this decision point
         trajectory.add_step(GameStep {
             state: state.clone(),
-            legal_moves: legal_moves.clone(),
             action_index: action_idx,
             value_estimate,
             log_prob,
+            step_reward,
         });
 
-        // Apply the chosen action
-        let chosen_action = legal_moves[action_idx];
-        state = state.apply_move(chosen_action, rng);
+        state = next_state;
     }
 
     trajectory

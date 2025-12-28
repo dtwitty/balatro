@@ -38,7 +38,7 @@ struct Args {
     hidden_size: usize,
 
     /// Learning rate
-    #[arg(long, default_value_t = 0.0001)]
+    #[arg(long, default_value_t = 0.0003)]
     learning_rate: f64,
 
     /// Number of training epochs
@@ -54,7 +54,7 @@ struct Args {
     max_grad_norm: f64,
 
     /// Entropy coefficient to prevent policy collapse
-    #[arg(long, default_value_t = 0.02)]
+    #[arg(long, default_value_t = 0.1)]
     entropy_coef: f64,
 
     /// Enable suit augmentation

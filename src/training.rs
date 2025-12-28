@@ -30,7 +30,6 @@ pub struct TrainingInfo {
 /// A flattened step reference for batch processing
 struct StepRef<'a> {
     state: &'a crate::game::BalatroState,
-    legal_moves: &'a [crate::game::BalatroMove],
     action_index: usize,
     log_prob: f32,
     advantage: f32,
@@ -61,7 +60,6 @@ pub fn train_ppo<B: AutodiffBackend>(
         for (i, step) in traj.steps.iter().enumerate() {
             all_steps.push(StepRef {
                 state: &step.state,
-                legal_moves: &step.legal_moves,
                 action_index: step.action_index,
                 log_prob: step.log_prob,
                 advantage: advantages[i],
@@ -147,12 +145,13 @@ pub fn train_ppo<B: AutodiffBackend>(
 
             let mut flat_idx = 0;
             for step in &batch_steps {
-                let num_actions = step.legal_moves.len();
+                let legal_moves: Vec<_> = step.state.legal_moves().collect();
+                let num_actions = legal_moves.len();
                 action_counts.push(num_actions);
                 chosen_indices_in_flat.push(flat_idx + step.action_index);
 
-                for action in step.legal_moves {
-                    all_actions.push(*action);
+                for action in legal_moves {
+                    all_actions.push(action);
                 }
                 flat_idx += num_actions;
             }
@@ -356,26 +355,20 @@ mod tests {
         let cards2 = CardSet::empty()
             .insert(Card::new(Suit::Diamonds, Rank::Queen));
 
-        let legal_moves = vec![
-            BalatroMove::Play(cards1),
-            BalatroMove::Play(cards2),
-            BalatroMove::Discard(cards1),
-        ];
-
         let mut traj = GameTrajectory::new(300);
         traj.add_step(GameStep {
             state: state.clone(),
-            legal_moves: legal_moves.clone(),
             action_index: 0,
             value_estimate: 0.5,
             log_prob: -1.1, // log(1/3) ≈ -1.1
+            step_reward: 0.0,
         });
         traj.add_step(GameStep {
             state: state.clone(),
-            legal_moves: legal_moves.clone(),
             action_index: 1,
             value_estimate: 0.6,
             log_prob: -1.1,
+            step_reward: 0.0,
         });
         traj.final_score = 350;
         traj.terminal_reward = 1.0;

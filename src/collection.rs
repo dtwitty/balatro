@@ -109,56 +109,17 @@ fn compute_softmax_probs(scores: &[f32], temperature: f32) -> Vec<f32> {
     exp_scores.iter().map(|&e| e / sum_exp).collect()
 }
 
-/// Select an action using policy probabilities with expert heuristic overrides.
+/// Select an action by sampling from the policy distribution.
 ///
-/// Heuristics:
-/// 1. If any play wins the game, take the highest-scoring winning play
-/// 2. If at terminal state (1 hand, 0 discards), play the highest-scoring hand
-/// 3. Otherwise, sample from the policy distribution
+/// Previously this included heuristics for auto-winning and terminal states,
+/// but those were removed to let the model learn the full state space.
+/// The model should learn to recognize winning opportunities itself.
 fn select_action(
-    state: &BalatroState,
-    legal_moves: &[BalatroMove],
+    _state: &BalatroState,
+    _legal_moves: &[BalatroMove],
     probs: &[f32],
     rng: &mut WyRand,
 ) -> usize {
-    // Heuristic 1: Winning hand - take highest-scoring winning play
-    let winning_play_idx = legal_moves
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, mv)| {
-            if let BalatroMove::Play(cards) = mv {
-                let score = crate::hand_lut::lookup_score(*cards);
-                if state.score + score >= state.target_score {
-                    return Some((idx, score));
-                }
-            }
-            None
-        })
-        .max_by_key(|(_, score)| *score)
-        .map(|(idx, _)| idx);
-
-    if let Some(idx) = winning_play_idx {
-        return idx;
-    }
-
-    // Heuristic 2: Terminal state - play highest-scoring hand
-    if state.hands_left == 1 && state.discards_left == 0 {
-        let mut best_idx = 0;
-        let mut best_score = 0u16;
-
-        for (idx, mv) in legal_moves.iter().enumerate() {
-            if let BalatroMove::Play(cards) = mv {
-                let score = crate::hand_lut::lookup_score(*cards);
-                if score > best_score {
-                    best_score = score;
-                    best_idx = idx;
-                }
-            }
-        }
-        return best_idx;
-    }
-
-    // Default: sample from policy
     sample_from_distribution(probs, rng)
 }
 

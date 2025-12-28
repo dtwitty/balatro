@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod adaptive;
 mod augmentation;
 mod card;
 mod collection;
@@ -39,6 +40,8 @@ mod trajectory;
 mod training;
 mod util;
 
+use adaptive::{AdaptiveEntropyConfig, AdaptiveEntropyController};
+
 #[derive(Parser, Debug, Clone)]
 #[command(name = "balatro")]
 #[command(about = "PPO Training for Balatro (multi-process orchestrator)", long_about = None)]
@@ -46,7 +49,7 @@ struct Args {
     #[arg(long, default_value_t = 500, help = "Number of training iterations")]
     iterations: usize,
 
-    #[arg(long, default_value_t = 128, help = "Number of games to collect per training iteration")]
+    #[arg(long, default_value_t = 512, help = "Number of games to collect per training iteration")]
     games_per_iteration: usize,
 
     #[arg(long, default_value_t = 150, help = "Starting target score for games")]
@@ -55,7 +58,7 @@ struct Args {
     #[arg(long, default_value_t = 1000, help = "Maximum target score for curriculum")]
     end_target: u16,
 
-    #[arg(long, default_value_t = 0.60, help = "Win rate threshold to advance curriculum")]
+    #[arg(long, default_value_t = 0.50, help = "Win rate threshold to advance curriculum")]
     advance_threshold: f64,
 
     #[arg(long, default_value_t = 5, help = "Number of iterations to average for advancement")]
@@ -73,19 +76,25 @@ struct Args {
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
 
-    #[arg(long, default_value_t = 0.0003, help = "Learning rate for optimizer")]
+    #[arg(long, default_value_t = 0.0003, help = "Base learning rate for optimizer")]
     learning_rate: f64,
 
     #[arg(long, default_value_t = 0.5, help = "Max gradient norm for clipping (0 = disabled)")]
     max_grad_norm: f64,
 
-    #[arg(long, default_value_t = 1, help = "Number of training epochs per iteration")]
+    #[arg(long, default_value_t = 4, help = "Number of training epochs per iteration")]
     epochs: usize,
 
-    #[arg(long, default_value_t = 0.1, help = "Entropy coefficient to prevent policy collapse")]
+    #[arg(long, default_value_t = 0.01, help = "Initial entropy coefficient")]
     entropy_coef: f64,
 
-    #[arg(long, default_value_t = 64, help = "Training batch size")]
+    #[arg(long, default_value_t = true, help = "Enable adaptive entropy coefficient")]
+    adaptive_entropy: bool,
+
+    #[arg(long, default_value_t = 5.5, help = "Target entropy for adaptive adjustment")]
+    target_entropy: f64,
+
+    #[arg(long, default_value_t = 128, help = "Training batch size")]
     batch_size: usize,
 
     #[arg(long, default_value_t = true, help = "Enable suit augmentation (6x data)")]
@@ -165,6 +174,14 @@ fn main() {
         "Training: lr={}, epochs={}, batch_size={}, entropy_coef={}",
         args.learning_rate, args.epochs, args.batch_size, args.entropy_coef
     );
+    if args.adaptive_entropy {
+        println!(
+            "Adaptive entropy: enabled, target={:.2}",
+            args.target_entropy
+        );
+    } else {
+        println!("Adaptive entropy: disabled");
+    }
     println!("Exploration: temperature={:.2}", args.temperature);
     println!(
         "Data: games_per_iteration={} (augmentation={}, with hindsight)",
@@ -215,6 +232,18 @@ fn main() {
     // Curriculum state
     let mut current_target = args.start_target;
     let mut recent_win_rates: Vec<f64> = Vec::new();
+
+    // Adaptive entropy controller
+    let mut entropy_controller = if args.adaptive_entropy {
+        let config = AdaptiveEntropyConfig {
+            target_entropy: args.target_entropy,
+            ..Default::default()
+        };
+        Some(AdaptiveEntropyController::new(args.entropy_coef, config))
+    } else {
+        None
+    };
+    let mut current_entropy_coef = args.entropy_coef;
 
     for iteration in 0..args.iterations {
         let iter_start = Instant::now();
@@ -318,10 +347,13 @@ fn main() {
         // =====================================================================
         let train_start = Instant::now();
         print!("  Training...");
+        if entropy_controller.is_some() {
+            print!(" [entropy_coef={:.4}]", current_entropy_coef);
+        }
         std::io::Write::flush(&mut std::io::stdout()).unwrap();
 
         let output_model_path = work_dir.join("model_new");
-        let trainer_child = Command::new(&trainer_path)
+        let mut trainer_child = Command::new(&trainer_path)
             .arg("--model-path")
             .arg(&model_path)
             .arg("--output-path")
@@ -332,6 +364,12 @@ fn main() {
             .arg(args.hidden_size.to_string())
             .arg("--learning-rate")
             .arg(args.learning_rate.to_string())
+            .arg("--iteration")
+            .arg(iteration.to_string())
+            .arg("--total-iterations")
+            .arg(args.iterations.to_string())
+            .arg("--warmup-iterations")
+            .arg("3")  // Short warmup for faster learning
             .arg("--epochs")
             .arg(args.epochs.to_string())
             .arg("--batch-size")
@@ -339,16 +377,38 @@ fn main() {
             .arg("--max-grad-norm")
             .arg(args.max_grad_norm.to_string())
             .arg("--entropy-coef")
-            .arg(args.entropy_coef.to_string())
+            .arg(current_entropy_coef.to_string())
             .arg("--augmentation")
             .arg(args.augmentation.to_string())
             .arg("--device")
             .arg(&args.device)
+            .stderr(Stdio::piped())
             .spawn()
             .expect("Failed to spawn trainer");
 
-        let trainer_status =
-            run_subprocess(trainer_child, &terminated, &current_child).expect("Trainer error");
+        // Capture trainer stderr to parse entropy
+        let trainer_stderr = trainer_child.stderr.take().expect("Failed to capture trainer stderr");
+        let trainer_reader = BufReader::new(trainer_stderr);
+        let mut observed_entropy: Option<f64> = None;
+
+        for line in trainer_reader.lines() {
+            if let Ok(line) = line {
+                eprintln!("{}", line);
+                // Parse entropy from "Training complete: ... | Entropy=X.XXX | ..."
+                if line.contains("Entropy=") {
+                    if let Some(start) = line.find("Entropy=") {
+                        let after = &line[start + 8..];
+                        if let Some(end) = after.find(|c: char| !c.is_numeric() && c != '.') {
+                            if let Ok(ent) = after[..end].parse::<f64>() {
+                                observed_entropy = Some(ent);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let trainer_status = trainer_child.wait().expect("Trainer error");
 
         if terminated.load(Ordering::SeqCst) {
             println!("\nTerminated by user.");
@@ -361,6 +421,22 @@ fn main() {
         }
         let train_time = train_start.elapsed();
         println!(" done ({:.2}s)", train_time.as_secs_f32());
+
+        // Update adaptive entropy controller
+        if let (Some(controller), Some(entropy)) = (&mut entropy_controller, observed_entropy) {
+            let (new_coef, action) = controller.update(entropy);
+            if action.changed() {
+                println!(
+                    "  [ADAPTIVE] {} entropy_coef: {:.4} -> {:.4} (entropy={:.3}, target={:.3})",
+                    action.symbol(),
+                    current_entropy_coef,
+                    new_coef,
+                    entropy,
+                    args.target_entropy
+                );
+            }
+            current_entropy_coef = new_coef;
+        }
 
         // Move new model to replace old model
         std::fs::rename(

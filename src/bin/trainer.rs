@@ -4,6 +4,7 @@
 //! it saves the updated model and exits, clearing any accumulated memory.
 
 use balatro::augmentation;
+use balatro::lr_schedule::LRScheduler;
 use balatro::rl::{ModelConfig, PPOConfig};
 use balatro::trajectory::GameTrajectory;
 use balatro::training;
@@ -37,12 +38,24 @@ struct Args {
     #[arg(long, default_value_t = 256)]
     hidden_size: usize,
 
-    /// Learning rate
+    /// Base learning rate (peak after warmup)
     #[arg(long, default_value_t = 0.0003)]
     learning_rate: f64,
 
+    /// Current iteration (for LR scheduling)
+    #[arg(long, default_value_t = 0)]
+    iteration: usize,
+
+    /// Total iterations (for LR scheduling)
+    #[arg(long, default_value_t = 500)]
+    total_iterations: usize,
+
+    /// Warmup iterations (for LR scheduling)
+    #[arg(long, default_value_t = 3)]
+    warmup_iterations: usize,
+
     /// Number of training epochs
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 4)]
     epochs: usize,
 
     /// Batch size
@@ -54,7 +67,7 @@ struct Args {
     max_grad_norm: f64,
 
     /// Entropy coefficient to prevent policy collapse
-    #[arg(long, default_value_t = 0.1)]
+    #[arg(long, default_value_t = 0.01)]
     entropy_coef: f64,
 
     /// Enable suit augmentation
@@ -124,9 +137,25 @@ fn main() {
         total_steps
     );
 
-    // Configure training
+    // Configure LR scheduler
+    let lr_scheduler = LRScheduler::new(
+        args.learning_rate,
+        args.total_iterations,
+        args.warmup_iterations,
+    );
+    let scheduled_lr = lr_scheduler.get_lr(args.iteration);
+    let lr_phase = lr_scheduler.phase_description(args.iteration);
+    let lr_progress = lr_scheduler.progress(args.iteration);
+    
+    eprintln!(
+        "  [LR] iter={}/{} phase={} progress={:.1}% base={:.6} scheduled={:.6}",
+        args.iteration, args.total_iterations, lr_phase, lr_progress * 100.0,
+        args.learning_rate, scheduled_lr
+    );
+
+    // Configure training with scheduled LR
     let ppo_config = PPOConfig {
-        learning_rate: args.learning_rate,
+        learning_rate: scheduled_lr,
         epochs: args.epochs,
         batch_size: args.batch_size,
         max_grad_norm: args.max_grad_norm,
@@ -158,6 +187,11 @@ fn main() {
         train_info.clip_fraction * 100.0,
         train_info.ratio_mean,
         train_info.ratio_std
+    );
+    eprintln!(
+        "  Metrics: ExplainedVar={:.3} | AdvMagnitude={:.3}",
+        train_info.explained_variance,
+        train_info.advantage_magnitude
     );
 
     // Save model

@@ -25,6 +25,12 @@ pub struct TrainingInfo {
     pub clip_fraction: f32,
     pub ratio_mean: f32,
     pub ratio_std: f32,
+    /// Explained variance: measures how well the value function predicts returns.
+    /// Range: (-inf, 1.0]. Values close to 1.0 indicate good value function fit.
+    /// ev = 1 - Var(returns - values) / Var(returns)
+    pub explained_variance: f32,
+    /// Mean absolute advantage (signal strength indicator)
+    pub advantage_magnitude: f32,
 }
 
 /// A flattened step reference for batch processing
@@ -97,6 +103,17 @@ pub fn train_ppo<B: AutodiffBackend>(
     let mut final_clip_fraction = 0.0f32;
     let mut final_ratio_mean = 0.0f32;
     let mut final_ratio_std = 0.0f32;
+
+    // Compute explained variance before training
+    // ev = 1 - Var(returns - values) / Var(returns)
+    let returns_vec: Vec<f32> = all_steps.iter().map(|s| s.returns).collect();
+    let returns_mean: f32 = returns_vec.iter().sum::<f32>() / returns_vec.len() as f32;
+    let returns_var: f32 = returns_vec.iter()
+        .map(|r| (r - returns_mean).powi(2))
+        .sum::<f32>() / returns_vec.len() as f32;
+
+    // Compute mean absolute advantage (before normalization) as signal strength indicator
+    let advantage_magnitude = adv_std.abs();  // Using std as magnitude indicator
 
     let mut indices: Vec<usize> = (0..total_samples).collect();
     let mut rng = rand::rngs::StdRng::seed_from_u64(42);
@@ -172,47 +189,67 @@ pub fn train_ppo<B: AutodiffBackend>(
             let all_scores = model.forward_policy(expanded_states_tensor, actions_tensor);
             let all_scores_flat = all_scores.flatten::<1>(0, 1);
 
-            // Process each sample's log-softmax individually to handle variable action counts
-            // This maintains gradient flow through the model
-            let mut chosen_log_probs_vec: Vec<Tensor<B, 1>> = Vec::with_capacity(batch_size);
-            let mut entropies_vec: Vec<Tensor<B, 1>> = Vec::with_capacity(batch_size);
+            // === PADDED BATCHED SOFTMAX (gradient-preserving) ===
+            // Use scatter-add + additive masking to maintain gradient flow
+            let max_actions = *action_counts.iter().max().unwrap();
+            let total_actions = all_actions.len();
 
-            let mut offset = 0;
-            for (i, &num_actions) in action_counts.iter().enumerate() {
-                let chosen_idx = batch_steps[i].action_index;
-
-                // Extract this sample's scores (maintains gradient connection)
-                let indices: Vec<i32> = (offset as i32..(offset + num_actions) as i32).collect();
-                let idx_tensor = Tensor::<B, 1, Int>::from_ints(indices.as_slice(), device);
-                let sample_scores = all_scores_flat.clone().select(0, idx_tensor);
-
-                // Compute log-softmax for this sample (gradients flow through)
-                let max_score = sample_scores.clone().max();
-                let shifted = sample_scores.clone() - max_score;
-                let exp_scores = shifted.clone().exp();
-                let sum_exp = exp_scores.clone().sum();
-                let log_probs = shifted - sum_exp.clone().log();
-                let probs = exp_scores / sum_exp;
-
-                // Get chosen action's log prob
-                let chosen_idx_vec: Vec<i32> = vec![chosen_idx as i32];
-                let chosen_tensor = Tensor::<B, 1, Int>::from_ints(chosen_idx_vec.as_slice(), device);
-                let chosen_log_prob = log_probs.clone().select(0, chosen_tensor);
-                chosen_log_probs_vec.push(chosen_log_prob);
-
-                // Compute entropy for this sample
-                let entropy_terms = -(probs.clone() * log_probs);
-                let entropy_clean = entropy_terms.clone().mask_fill(entropy_terms.is_nan(), 0.0);
-                let sample_entropy = entropy_clean.sum().reshape([1]);
-                entropies_vec.push(sample_entropy);
-
-                offset += num_actions;
+            // Build scatter indices: maps each flat score to its [batch_idx, action_idx] position
+            let mut scatter_indices = Vec::with_capacity(total_actions);
+            for (batch_idx, &num_actions) in action_counts.iter().enumerate() {
+                for action_idx in 0..num_actions {
+                    scatter_indices.push((batch_idx * max_actions + action_idx) as i32);
+                }
             }
 
-            // Stack all chosen log probs and entropies
-            let chosen_log_probs = Tensor::cat(chosen_log_probs_vec, 0);
-            let entropies = Tensor::cat(entropies_vec, 0);
-            let entropy = entropies.mean();
+            // Build validity mask [batch_size, max_actions] - 1.0 for valid, 0.0 for padding
+            let mut valid_mask_data = vec![0.0f32; batch_size * max_actions];
+            for (i, &num_actions) in action_counts.iter().enumerate() {
+                for j in 0..num_actions {
+                    valid_mask_data[i * max_actions + j] = 1.0;
+                }
+            }
+            let valid_mask = Tensor::<B, 1>::from_floats(valid_mask_data.as_slice(), device)
+                .reshape([batch_size, max_actions]);
+            
+            // Invalid mask: large negative value for softmax masking (not -inf to keep gradients)
+            let invalid_bias = (valid_mask.clone() - 1.0) * 1e9; // -1e9 for invalid, 0 for valid
+
+            // Scatter-add scores into zero tensor
+            let zero_base = Tensor::<B, 1>::zeros([batch_size * max_actions], device);
+            let scatter_idx_tensor = Tensor::<B, 1, Int>::from_ints(scatter_indices.as_slice(), device);
+            let padded_scores_flat = zero_base.scatter(0, scatter_idx_tensor, all_scores_flat, burn::tensor::IndexingUpdateOp::Add);
+            
+            // Add large negative bias to invalid positions (maintains gradient flow)
+            let padded_scores = padded_scores_flat.reshape([batch_size, max_actions]) + invalid_bias;
+
+            // Masked log-softmax with numerical stability
+            // 1. Subtract max for numerical stability
+            let max_scores = padded_scores.clone().max_dim(1); // [batch_size, 1]
+            let shifted = padded_scores - max_scores;
+
+            // 2. Exp (invalid positions become ~0 due to large negative shift)
+            let exp_scores = shifted.clone().exp();
+
+            // 3. Sum and compute log-softmax
+            let sum_exp = exp_scores.clone().sum_dim(1); // [batch_size, 1]
+            let log_probs = shifted - sum_exp.clone().log();
+
+            // 4. Compute probabilities for entropy (mask out invalid for clean computation)
+            let probs = (exp_scores / sum_exp) * valid_mask.clone();
+
+            // Gather chosen action log probs [batch_size]
+            let chosen_indices: Vec<i32> = batch_steps.iter().map(|s| s.action_index as i32).collect();
+            let chosen_idx_tensor = Tensor::<B, 1, Int>::from_ints(chosen_indices.as_slice(), device)
+                .reshape([batch_size, 1]);
+            let chosen_log_probs = log_probs.clone().gather(1, chosen_idx_tensor).flatten::<1>(0, 1);
+
+            // Compute entropy: -sum(p * log(p)) for valid positions only
+            // Use valid_mask to zero out invalid positions (probs already masked)
+            let log_probs_safe = log_probs.clamp(-100.0, 0.0); // Clamp for numerical stability
+            let entropy_terms = -probs.clone() * log_probs_safe * valid_mask;
+            let entropy_per_sample = entropy_terms.sum_dim(1).flatten::<1>(0, 1); // [batch_size]
+            let entropy = entropy_per_sample.mean();
 
             // PPO loss computation
             let old_log_probs: Vec<f32> = batch_steps.iter().map(|s| s.log_prob).collect();
@@ -260,20 +297,27 @@ pub fn train_ppo<B: AutodiffBackend>(
             let value_errors = (batch_values - batch_returns_tensor).powf_scalar(2.0);
             let value_loss = value_errors.mean();
 
-            // Total loss
+            // Total loss (clamped to prevent extreme gradients)
             let total_loss =
                 policy_loss.clone() + value_loss.clone() * config.value_coef - entropy_bonus;
+            let total_loss = total_loss.clamp(-100.0, 100.0);
+
+            // Extract metrics before backward pass
+            let policy_loss_scalar = policy_loss.into_scalar().elem::<f32>();
+            let value_loss_scalar = value_loss.into_scalar().elem::<f32>();
+            let kl_scalar = batch_kl.into_scalar().elem::<f32>();
+            let entropy_scalar = entropy.into_scalar().elem::<f32>();
+
+            // Skip update if any metric is NaN (model divergence detection)
+            if policy_loss_scalar.is_nan() || value_loss_scalar.is_nan() || entropy_scalar.is_nan() {
+                eprintln!("  [WARN] Skipping batch due to NaN loss");
+                continue;
+            }
 
             // Backward pass
             let grads = total_loss.backward();
             let grads = GradientsParams::from_grads(grads, &model);
             model = optim.step(config.learning_rate, model, grads);
-
-            // Extract metrics
-            let policy_loss_scalar = policy_loss.into_scalar().elem::<f32>();
-            let value_loss_scalar = value_loss.into_scalar().elem::<f32>();
-            let kl_scalar = batch_kl.into_scalar().elem::<f32>();
-            let entropy_scalar = entropy.into_scalar().elem::<f32>();
 
             epoch_policy_loss += policy_loss_scalar;
             epoch_value_loss += value_loss_scalar;
@@ -299,6 +343,17 @@ pub fn train_ppo<B: AutodiffBackend>(
                   final_ratio_mean, final_ratio_std);
     }
 
+    // Compute explained variance: ev = 1 - Var(residuals) / Var(returns)
+    // Using final value loss as proxy for residual variance (MSE)
+    let explained_variance = if returns_var > 1e-8 {
+        1.0 - final_value_loss / returns_var
+    } else {
+        0.0  // Undefined when returns have no variance
+    };
+
+    eprintln!("  [METRICS] ExplainedVar={:.3} AdvMagnitude={:.3}", 
+              explained_variance, advantage_magnitude);
+
     (
         model,
         TrainingInfo {
@@ -309,6 +364,8 @@ pub fn train_ppo<B: AutodiffBackend>(
             clip_fraction: final_clip_fraction,
             ratio_mean: final_ratio_mean,
             ratio_std: final_ratio_std,
+            explained_variance,
+            advantage_magnitude,
         },
     )
 }
@@ -588,6 +645,89 @@ mod tests {
             info.kl_divergence.is_finite(),
             "KL divergence should be finite, got {}",
             info.kl_divergence
+        );
+    }
+
+    /// Test that explained variance is computed and in valid range.
+    #[test]
+    fn test_explained_variance_is_valid() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let model_config = rl::ModelConfig { hidden_size: 32 };
+        let model: rl::Model<TestBackend> = model_config.init(&device);
+
+        let trajectories: Vec<GameTrajectory> = (0..4).map(|_| create_test_trajectory()).collect();
+
+        let ppo_config = rl::PPOConfig {
+            epochs: 2,
+            batch_size: 2,
+            learning_rate: 0.01,
+            ..rl::PPOConfig::default()
+        };
+
+        let optim_config = AdamConfig::new();
+        let mut optim = optim_config.init();
+
+        let (_trained_model, info) = train_ppo(
+            model,
+            &trajectories,
+            &ppo_config,
+            &model_config,
+            &mut optim,
+            &device,
+        );
+
+        // Explained variance should be finite
+        assert!(
+            info.explained_variance.is_finite(),
+            "Explained variance should be finite, got {}",
+            info.explained_variance
+        );
+        // Explained variance is typically <= 1.0 (can be negative if model is worse than mean)
+        assert!(
+            info.explained_variance <= 1.0 + 1e-6,
+            "Explained variance should be <= 1.0, got {}",
+            info.explained_variance
+        );
+    }
+
+    /// Test that advantage magnitude is computed and positive.
+    #[test]
+    fn test_advantage_magnitude_is_positive() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let model_config = rl::ModelConfig { hidden_size: 32 };
+        let model: rl::Model<TestBackend> = model_config.init(&device);
+
+        let trajectories: Vec<GameTrajectory> = (0..4).map(|_| create_test_trajectory()).collect();
+
+        let ppo_config = rl::PPOConfig {
+            epochs: 1,
+            batch_size: 2,
+            learning_rate: 0.01,
+            ..rl::PPOConfig::default()
+        };
+
+        let optim_config = AdamConfig::new();
+        let mut optim = optim_config.init();
+
+        let (_trained_model, info) = train_ppo(
+            model,
+            &trajectories,
+            &ppo_config,
+            &model_config,
+            &mut optim,
+            &device,
+        );
+
+        // Advantage magnitude should be non-negative
+        assert!(
+            info.advantage_magnitude >= 0.0,
+            "Advantage magnitude should be >= 0, got {}",
+            info.advantage_magnitude
+        );
+        assert!(
+            info.advantage_magnitude.is_finite(),
+            "Advantage magnitude should be finite, got {}",
+            info.advantage_magnitude
         );
     }
 }

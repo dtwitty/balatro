@@ -195,7 +195,14 @@ pub fn compute_gae(trajectory: &GameTrajectory, gamma: f32, lambda: f32) -> Vec<
             trajectory.steps[t + 1].value_estimate
         };
 
-        let delta = reward + gamma * next_value - trajectory.steps[t].value_estimate;
+        // Guard against NaN from diverged model
+        let current_value = trajectory.steps[t].value_estimate;
+        if current_value.is_nan() || next_value.is_nan() || reward.is_nan() {
+            // If model has diverged, return zero advantages to trigger early detection
+            return vec![0.0; n];
+        }
+
+        let delta = reward + gamma * next_value - current_value;
         gae = delta + gamma * lambda * gae;
         advantages[t] = gae;
     }
@@ -251,13 +258,13 @@ pub struct PPOConfig {
 impl Default for PPOConfig {
     fn default() -> Self {
         Self {
-            learning_rate: 0.0003, // Higher LR for faster learning
+            learning_rate: 0.0003,  // Higher LR for faster learning
             gamma: 0.99,
             lambda: 0.95,
             value_coef: 0.5,
-            entropy_coef: 0.1,    // Higher entropy to prevent collapse at hard targets
-            clip_epsilon: 0.3,    // Larger clip range to allow bigger updates when stuck
-            epochs: 1,            // Single epoch to slow policy updates
+            entropy_coef: 0.01,    // Lower entropy for exploitation
+            clip_epsilon: 0.2,     // Standard clip range
+            epochs: 4,             // More epochs per batch for faster learning
             batch_size: 64,
             weight_decay: 1e-4,
             max_grad_norm: 0.5,

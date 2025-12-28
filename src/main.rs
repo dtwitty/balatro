@@ -19,7 +19,8 @@ use burn::module::Module;
 use burn::record::{FullPrecisionSettings, NamedMpkFileRecorder};
 use clap::Parser;
 use rand::RngCore;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
+use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -42,14 +43,23 @@ mod util;
 #[command(name = "balatro")]
 #[command(about = "PPO Training for Balatro (multi-process orchestrator)", long_about = None)]
 struct Args {
-    #[arg(long, default_value_t = 1000, help = "Number of training iterations")]
+    #[arg(long, default_value_t = 500, help = "Number of training iterations")]
     iterations: usize,
 
-    #[arg(long, default_value_t = 256, help = "Number of games to collect per training iteration")]
+    #[arg(long, default_value_t = 128, help = "Number of games to collect per training iteration")]
     games_per_iteration: usize,
 
-    #[arg(long, default_value_t = 300, help = "Target score for games")]
-    target_score: u16,
+    #[arg(long, default_value_t = 150, help = "Starting target score for games")]
+    start_target: u16,
+
+    #[arg(long, default_value_t = 1000, help = "Maximum target score for curriculum")]
+    end_target: u16,
+
+    #[arg(long, default_value_t = 0.70, help = "Win rate threshold to advance curriculum")]
+    advance_threshold: f64,
+
+    #[arg(long, default_value_t = 5, help = "Number of iterations to average for advancement")]
+    eval_window: usize,
 
     #[arg(long, default_value_t = 256, help = "Model hidden layer size")]
     hidden_size: usize,
@@ -63,14 +73,17 @@ struct Args {
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
 
-    #[arg(long, default_value_t = 0.003, help = "Learning rate for optimizer")]
+    #[arg(long, default_value_t = 0.0001, help = "Learning rate for optimizer")]
     learning_rate: f64,
 
     #[arg(long, default_value_t = 0.5, help = "Max gradient norm for clipping (0 = disabled)")]
     max_grad_norm: f64,
 
-    #[arg(long, default_value_t = 4, help = "Number of training epochs per iteration")]
+    #[arg(long, default_value_t = 1, help = "Number of training epochs per iteration")]
     epochs: usize,
+
+    #[arg(long, default_value_t = 0.02, help = "Entropy coefficient to prevent policy collapse")]
+    entropy_coef: f64,
 
     #[arg(long, default_value_t = 64, help = "Training batch size")]
     batch_size: usize,
@@ -149,8 +162,8 @@ fn main() {
     println!("\n=== Configuration (Multi-Process) ===");
     println!("Model: hidden_size={}", args.hidden_size);
     println!(
-        "Training: lr={}, epochs={}, batch_size={}",
-        args.learning_rate, args.epochs, args.batch_size
+        "Training: lr={}, epochs={}, batch_size={}, entropy_coef={}",
+        args.learning_rate, args.epochs, args.batch_size, args.entropy_coef
     );
     println!("Exploration: temperature={:.2}", args.temperature);
     println!(
@@ -159,6 +172,10 @@ fn main() {
         if args.augmentation { "6x" } else { "off" }
     );
     println!("Device: {}", args.device);
+    println!(
+        "Curriculum: start={}, end={}, threshold={:.0}%, window={}",
+        args.start_target, args.end_target, args.advance_threshold * 100.0, args.eval_window
+    );
     println!("======================================\n");
 
     // Create work directory for temporary files
@@ -195,11 +212,15 @@ fn main() {
     let collector_path = exe_dir.join("collector");
     let trainer_path = exe_dir.join("trainer");
 
+    // Curriculum state
+    let mut current_target = args.start_target;
+    let mut recent_win_rates: Vec<f64> = Vec::new();
+
     for iteration in 0..args.iterations {
         let iter_start = Instant::now();
         let iter_seed = seed + iteration as u64;
 
-        println!("========== ITERATION {} ==========", iteration);
+        println!("========== ITERATION {} (target={}) ==========", iteration, current_target);
         println!("  [MEM] {:.1} MB", util::get_memory_mb());
 
         // =====================================================================
@@ -209,7 +230,7 @@ fn main() {
         print!("  Collecting {} games...", args.games_per_iteration);
         std::io::Write::flush(&mut std::io::stdout()).unwrap();
 
-        let collector_child = Command::new(&collector_path)
+        let mut collector_child = Command::new(&collector_path)
             .arg("--model-path")
             .arg(&model_path)
             .arg("--output-path")
@@ -217,7 +238,7 @@ fn main() {
             .arg("--num-games")
             .arg(args.games_per_iteration.to_string())
             .arg("--target-score")
-            .arg(args.target_score.to_string())
+            .arg(current_target.to_string())
             .arg("--hidden-size")
             .arg(args.hidden_size.to_string())
             .arg("--initial-hand-size")
@@ -232,11 +253,33 @@ fn main() {
             .arg(iter_seed.to_string())
             .arg("--device")
             .arg(&args.device)
+            .stderr(Stdio::piped())
             .spawn()
             .expect("Failed to spawn collector");
 
-        let collector_status =
-            run_subprocess(collector_child, &terminated, &current_child).expect("Collector error");
+        // Capture stderr to parse win rate
+        let stderr = collector_child.stderr.take().expect("Failed to capture stderr");
+        let reader = BufReader::new(stderr);
+        let mut win_rate: Option<f64> = None;
+        
+        for line in reader.lines() {
+            if let Ok(line) = line {
+                eprintln!("{}", line);
+                // Parse win rate from "Results: X/Y wins (Z.Z%)"
+                if line.contains("wins (") {
+                    if let Some(start) = line.find("wins (") {
+                        let after = &line[start + 6..];
+                        if let Some(end) = after.find('%') {
+                            if let Ok(rate) = after[..end].parse::<f64>() {
+                                win_rate = Some(rate / 100.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let collector_status = collector_child.wait().expect("Collector error");
 
         if terminated.load(Ordering::SeqCst) {
             println!("\nTerminated by user.");
@@ -249,6 +292,26 @@ fn main() {
         }
         let collect_time = collect_start.elapsed();
         println!(" done ({:.2}s)", collect_time.as_secs_f32());
+
+        // Update curriculum based on win rate
+        if let Some(wr) = win_rate {
+            recent_win_rates.push(wr);
+            if recent_win_rates.len() > args.eval_window {
+                recent_win_rates.remove(0);
+            }
+            
+            if recent_win_rates.len() == args.eval_window {
+                let avg_win_rate: f64 = recent_win_rates.iter().sum::<f64>() / recent_win_rates.len() as f64;
+                if avg_win_rate >= args.advance_threshold && current_target < args.end_target {
+                    let step = if current_target >= 500 { 50 } else { 100 };
+                    let new_target = (current_target + step).min(args.end_target);
+                    println!("  🎓 CURRICULUM ADVANCE: {:.1}% win rate over {} iters", avg_win_rate * 100.0, args.eval_window);
+                    println!("     Target: {} -> {}", current_target, new_target);
+                    current_target = new_target;
+                    recent_win_rates.clear();
+                }
+            }
+        }
 
         // =====================================================================
         // STEP 2: TRAIN (separate process)
@@ -275,6 +338,8 @@ fn main() {
             .arg(args.batch_size.to_string())
             .arg("--max-grad-norm")
             .arg(args.max_grad_norm.to_string())
+            .arg("--entropy-coef")
+            .arg(args.entropy_coef.to_string())
             .arg("--augmentation")
             .arg(args.augmentation.to_string())
             .arg("--device")

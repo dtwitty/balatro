@@ -250,13 +250,13 @@ pub struct PPOConfig {
 impl Default for PPOConfig {
     fn default() -> Self {
         Self {
-            learning_rate: 0.003, // Moderate LR for stable learning with larger embeddings
+            learning_rate: 0.0001, // Low LR for stable learning
             gamma: 0.99,
             lambda: 0.95,
             value_coef: 0.5,
-            entropy_coef: 0.0,    // Disabled while testing larger embeddings
+            entropy_coef: 0.02,   // Entropy bonus to prevent policy collapse
             clip_epsilon: 0.2,
-            epochs: 4,
+            epochs: 1,            // Single epoch to slow policy updates
             batch_size: 64,
             weight_decay: 1e-4,
             max_grad_norm: 0.5,

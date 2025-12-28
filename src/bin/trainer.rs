@@ -38,11 +38,11 @@ struct Args {
     hidden_size: usize,
 
     /// Learning rate
-    #[arg(long, default_value_t = 0.003)]
+    #[arg(long, default_value_t = 0.0001)]
     learning_rate: f64,
 
     /// Number of training epochs
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 1)]
     epochs: usize,
 
     /// Batch size
@@ -52,6 +52,10 @@ struct Args {
     /// Maximum gradient norm for clipping (0 = disabled)
     #[arg(long, default_value_t = 0.5)]
     max_grad_norm: f64,
+
+    /// Entropy coefficient to prevent policy collapse
+    #[arg(long, default_value_t = 0.02)]
+    entropy_coef: f64,
 
     /// Enable suit augmentation
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -126,6 +130,7 @@ fn main() {
         epochs: args.epochs,
         batch_size: args.batch_size,
         max_grad_norm: args.max_grad_norm,
+        entropy_coef: args.entropy_coef,
         ..PPOConfig::default()
     };
 

@@ -5,9 +5,11 @@
 
 use balatro::collection;
 use balatro::curriculum::{CurriculumManager, Scenario};
-use balatro::game::BalatroState;
+use balatro::game::{BalatroMove, BalatroState};
+use balatro::hand_lut::{lookup_hand_type, HandType};
 use balatro::low_level::CardSet;
 use balatro::rl::{Model, ModelConfig};
+use std::collections::HashMap;
 use burn::module::Module;
 use burn::record::{FullPrecisionSettings, NamedMpkFileRecorder};
 use clap::Parser;
@@ -107,6 +109,11 @@ fn main() {
     let mut trajectories = Vec::with_capacity(args.num_games);
     let mut wins = 0;
     let mut total_score: u64 = 0;
+    let mut scores: Vec<u16> = Vec::with_capacity(args.num_games);
+    let mut total_steps: usize = 0;
+    let mut total_plays: usize = 0;
+    let mut total_discards: usize = 0;
+    let mut hand_type_counts: HashMap<HandType, usize> = HashMap::new();
 
     for i in 0..args.num_games {
         let scenario = curriculum.sample_scenario(&mut rng);
@@ -129,6 +136,22 @@ fn main() {
             wins += 1;
         }
         total_score += trajectory.final_score as u64;
+        scores.push(trajectory.final_score);
+        total_steps += trajectory.len();
+
+        // Count plays vs discards and hand types
+        for step in &trajectory.steps {
+            match step.chosen_action() {
+                BalatroMove::Play(cards) => {
+                    total_plays += 1;
+                    let hand_type = lookup_hand_type(cards);
+                    *hand_type_counts.entry(hand_type).or_insert(0) += 1;
+                }
+                BalatroMove::Discard(_) => {
+                    total_discards += 1;
+                }
+            }
+        }
 
         trajectories.push(trajectory);
 
@@ -138,13 +161,50 @@ fn main() {
     }
     eprintln!(" done");
 
+    // Calculate statistics
+    let avg_score = total_score as f64 / args.num_games as f64;
+    let min_score = scores.iter().copied().min().unwrap_or(0);
+    let max_score = scores.iter().copied().max().unwrap_or(0);
+    let score_std = {
+        let variance: f64 = scores.iter()
+            .map(|&s| (s as f64 - avg_score).powi(2))
+            .sum::<f64>() / args.num_games as f64;
+        variance.sqrt()
+    };
+    let avg_steps = total_steps as f64 / args.num_games as f64;
+    let total_actions = total_plays + total_discards;
+    let play_ratio = if total_actions > 0 {
+        total_plays as f64 / total_actions as f64 * 100.0
+    } else {
+        0.0
+    };
+
     eprintln!(
-        "Results: {}/{} wins ({:.1}%), avg score: {:.1}",
+        "Results: {}/{} wins ({:.1}%), avg score: {:.1} (min={}, max={}, std={:.1})",
         wins,
         args.num_games,
         wins as f64 / args.num_games as f64 * 100.0,
-        total_score as f64 / args.num_games as f64
+        avg_score,
+        min_score,
+        max_score,
+        score_std
     );
+    eprintln!(
+        "Actions: {:.1} steps/game, {:.1}% plays / {:.1}% discards",
+        avg_steps,
+        play_ratio,
+        100.0 - play_ratio
+    );
+
+    // Print hand type distribution
+    let mut hand_types: Vec<_> = hand_type_counts.iter().collect();
+    hand_types.sort_by(|a, b| b.1.cmp(a.1));
+    let hand_type_str: String = hand_types
+        .iter()
+        .map(|(ht, count)| format!("{:?}={}", ht, count))
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!("Hands played: {}", hand_type_str);
 
     // Serialize and write trajectories
     let encoded = bincode::serialize(&trajectories).expect("Failed to serialize trajectories");

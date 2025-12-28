@@ -199,6 +199,7 @@ fn test_elite_selection_ordering() {
     use balatro::card::{Card, Rank, Suit};
     
     // Create trajectories with known outcomes
+    // Note: EliteKey now only ranks by (is_win, score), not by hands_left/discards_left
     fn make_traj(final_score: u16, target: u16, hands_left: u8, discards_left: u8, seed: u64) -> CEMTrajectory {
         let hand = CardSet::empty()
             .insert(Card::new(Suit::Spades, Rank::Ace))
@@ -223,11 +224,11 @@ fn test_elite_selection_ordering() {
     }
     
     let trajectories = vec![
-        make_traj(100, 300, 0, 0, 1),  // Loss, score=100
-        make_traj(350, 300, 2, 1, 2),  // Win, 2 hands, 1 discard
-        make_traj(400, 300, 1, 0, 3),  // Win, 1 hand, 0 discards
-        make_traj(200, 300, 0, 2, 4),  // Loss, score=200, wasted discards
-        make_traj(320, 300, 3, 2, 5),  // Win, 3 hands, 2 discards (most efficient)
+        make_traj(100, 300, 0, 0, 1),  // idx 0: Loss, score=100
+        make_traj(350, 300, 2, 1, 2),  // idx 1: Win, score=350
+        make_traj(400, 300, 1, 0, 3),  // idx 2: Win, score=400 (highest)
+        make_traj(200, 300, 0, 2, 4),  // idx 3: Loss, score=200
+        make_traj(320, 300, 3, 2, 5),  // idx 4: Win, score=320
     ];
     
     let config = CEMConfig {
@@ -238,18 +239,19 @@ fn test_elite_selection_ordering() {
     
     let (indices, stats) = select_elites(&trajectories, &config);
     
-    // Best should be the most efficient win (seed 5: 3 hands, 2 discards)
-    assert_eq!(indices[0], 4, "Most efficient win should be first");
+    // EliteKey ranks by: (is_win desc, score desc)
+    // Expected order: Win/400 (idx 2), Win/350 (idx 1), Win/320 (idx 4), Loss/200 (idx 3), Loss/100 (idx 0)
+    assert_eq!(indices[0], 2, "Highest scoring win should be first");
+    assert_eq!(indices[1], 1, "Second highest scoring win should be second");
+    assert_eq!(indices[2], 4, "Third highest scoring win should be third");
     
-    // Second should be next best win (seed 2: 2 hands, 1 discard)
-    assert_eq!(indices[1], 1, "Second best win should be second");
+    // Losses should be at the end, ordered by score
+    assert_eq!(indices[3], 3, "Higher scoring loss should be fourth");
+    assert_eq!(indices[4], 0, "Lower scoring loss should be last");
     
-    // Third should be (seed 3: 1 hand, 0 discards)
-    assert_eq!(indices[2], 2, "Third win should be third");
-    
-    // Losses should be at the end
-    // Loss with wasted discards (seed 4) should be worse than loss without (seed 1)
-    assert!(indices[3] == 3 || indices[4] == 3, "Losses should be at end");
+    // Verify stats
+    assert_eq!(stats.num_elites, 5);
+    assert_eq!(stats.total_trajectories, 5);
 }
 
 #[test]

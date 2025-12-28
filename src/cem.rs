@@ -22,15 +22,14 @@ use rand::SeedableRng;
 use std::cmp::Ordering;
 
 /// Key for ranking trajectories in elite selection.
-/// Implements lexicographic ordering: win > loss, then by efficiency metrics.
+/// Implements simple ordering: win > loss, then by score.
+/// 
+/// Note: We intentionally do NOT use hands_left or discards_left as tiebreakers
+/// because this can bias the model toward specific playstyles (e.g., never discarding).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EliteKey {
     /// Whether the trajectory resulted in a win
     pub is_win: bool,
-    /// Number of hands remaining (higher is better for wins)
-    pub hands_left: u8,
-    /// Adjusted discards: +discards for wins (efficiency), -discards for losses (tried harder)
-    pub discards_adjusted: i16,
     /// Final score achieved (higher is always better)
     pub score: u16,
 }
@@ -38,17 +37,8 @@ pub struct EliteKey {
 impl EliteKey {
     /// Create an elite key from a trajectory.
     pub fn from_trajectory(traj: &CEMTrajectory) -> Self {
-        let is_win = traj.is_win();
-        let discards_adjusted = if is_win {
-            traj.discards_left as i16 // More discards = more efficient win
-        } else {
-            -(traj.discards_left as i16) // Fewer discards = tried harder
-        };
-        
         Self {
-            is_win,
-            hands_left: traj.hands_left,
-            discards_adjusted,
+            is_win: traj.is_win(),
             score: traj.final_score,
         }
     }
@@ -71,19 +61,7 @@ impl Ord for EliteKey {
             _ => {}
         }
         
-        // 2. More hands left is better (for wins; losses always have 0)
-        match self.hands_left.cmp(&other.hands_left) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
-        
-        // 3. Adjusted discards (higher is better)
-        match self.discards_adjusted.cmp(&other.discards_adjusted) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
-        
-        // 4. Higher score is better
+        // 2. Higher score is better
         self.score.cmp(&other.score)
     }
 }
@@ -419,14 +397,10 @@ mod tests {
     fn test_elite_key_win_beats_loss() {
         let win = EliteKey {
             is_win: true,
-            hands_left: 0,
-            discards_adjusted: 0,
             score: 100,
         };
         let loss = EliteKey {
             is_win: false,
-            hands_left: 0,
-            discards_adjusted: 0,
             score: 200, // Higher score, but still a loss
         };
         
@@ -434,73 +408,13 @@ mod tests {
     }
 
     #[test]
-    fn test_elite_key_hands_left_tiebreaker() {
-        let more_hands = EliteKey {
-            is_win: true,
-            hands_left: 3,
-            discards_adjusted: 0,
-            score: 300,
-        };
-        let fewer_hands = EliteKey {
-            is_win: true,
-            hands_left: 1,
-            discards_adjusted: 0,
-            score: 300,
-        };
-        
-        assert!(more_hands > fewer_hands);
-    }
-
-    #[test]
-    fn test_elite_key_discards_adjusted_wins() {
-        // For wins: more discards left = more efficient
-        let efficient = EliteKey {
-            is_win: true,
-            hands_left: 2,
-            discards_adjusted: 3, // 3 discards left
-            score: 300,
-        };
-        let less_efficient = EliteKey {
-            is_win: true,
-            hands_left: 2,
-            discards_adjusted: 1, // 1 discard left
-            score: 300,
-        };
-        
-        assert!(efficient > less_efficient);
-    }
-
-    #[test]
-    fn test_elite_key_discards_adjusted_losses() {
-        // For losses: fewer discards left = tried harder = better
-        let tried_harder = EliteKey {
-            is_win: false,
-            hands_left: 0,
-            discards_adjusted: -0, // 0 discards left (tried all)
-            score: 200,
-        };
-        let gave_up = EliteKey {
-            is_win: false,
-            hands_left: 0,
-            discards_adjusted: -3, // 3 discards left (gave up)
-            score: 200,
-        };
-        
-        assert!(tried_harder > gave_up);
-    }
-
-    #[test]
-    fn test_elite_key_score_final_tiebreaker() {
+    fn test_elite_key_score_tiebreaker() {
         let high_score = EliteKey {
             is_win: true,
-            hands_left: 2,
-            discards_adjusted: 1,
             score: 500,
         };
         let low_score = EliteKey {
             is_win: true,
-            hands_left: 2,
-            discards_adjusted: 1,
             score: 300,
         };
         
@@ -531,9 +445,9 @@ mod tests {
         // Both elites should be wins
         assert_eq!(stats.elite_win_rate, 1.0);
         
-        // Best trajectory (most hands left) should be first
-        assert_eq!(indices[0], 1); // Win with 2 hands left
-        assert_eq!(indices[1], 3); // Win with 1 hand left
+        // Best trajectory (highest score) should be first
+        assert_eq!(indices[0], 1); // Win with score=350
+        assert_eq!(indices[1], 3); // Win with score=320
     }
 
     #[test]
@@ -571,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn test_select_elites_all_wins_sorted_by_efficiency() {
+    fn test_select_elites_all_wins_sorted_by_score() {
         let config = CEMConfig {
             elite_fraction: 1.0, // Select all
             min_elites: 1,
@@ -579,17 +493,17 @@ mod tests {
         };
         
         let trajectories = vec![
-            create_test_trajectory(350, 300, 1, 2), // Win, 1 hand, 2 discards
-            create_test_trajectory(400, 300, 2, 1), // Win, 2 hands, 1 discard
-            create_test_trajectory(320, 300, 2, 2), // Win, 2 hands, 2 discards
+            create_test_trajectory(350, 300, 1, 2), // Win, score=350
+            create_test_trajectory(400, 300, 2, 1), // Win, score=400
+            create_test_trajectory(320, 300, 2, 2), // Win, score=320
         ];
         
         let (indices, _stats) = select_elites(&trajectories, &config);
         
-        // Order should be: index 2 (2h, 2d), index 1 (2h, 1d), index 0 (1h, 2d)
-        assert_eq!(indices[0], 2); // Most hands + discards
-        assert_eq!(indices[1], 1); // 2 hands, 1 discard
-        assert_eq!(indices[2], 0); // 1 hand
+        // Order should be by score: 400 > 350 > 320
+        assert_eq!(indices[0], 1); // score=400
+        assert_eq!(indices[1], 0); // score=350
+        assert_eq!(indices[2], 2); // score=320
     }
 
     #[test]
@@ -625,8 +539,6 @@ mod tests {
         let key = EliteKey::from_trajectory(&traj);
         
         assert!(key.is_win);
-        assert_eq!(key.hands_left, 2);
-        assert_eq!(key.discards_adjusted, 3); // Positive for wins
         assert_eq!(key.score, 350);
     }
 
@@ -636,8 +548,6 @@ mod tests {
         let key = EliteKey::from_trajectory(&traj);
         
         assert!(!key.is_win);
-        assert_eq!(key.hands_left, 0);
-        assert_eq!(key.discards_adjusted, -2); // Negative for losses
         assert_eq!(key.score, 200);
     }
 

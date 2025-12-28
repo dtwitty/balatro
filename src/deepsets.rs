@@ -8,7 +8,7 @@
 //! Key efficiency feature: card embeddings can be cached at the start of each
 //! collection run, making rollout steps cheap (just indexing + sum).
 
-use burn::nn::{Gelu, Linear, LinearConfig};
+use burn::nn::{Gelu, LayerNorm, LayerNormConfig, Linear, LinearConfig};
 use burn::prelude::*;
 use burn::tensor::activation::softmax;
 
@@ -23,6 +23,9 @@ pub const NUM_CARDS: usize = 52;
 pub const NUM_SCALARS: usize = 3;
 
 /// DeepSets model for Balatro policy and value estimation.
+/// Dimension for action type embedding
+const ACTION_TYPE_DIM: usize = 8;
+
 #[derive(Module, Debug)]
 pub struct DeepSetsModel<B: Backend> {
     // Card embedding: maps card index to initial embedding
@@ -32,10 +35,15 @@ pub struct DeepSetsModel<B: Backend> {
     card_mlp_1: Linear<B>,
     card_mlp_2: Linear<B>,
     card_gelu: Gelu,
+    card_norm: LayerNorm<B>,
     
     // State encoder: combines scalars + hand_repr + deck_repr
     state_encoder: Linear<B>,
     state_gelu: Gelu,
+    state_norm: LayerNorm<B>,
+    
+    // Action type embedding: play vs discard
+    action_type_embedding: Linear<B>,
     
     // Policy head: takes state features + action representation
     policy_hidden: Linear<B>,
@@ -58,14 +66,19 @@ impl ModelConfig {
         let card_mlp_1 = LinearConfig::new(self.embed_dim, self.hidden_size).init(device);
         let card_mlp_2 = LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
         let card_gelu = Gelu::new();
+        let card_norm = LayerNormConfig::new(self.hidden_size).init(device);
         
         // State encoder input: scalars(3) + hand_repr(hidden) + deck_repr(hidden)
         let state_input_size = NUM_SCALARS + 2 * self.hidden_size;
         let state_encoder = LinearConfig::new(state_input_size, self.hidden_size).init(device);
         let state_gelu = Gelu::new();
+        let state_norm = LayerNormConfig::new(self.hidden_size).init(device);
         
-        // Policy head input: state_features(hidden) + action_repr(hidden) + move_type(1)
-        let policy_input_size = self.hidden_size + self.hidden_size + 1;
+        // Action type embedding: 2 types (play=0, discard=1) -> ACTION_TYPE_DIM
+        let action_type_embedding = LinearConfig::new(2, ACTION_TYPE_DIM).init(device);
+        
+        // Policy head input: state_features(hidden) + action_repr(hidden) + action_type_embed
+        let policy_input_size = self.hidden_size + self.hidden_size + ACTION_TYPE_DIM;
         let policy_hidden = LinearConfig::new(policy_input_size, self.hidden_size).init(device);
         let policy_gelu = Gelu::new();
         let policy_output = LinearConfig::new(self.hidden_size, 1).init(device);
@@ -80,8 +93,11 @@ impl ModelConfig {
             card_mlp_1,
             card_mlp_2,
             card_gelu,
+            card_norm,
             state_encoder,
             state_gelu,
+            state_norm,
+            action_type_embedding,
             policy_hidden,
             policy_gelu,
             policy_output,
@@ -101,15 +117,19 @@ impl<B: Backend> DeepSetsModel<B> {
         // Create one-hot matrix for all 52 cards: [52, 52]
         let one_hot = Tensor::<B, 2>::eye(NUM_CARDS, device);
         
-        // Pass through embedding + MLP
+        // Pass through embedding + MLP + LayerNorm
         let embedded = self.card_embedding.forward(one_hot);
         let x = self.card_mlp_1.forward(embedded);
         let x = self.card_gelu.forward(x);
         let x = self.card_mlp_2.forward(x);
-        self.card_gelu.forward(x)
+        let x = self.card_gelu.forward(x);
+        self.card_norm.forward(x)
     }
     
-    /// Sum-pool card embeddings for a card set.
+    /// Mean-pool card embeddings for a card set.
+    /// 
+    /// Uses mean pooling instead of sum to normalize by card count,
+    /// preventing scale mismatch between different-sized card sets.
     /// 
     /// # Arguments
     /// * `card_embeddings` - Cached embeddings [52, hidden_size]
@@ -136,10 +156,10 @@ impl<B: Backend> DeepSetsModel<B> {
             }
         }
         
-        // Select and sum
+        // Select and mean pool (normalize by card count)
         let idx_tensor = Tensor::<B, 1, Int>::from_ints(indices.as_slice(), device);
         let selected = card_embeddings.clone().select(0, idx_tensor);
-        selected.sum_dim(0).squeeze::<1>()
+        selected.mean_dim(0).squeeze::<1>()
     }
     
     /// Batch aggregate cards for multiple card sets.
@@ -206,14 +226,15 @@ impl<B: Backend> DeepSetsModel<B> {
         // Concatenate: [scalars, hand_repr, deck_repr]
         let combined = Tensor::cat(vec![scalars, hand_repr, deck_repr], 1);
         
-        // Process through state encoder
+        // Process through state encoder + LayerNorm
         let x = self.state_encoder.forward(combined);
-        self.state_gelu.forward(x)
+        let x = self.state_gelu.forward(x);
+        self.state_norm.forward(x)
     }
     
     /// Encode a batch of actions using cached card embeddings.
     /// 
-    /// Returns tensor [batch_size, hidden_size + 1] (action_repr + move_type)
+    /// Returns tensor [batch_size, hidden_size + ACTION_TYPE_DIM] (action_repr + action_type_embed)
     pub fn encode_actions(
         &self,
         card_embeddings: &Tensor<B, 2>,
@@ -224,22 +245,24 @@ impl<B: Backend> DeepSetsModel<B> {
         let hidden_size = card_embeddings.dims()[1];
         
         if batch_size == 0 {
-            return Tensor::zeros([0, hidden_size + 1], device);
+            return Tensor::zeros([0, hidden_size + ACTION_TYPE_DIM], device);
         }
         
-        // Extract card sets and move types
+        // Extract card sets and move types as one-hot [batch_size, 2]
         let mut card_sets: Vec<CardSet> = Vec::with_capacity(batch_size);
-        let mut move_types: Vec<f32> = Vec::with_capacity(batch_size);
+        let mut move_type_onehot: Vec<f32> = Vec::with_capacity(batch_size * 2);
         
         for action in actions {
             match action {
                 BalatroMove::Play(cards) => {
                     card_sets.push(*cards);
-                    move_types.push(1.0);
+                    move_type_onehot.push(1.0); // play
+                    move_type_onehot.push(0.0);
                 }
                 BalatroMove::Discard(cards) => {
                     card_sets.push(*cards);
-                    move_types.push(0.0);
+                    move_type_onehot.push(0.0);
+                    move_type_onehot.push(1.0); // discard
                 }
             }
         }
@@ -247,19 +270,20 @@ impl<B: Backend> DeepSetsModel<B> {
         // Aggregate action cards
         let action_repr = Self::batch_aggregate_cards(card_embeddings, &card_sets, device);
         
-        // Build move type tensor
-        let move_type_tensor = Tensor::<B, 1>::from_floats(move_types.as_slice(), device)
-            .reshape([batch_size, 1]);
+        // Embed action type: one-hot [batch_size, 2] -> [batch_size, ACTION_TYPE_DIM]
+        let move_type_tensor = Tensor::<B, 1>::from_floats(move_type_onehot.as_slice(), device)
+            .reshape([batch_size, 2]);
+        let action_type_embed = self.action_type_embedding.forward(move_type_tensor);
         
-        // Concatenate: [action_repr, move_type]
-        Tensor::cat(vec![action_repr, move_type_tensor], 1)
+        // Concatenate: [action_repr, action_type_embed]
+        Tensor::cat(vec![action_repr, action_type_embed], 1)
     }
     
     /// Forward pass for policy: score state-action pairs.
     /// 
     /// # Arguments
     /// * `state_features` - Encoded states [batch_size, hidden_size]
-    /// * `action_features` - Encoded actions [batch_size, hidden_size + 1]
+    /// * `action_features` - Encoded actions [batch_size, hidden_size + ACTION_TYPE_DIM]
     /// 
     /// Returns action scores [batch_size, 1]
     pub fn forward_policy(
@@ -512,7 +536,7 @@ mod tests {
     }
     
     #[test]
-    fn test_aggregate_is_sum_of_individual() {
+    fn test_aggregate_is_mean_of_individual() {
         let device = burn::backend::libtorch::LibTorchDevice::Cpu;
         let config = create_test_config();
         let model: DeepSetsModel<TestBackend> = config.init_deepsets(&device);
@@ -530,11 +554,11 @@ mod tests {
         let repr2 = DeepSetsModel::<TestBackend>::aggregate_cards(&embeddings, single2, &device);
         let repr_combined = DeepSetsModel::<TestBackend>::aggregate_cards(&embeddings, combined, &device);
         
-        // Combined should equal sum of individuals
-        let sum = repr1 + repr2;
-        let diff = (repr_combined - sum).abs().sum().into_scalar().elem::<f32>();
+        // Combined should equal mean of individuals (sum / 2)
+        let mean = (repr1 + repr2) / 2.0;
+        let diff = (repr_combined - mean).abs().sum().into_scalar().elem::<f32>();
         
-        assert!(diff < 1e-5, "Aggregate should be sum of individual embeddings");
+        assert!(diff < 1e-5, "Aggregate should be mean of individual embeddings");
     }
     
     #[test]
@@ -585,7 +609,7 @@ mod tests {
         let dims = encoded.dims();
         
         assert_eq!(dims[0], 1);
-        assert_eq!(dims[1], config.hidden_size + 1);
+        assert_eq!(dims[1], config.hidden_size + ACTION_TYPE_DIM);
     }
     
     #[test]
@@ -602,7 +626,7 @@ mod tests {
         let dims = encoded.dims();
         
         assert_eq!(dims[0], 1);
-        assert_eq!(dims[1], config.hidden_size + 1);
+        assert_eq!(dims[1], config.hidden_size + ACTION_TYPE_DIM);
     }
     
     #[test]

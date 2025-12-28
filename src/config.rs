@@ -58,9 +58,9 @@ pub struct CollectionConfig {
 impl Default for CollectionConfig {
     fn default() -> Self {
         Self {
-            num_seeds: 32,
+            num_seeds: 256,
             games_per_seed: 16,
-            temperature: 0.5, // Moderate exploration for CEM
+            temperature: 1.0, // Higher exploration to prevent collapse
             target_score: 300,
             initial_hand_size: 8,
             initial_hands: 4,
@@ -109,7 +109,7 @@ impl Default for CEMConfig {
             batch_size: 64,
             weight_decay: 1e-4,
             max_grad_norm: 1.0,
-            entropy_coef: 0.01,
+            entropy_coef: 1.0,
         }
     }
 }
@@ -142,7 +142,7 @@ pub struct CurriculumConfig {
 impl Default for CurriculumConfig {
     fn default() -> Self {
         Self {
-            start_target: 150,
+            start_target: 600,
             end_target: 1000,
             advance_threshold: 0.50,
             eval_window: 5,

@@ -47,13 +47,13 @@ struct Args {
     hidden_size: usize,
 
     // === Collection Settings ===
-    #[arg(long, default_value_t = 32, help = "Number of distinct seeds per iteration")]
+    #[arg(long, default_value_t = 128, help = "Number of distinct seeds per iteration")]
     num_seeds: usize,
 
-    #[arg(long, default_value_t = 16, help = "Number of games per seed")]
+    #[arg(long, default_value_t = 8, help = "Number of games per seed")]
     games_per_seed: usize,
 
-    #[arg(long, default_value_t = 0.5, help = "Softmax temperature for action sampling")]
+    #[arg(long, default_value_t = 1.0, help = "Softmax temperature for action sampling")]
     temperature: f64,
 
     #[arg(long, default_value_t = 8, help = "Initial number of cards in hand")]
@@ -66,7 +66,7 @@ struct Args {
     initial_discards: u8,
 
     // === CEM Training Settings ===
-    #[arg(long, default_value_t = 0.1, help = "Fraction of trajectories to use as elites")]
+    #[arg(long, default_value_t = 0.2, help = "Fraction of trajectories to use as elites")]
     elite_fraction: f64,
 
     #[arg(long, default_value_t = 10, help = "Minimum number of elite trajectories")]
@@ -81,11 +81,11 @@ struct Args {
     #[arg(long, default_value_t = 64, help = "Training batch size")]
     batch_size: usize,
 
-    #[arg(long, default_value_t = 0.01, help = "Entropy coefficient")]
+    #[arg(long, default_value_t = 1.0, help = "Entropy coefficient")]
     entropy_coef: f64,
 
     // === Curriculum Settings ===
-    #[arg(long, default_value_t = 150, help = "Starting target score")]
+    #[arg(long, default_value_t = 250, help = "Starting target score")]
     start_target: u16,
 
     #[arg(long, default_value_t = 1000, help = "Maximum target score")]

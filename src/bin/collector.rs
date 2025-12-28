@@ -192,56 +192,110 @@ impl CollectionStats {
     }
 }
 
-/// Collect a single trajectory using cached embeddings
-fn collect_trajectory<B: Backend>(
-    initial_state: BalatroState,
+/// An active game being collected
+struct ActiveGame {
+    state: BalatroState,
+    trajectory: CEMTrajectory,
+    rng: WyRand,
+}
+
+/// Collect multiple trajectories in parallel using batched inference.
+/// 
+/// This runs all games in lockstep, batching inference across all active games
+/// at each step for much better GPU utilization.
+fn collect_trajectories_batched<B: Backend>(
+    initial_states: Vec<(BalatroState, u64, WyRand)>,
     model: &DeepSetsModel<B>,
     card_embeddings: &Tensor<B, 2>,
     device: &B::Device,
-    rng: &mut WyRand,
     temperature: f64,
-    seed: u64,
-) -> CEMTrajectory {
-    let mut trajectory = CEMTrajectory::new(initial_state.target_score, seed);
-    let mut state = initial_state;
-
-    loop {
-        // Check for terminal state
-        if state.outcome() != Outcome::Undecided {
-            trajectory.finalize(state.score, state.hands_left, state.discards_left);
+) -> Vec<CEMTrajectory> {
+    let total_games = initial_states.len();
+    if total_games == 0 {
+        return vec![];
+    }
+    
+    // Initialize all active games
+    let mut active_games: Vec<ActiveGame> = initial_states
+        .into_iter()
+        .map(|(state, seed, rng)| ActiveGame {
+            trajectory: CEMTrajectory::new(state.target_score, seed),
+            state,
+            rng,
+        })
+        .collect();
+    
+    let mut finished_trajectories: Vec<CEMTrajectory> = Vec::with_capacity(total_games);
+    
+    // Run games in lockstep until all are finished
+    while !active_games.is_empty() {
+        // Separate finished and ongoing games
+        let mut still_active = Vec::new();
+        let mut need_inference = Vec::new();
+        
+        for mut game in active_games {
+            if game.state.outcome() != Outcome::Undecided {
+                // Game is finished
+                game.trajectory.finalize(
+                    game.state.score,
+                    game.state.hands_left,
+                    game.state.discards_left,
+                );
+                finished_trajectories.push(game.trajectory);
+            } else {
+                let legal_moves: Vec<BalatroMove> = game.state.legal_moves().collect();
+                if legal_moves.is_empty() {
+                    // No legal moves - finalize
+                    game.trajectory.finalize(
+                        game.state.score,
+                        game.state.hands_left,
+                        game.state.discards_left,
+                    );
+                    finished_trajectories.push(game.trajectory);
+                } else {
+                    need_inference.push((game, legal_moves));
+                }
+            }
+        }
+        
+        if need_inference.is_empty() {
             break;
         }
-
-        let legal_moves: Vec<BalatroMove> = state.legal_moves().collect();
-        if legal_moves.is_empty() {
-            trajectory.finalize(state.score, state.hands_left, state.discards_left);
-            break;
-        }
-
-        // Get action probabilities using cached embeddings
-        let probs = model.action_probabilities(
+        
+        // Batch inference for all games that need it
+        let states: Vec<&BalatroState> = need_inference.iter().map(|(g, _)| &g.state).collect();
+        let actions_per_state: Vec<Vec<BalatroMove>> = need_inference.iter().map(|(_, a)| a.clone()).collect();
+        
+        let all_probs = model.batch_action_probabilities(
             card_embeddings,
-            &state,
-            &legal_moves,
+            &states,
+            &actions_per_state,
             temperature,
             device,
         );
-
-        // Sample action
-        let action_idx = sample_from_distribution(&probs, rng);
-
-        // Record step
-        trajectory.add_step(CEMStep {
-            state: state.clone(),
-            action_index: action_idx,
-        });
-
-        // Apply action
-        let chosen_action = legal_moves[action_idx];
-        state = state.apply_move(chosen_action, rng);
+        
+        // Process each game with its probabilities
+        for ((mut game, legal_moves), probs) in need_inference.into_iter().zip(all_probs) {
+            // Sample action
+            let action_idx = sample_from_distribution(&probs, &mut game.rng);
+            
+            // Record step
+            game.trajectory.add_step(CEMStep {
+                state: game.state.clone(),
+                action_index: action_idx,
+            });
+            
+            // Apply action
+            let chosen_action = legal_moves[action_idx];
+            game.state = game.state.apply_move(chosen_action, &mut game.rng);
+            
+            still_active.push(game);
+        }
+        
+        active_games = still_active;
     }
-
-    trajectory
+    
+    finished_trajectories
 }
 
 /// Sample an action index from a probability distribution
@@ -311,16 +365,15 @@ fn main() {
     let card_embeddings = model.compute_all_card_embeddings(&device);
     eprintln!("Cached card embeddings");
 
-    let mut trajectories = Vec::with_capacity(total_games);
-    let mut stats = CollectionStats::default();
-
-    // Collect games with fixed seed pools
+    // Prepare all initial states upfront
+    let mut initial_states: Vec<(BalatroState, u64, WyRand)> = Vec::with_capacity(total_games);
+    let mut game_counter = 0u64;
+    
     for seed_idx in 0..args.num_seeds {
         let game_seed = args.base_seed + seed_idx as u64;
         
         for _game_idx in 0..args.games_per_seed {
             // Each game within a seed uses the same deck shuffle seed
-            // but different action sampling randomness
             let mut game_rng = WyRand::new(game_seed);
             
             let initial_state = create_initial_state(
@@ -331,27 +384,27 @@ fn main() {
                 &mut game_rng,
             );
 
-            // Use a different RNG for action sampling (based on trajectory count)
-            let mut action_rng = WyRand::new(args.base_seed.wrapping_add(trajectories.len() as u64 * 1000));
-
-            let trajectory = collect_trajectory(
-                initial_state,
-                &model,
-                &card_embeddings,
-                &device,
-                &mut action_rng,
-                args.temperature,
-                game_seed,
-            );
-
-            stats.record_trajectory(&trajectory);
-            trajectories.push(trajectory);
+            // Use a different RNG for action sampling
+            let action_rng = WyRand::new(args.base_seed.wrapping_add(game_counter * 1000));
+            
+            initial_states.push((initial_state, game_seed, action_rng));
+            game_counter += 1;
         }
+    }
 
-        // Progress indication
-        if (seed_idx + 1) % (args.num_seeds / 4).max(1) == 0 {
-            eprint!(".");
-        }
+    // Collect all trajectories using batched inference
+    let trajectories = collect_trajectories_batched(
+        initial_states,
+        &model,
+        &card_embeddings,
+        &device,
+        args.temperature,
+    );
+    
+    // Compute statistics
+    let mut stats = CollectionStats::default();
+    for trajectory in &trajectories {
+        stats.record_trajectory(trajectory);
     }
     eprintln!(" done");
 

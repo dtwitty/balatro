@@ -102,7 +102,7 @@ struct Args {
     log_seed_breakdown: bool,
 
     // === Device ===
-    #[arg(long, default_value = "mps", help = "Device: cpu or mps")]
+    #[arg(long, default_value = "cpu", help = "Device: cpu or mps (cpu is faster for small batches)")]
     device: String,
 }
 

@@ -326,6 +326,108 @@ impl<B: Backend> DeepSetsModel<B> {
         
         probs.to_data().to_vec::<f32>().unwrap()
     }
+    
+    /// Compute action probabilities for multiple states in a single batched forward pass.
+    /// 
+    /// This is much more efficient than calling `action_probabilities` repeatedly
+    /// because it batches all state encoding and policy forward passes together.
+    /// 
+    /// # Arguments
+    /// * `card_embeddings` - Cached embeddings [52, hidden_size]
+    /// * `states` - Slice of game states
+    /// * `actions_per_state` - For each state, the available actions
+    /// * `temperature` - Softmax temperature
+    /// 
+    /// # Returns
+    /// Vector of probability vectors, one per state
+    pub fn batch_action_probabilities(
+        &self,
+        card_embeddings: &Tensor<B, 2>,
+        states: &[&BalatroState],
+        actions_per_state: &[Vec<BalatroMove>],
+        temperature: f64,
+        device: &B::Device,
+    ) -> Vec<Vec<f32>> {
+        let batch_size = states.len();
+        if batch_size == 0 {
+            return vec![];
+        }
+        
+        debug_assert_eq!(states.len(), actions_per_state.len());
+        
+        // Count total actions and track offsets
+        let action_counts: Vec<usize> = actions_per_state.iter().map(|a| a.len()).collect();
+        let total_actions: usize = action_counts.iter().sum();
+        
+        if total_actions == 0 {
+            return action_counts.iter().map(|_| vec![]).collect();
+        }
+        
+        // Encode all states at once: [batch_size, hidden_size]
+        let state_features = self.encode_states(card_embeddings, states, device);
+        
+        // Build expansion indices to replicate each state for its actions
+        let mut expansion_indices: Vec<i32> = Vec::with_capacity(total_actions);
+        for (state_idx, &num_actions) in action_counts.iter().enumerate() {
+            for _ in 0..num_actions {
+                expansion_indices.push(state_idx as i32);
+            }
+        }
+        
+        let expansion_tensor = Tensor::<B, 1, Int>::from_ints(expansion_indices.as_slice(), device);
+        let expanded_states = state_features.select(0, expansion_tensor);
+        
+        // Flatten all actions and encode together
+        let all_actions: Vec<BalatroMove> = actions_per_state.iter().flatten().copied().collect();
+        let action_features = self.encode_actions(card_embeddings, &all_actions, device);
+        
+        // Single batched forward pass for all state-action pairs
+        let all_scores = self.forward_policy(expanded_states, action_features);
+        let all_scores_flat = all_scores.flatten::<1>(0, 1);
+        
+        // Apply temperature
+        let scaled_scores = all_scores_flat / temperature;
+        
+        // Compute softmax per state using padded tensor approach
+        let max_actions = *action_counts.iter().max().unwrap_or(&1);
+        
+        // Build scatter indices and validity mask
+        let mut scatter_indices: Vec<i32> = Vec::with_capacity(total_actions);
+        let mut valid_mask_data = vec![0.0f32; batch_size * max_actions];
+        
+        for (state_idx, &num_actions) in action_counts.iter().enumerate() {
+            for action_idx in 0..num_actions {
+                scatter_indices.push((state_idx * max_actions + action_idx) as i32);
+                valid_mask_data[state_idx * max_actions + action_idx] = 1.0;
+            }
+        }
+        
+        let valid_mask = Tensor::<B, 1>::from_floats(valid_mask_data.as_slice(), device)
+            .reshape([batch_size, max_actions]);
+        let invalid_bias = (valid_mask.clone() - 1.0) * 1e9;
+        
+        // Scatter scores into padded tensor
+        let zero_base = Tensor::<B, 1>::zeros([batch_size * max_actions], device);
+        let scatter_idx_tensor = Tensor::<B, 1, Int>::from_ints(scatter_indices.as_slice(), device);
+        let padded_scores_flat = zero_base.scatter(0, scatter_idx_tensor, scaled_scores, burn::tensor::IndexingUpdateOp::Add);
+        let padded_scores = padded_scores_flat.reshape([batch_size, max_actions]) + invalid_bias;
+        
+        // Softmax per row
+        let probs = softmax(padded_scores, 1) * valid_mask;
+        
+        // Extract results back to CPU
+        let probs_data = probs.to_data().to_vec::<f32>().unwrap();
+        
+        // Split into per-state probability vectors
+        let mut result = Vec::with_capacity(batch_size);
+        for (state_idx, &num_actions) in action_counts.iter().enumerate() {
+            let start = state_idx * max_actions;
+            let state_probs: Vec<f32> = probs_data[start..start + num_actions].to_vec();
+            result.push(state_probs);
+        }
+        
+        result
+    }
 }
 
 #[cfg(test)]
@@ -639,5 +741,82 @@ mod tests {
         let probs = model.action_probabilities(&embeddings, &state, &actions, 1.0, &device);
         
         assert!(probs.is_empty());
+    }
+    
+    #[test]
+    fn test_batch_action_probabilities_matches_sequential() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let config = create_test_config();
+        let model: DeepSetsModel<TestBackend> = config.init_deepsets(&device);
+        
+        let embeddings = model.compute_all_card_embeddings(&device);
+        
+        // Create multiple different states
+        let state1 = create_test_state();
+        let mut state2 = create_test_state();
+        state2.score = 200;
+        state2.hands_left = 2;
+        let mut state3 = create_test_state();
+        state3.discards_left = 1;
+        
+        // Different action sets for each state
+        let cards1 = CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace));
+        let cards2 = CardSet::empty().insert(Card::new(Suit::Hearts, Rank::King));
+        let cards3 = CardSet::empty()
+            .insert(Card::new(Suit::Diamonds, Rank::Queen))
+            .insert(Card::new(Suit::Clubs, Rank::Queen));
+        
+        let actions1 = vec![BalatroMove::Play(cards1), BalatroMove::Discard(cards1)];
+        let actions2 = vec![BalatroMove::Play(cards2), BalatroMove::Play(cards3), BalatroMove::Discard(cards2)];
+        let actions3 = vec![BalatroMove::Play(cards1)];
+        
+        let temperature = 0.5;
+        
+        // Get sequential results
+        let seq1 = model.action_probabilities(&embeddings, &state1, &actions1, temperature, &device);
+        let seq2 = model.action_probabilities(&embeddings, &state2, &actions2, temperature, &device);
+        let seq3 = model.action_probabilities(&embeddings, &state3, &actions3, temperature, &device);
+        
+        // Get batched results
+        let states = vec![&state1, &state2, &state3];
+        let actions_per_state = vec![actions1.clone(), actions2.clone(), actions3.clone()];
+        let batch_results = model.batch_action_probabilities(
+            &embeddings,
+            &states,
+            &actions_per_state,
+            temperature,
+            &device,
+        );
+        
+        // Verify they match
+        assert_eq!(batch_results.len(), 3);
+        assert_eq!(batch_results[0].len(), seq1.len());
+        assert_eq!(batch_results[1].len(), seq2.len());
+        assert_eq!(batch_results[2].len(), seq3.len());
+        
+        for (b, s) in batch_results[0].iter().zip(seq1.iter()) {
+            assert!((b - s).abs() < 1e-5, "State 1 mismatch: batch={}, seq={}", b, s);
+        }
+        for (b, s) in batch_results[1].iter().zip(seq2.iter()) {
+            assert!((b - s).abs() < 1e-5, "State 2 mismatch: batch={}, seq={}", b, s);
+        }
+        for (b, s) in batch_results[2].iter().zip(seq3.iter()) {
+            assert!((b - s).abs() < 1e-5, "State 3 mismatch: batch={}, seq={}", b, s);
+        }
+    }
+    
+    #[test]
+    fn test_batch_action_probabilities_empty() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let config = create_test_config();
+        let model: DeepSetsModel<TestBackend> = config.init_deepsets(&device);
+        
+        let embeddings = model.compute_all_card_embeddings(&device);
+        
+        let states: Vec<&BalatroState> = vec![];
+        let actions: Vec<Vec<BalatroMove>> = vec![];
+        
+        let result = model.batch_action_probabilities(&embeddings, &states, &actions, 1.0, &device);
+        assert!(result.is_empty());
     }
 }

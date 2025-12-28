@@ -4,6 +4,8 @@
 //! Each card set is represented as a 52-element binary vector where
 //! element i is 1.0 if card i is present, 0.0 otherwise.
 
+#![allow(dead_code)]
+
 use crate::low_level::CardSet;
 
 /// Dimension of card set encoding (one bit per card)

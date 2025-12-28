@@ -7,6 +7,8 @@
 //! Since poker hand rankings are mostly suit-agnostic, we can permute suits
 //! to create equivalent training examples (6x data with reduced permutations).
 
+#![allow(dead_code)]
+
 use crate::low_level::SuitPermutation;
 use crate::trajectory::{create_hindsight_trajectory, GameStep, GameTrajectory};
 

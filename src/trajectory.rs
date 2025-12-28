@@ -11,6 +11,8 @@
 //! Game Play → GameTrajectory → (augmentation) → EncodedTrajectory → Training
 //! ```
 
+#![allow(dead_code)]
+
 use crate::game::{BalatroMove, BalatroState};
 use serde::{Deserialize, Serialize};
 

@@ -4,6 +4,8 @@
 //! (Proximal Policy Optimization). It works directly with GameTrajectory
 //! and performs encoding on-the-fly during training batches.
 
+#![allow(dead_code)]
+
 use crate::rl;
 use crate::trajectory::GameTrajectory;
 use crate::util::get_memory_mb;
@@ -43,7 +45,7 @@ pub fn train_ppo<B: AutodiffBackend>(
     model: rl::Model<B>,
     trajectories: &[GameTrajectory],
     config: &rl::PPOConfig,
-    model_config: &rl::ModelConfig,
+    _model_config: &rl::ModelConfig,
     optim: &mut impl Optimizer<rl::Model<B>, B>,
     device: &B::Device,
 ) -> (rl::Model<B>, TrainingInfo) {
@@ -122,7 +124,7 @@ pub fn train_ppo<B: AutodiffBackend>(
             get_memory_mb()
         );
 
-        for (batch_idx, batch_indices) in indices.chunks(config.batch_size).enumerate() {
+        for batch_indices in indices.chunks(config.batch_size) {
             let batch_size = batch_indices.len();
 
             // Gather batch data

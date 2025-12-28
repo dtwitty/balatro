@@ -9,6 +9,8 @@
 //! The model accepts card indices directly and performs embedding lookup
 //! on the GPU as part of the forward pass.
 
+#![allow(dead_code)]
+
 use burn::prelude::{Backend, Config, Module, Tensor};
 use crate::embedding::{encode_cardset_binary, CARD_SET_DIM};
 use crate::game::{BalatroMove, BalatroState};

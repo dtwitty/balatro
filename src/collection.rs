@@ -4,6 +4,8 @@
 //! objects that represent complete game episodes. These trajectories contain
 //! game-level objects (BalatroState, BalatroMove) and are used directly for training.
 
+#![allow(dead_code)]
+
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::rl;
 use crate::trajectory::{GameStep, GameTrajectory};

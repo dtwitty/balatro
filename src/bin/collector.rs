@@ -8,7 +8,6 @@ use balatro::curriculum::{CurriculumManager, Scenario};
 use balatro::game::BalatroState;
 use balatro::low_level::CardSet;
 use balatro::rl::{Model, ModelConfig};
-use balatro::trajectory::GameTrajectory;
 use burn::module::Module;
 use burn::record::{FullPrecisionSettings, NamedMpkFileRecorder};
 use clap::Parser;
@@ -95,7 +94,7 @@ fn main() {
     let mut rng = WyRand::new(args.seed);
 
     // Create curriculum manager for scenario sampling
-    let mut curriculum = CurriculumManager::new(
+    let curriculum = CurriculumManager::new(
         args.target_score,
         args.target_score,
         100,

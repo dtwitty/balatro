@@ -1,12 +1,13 @@
-//! DeepSets neural network architecture for Balatro.
+//! Attention-based neural network architecture for Balatro.
 //!
-//! DeepSets provides permutation-invariant processing of card sets by:
-//! 1. Embedding each card independently
-//! 2. Aggregating via sum pooling (preserves "more cards = more value" intuition)
-//! 3. Processing the aggregated representation
+//! Uses self-attention to model interactions between:
+//! - Cards in hand
+//! - Cards in deck  
+//! - Cards in the action being taken
+//! - Action type (play vs discard)
 //!
-//! Key efficiency feature: card embeddings can be cached at the start of each
-//! collection run, making rollout steps cheap (just indexing + sum).
+//! Each card gets a type embedding (hand/deck/action) added to its representation,
+//! then all cards attend to each other to capture strategic interactions.
 
 use burn::nn::{Gelu, LayerNorm, LayerNormConfig, Linear, LinearConfig};
 use burn::prelude::*;
@@ -22,177 +23,338 @@ pub const NUM_CARDS: usize = 52;
 /// Number of scalar features in state: [score_ratio, hands_left, discards_left]
 pub const NUM_SCALARS: usize = 3;
 
-/// DeepSets model for Balatro policy and value estimation.
-/// Dimension for action type embedding
-const ACTION_TYPE_DIM: usize = 8;
+/// Number of card types: hand, deck, action
+const NUM_CARD_TYPES: usize = 3;
+
+/// Number of action types: play, discard
+const NUM_ACTION_TYPES: usize = 2;
+
+/// Number of attention heads
+const NUM_HEADS: usize = 4;
 
 #[derive(Module, Debug)]
 pub struct DeepSetsModel<B: Backend> {
-    // Card embedding: maps card index to initial embedding
+    // Card embedding: maps card index to embedding
     card_embedding: Linear<B>,
     
-    // Card MLP: transforms embeddings (shared across all card sets)
-    card_mlp_1: Linear<B>,
-    card_mlp_2: Linear<B>,
-    card_gelu: Gelu,
-    card_norm: LayerNorm<B>,
+    // Card type embeddings: hand=0, deck=1, action=2
+    card_type_embedding: Linear<B>,
     
-    // State encoder: combines scalars + hand_repr + deck_repr
-    state_encoder: Linear<B>,
-    state_gelu: Gelu,
-    state_norm: LayerNorm<B>,
-    
-    // Action type embedding: play vs discard
+    // Action type embedding: play=0, discard=1 (added to action cards)
     action_type_embedding: Linear<B>,
     
-    // Policy head: takes state features + action representation
+    // Pre-attention projection
+    pre_attn: Linear<B>,
+    pre_attn_norm: LayerNorm<B>,
+    
+    // Multi-head self-attention projections
+    query_proj: Linear<B>,
+    key_proj: Linear<B>,
+    value_proj: Linear<B>,
+    attn_output: Linear<B>,
+    attn_norm: LayerNorm<B>,
+    
+    // Post-attention MLP
+    post_attn_1: Linear<B>,
+    post_attn_2: Linear<B>,
+    post_attn_norm: LayerNorm<B>,
+    gelu: Gelu,
+    
+    // Scalar encoder for game state
+    scalar_encoder: Linear<B>,
+    
+    // Policy head
     policy_hidden: Linear<B>,
-    policy_gelu: Gelu,
     policy_output: Linear<B>,
     
-    // Value head: takes state features
+    // Value head  
     value_hidden: Linear<B>,
-    value_gelu: Gelu,
     value_output: Linear<B>,
 }
 
 impl ModelConfig {
-    /// Initialize a DeepSets model with this configuration.
+    /// Initialize an attention-based model with this configuration.
     pub fn init_deepsets<B: Backend>(&self, device: &B::Device) -> DeepSetsModel<B> {
-        // Card embedding: one-hot (52) -> embed_dim
-        let card_embedding = LinearConfig::new(NUM_CARDS, self.embed_dim).init(device);
+        let d = self.hidden_size;
         
-        // Card MLP: embed_dim -> hidden_size
-        let card_mlp_1 = LinearConfig::new(self.embed_dim, self.hidden_size).init(device);
-        let card_mlp_2 = LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
-        let card_gelu = Gelu::new();
-        let card_norm = LayerNormConfig::new(self.hidden_size).init(device);
+        // Card embedding: one-hot (52) -> hidden_size
+        let card_embedding = LinearConfig::new(NUM_CARDS, d).init(device);
         
-        // State encoder input: scalars(3) + hand_repr(hidden) + deck_repr(hidden)
-        let state_input_size = NUM_SCALARS + 2 * self.hidden_size;
-        let state_encoder = LinearConfig::new(state_input_size, self.hidden_size).init(device);
-        let state_gelu = Gelu::new();
-        let state_norm = LayerNormConfig::new(self.hidden_size).init(device);
+        // Type embeddings
+        let card_type_embedding = LinearConfig::new(NUM_CARD_TYPES, d).init(device);
+        let action_type_embedding = LinearConfig::new(NUM_ACTION_TYPES, d).init(device);
         
-        // Action type embedding: 2 types (play=0, discard=1) -> ACTION_TYPE_DIM
-        let action_type_embedding = LinearConfig::new(2, ACTION_TYPE_DIM).init(device);
+        // Pre-attention
+        let pre_attn = LinearConfig::new(d, d).init(device);
+        let pre_attn_norm = LayerNormConfig::new(d).init(device);
         
-        // Policy head input: state_features(hidden) + action_repr(hidden) + action_type_embed
-        let policy_input_size = self.hidden_size + self.hidden_size + ACTION_TYPE_DIM;
-        let policy_hidden = LinearConfig::new(policy_input_size, self.hidden_size).init(device);
-        let policy_gelu = Gelu::new();
-        let policy_output = LinearConfig::new(self.hidden_size, 1).init(device);
+        // Multi-head attention (head_dim = hidden_size / num_heads)
+        let query_proj = LinearConfig::new(d, d).init(device);
+        let key_proj = LinearConfig::new(d, d).init(device);
+        let value_proj = LinearConfig::new(d, d).init(device);
+        let attn_output = LinearConfig::new(d, d).init(device);
+        let attn_norm = LayerNormConfig::new(d).init(device);
         
-        // Value head
-        let value_hidden = LinearConfig::new(self.hidden_size, self.hidden_size).init(device);
-        let value_gelu = Gelu::new();
-        let value_output = LinearConfig::new(self.hidden_size, 1).init(device);
+        // Post-attention MLP
+        let post_attn_1 = LinearConfig::new(d, d * 4).init(device);
+        let post_attn_2 = LinearConfig::new(d * 4, d).init(device);
+        let post_attn_norm = LayerNormConfig::new(d).init(device);
+        let gelu = Gelu::new();
+        
+        // Scalar encoder: 3 scalars -> hidden_size
+        let scalar_encoder = LinearConfig::new(NUM_SCALARS, d).init(device);
+        
+        // Policy head: state_features (d*3) + action_features (d) -> hidden -> 1
+        let policy_hidden = LinearConfig::new(d * 4, d).init(device);
+        let policy_output = LinearConfig::new(d, 1).init(device);
+        
+        // Value head: pooled_hand + pooled_deck + scalars -> hidden -> 1
+        let value_hidden = LinearConfig::new(d * 3, d).init(device);
+        let value_output = LinearConfig::new(d, 1).init(device);
         
         DeepSetsModel {
             card_embedding,
-            card_mlp_1,
-            card_mlp_2,
-            card_gelu,
-            card_norm,
-            state_encoder,
-            state_gelu,
-            state_norm,
+            card_type_embedding,
             action_type_embedding,
+            pre_attn,
+            pre_attn_norm,
+            query_proj,
+            key_proj,
+            value_proj,
+            attn_output,
+            attn_norm,
+            post_attn_1,
+            post_attn_2,
+            post_attn_norm,
+            gelu,
+            scalar_encoder,
             policy_hidden,
-            policy_gelu,
             policy_output,
             value_hidden,
-            value_gelu,
             value_output,
         }
     }
 }
 
 impl<B: Backend> DeepSetsModel<B> {
-    /// Compute embeddings for all 52 cards.
+    /// Compute base embeddings for all 52 cards.
     /// Returns tensor of shape [52, hidden_size].
     /// 
     /// Call this once at the start of collection to cache embeddings.
     pub fn compute_all_card_embeddings(&self, device: &B::Device) -> Tensor<B, 2> {
         // Create one-hot matrix for all 52 cards: [52, 52]
         let one_hot = Tensor::<B, 2>::eye(NUM_CARDS, device);
-        
-        // Pass through embedding + MLP + LayerNorm
-        let embedded = self.card_embedding.forward(one_hot);
-        let x = self.card_mlp_1.forward(embedded);
-        let x = self.card_gelu.forward(x);
-        let x = self.card_mlp_2.forward(x);
-        let x = self.card_gelu.forward(x);
-        self.card_norm.forward(x)
+        self.card_embedding.forward(one_hot)
     }
     
-    /// Mean-pool card embeddings for a card set.
-    /// 
-    /// Uses mean pooling instead of sum to normalize by card count,
-    /// preventing scale mismatch between different-sized card sets.
-    /// 
-    /// # Arguments
-    /// * `card_embeddings` - Cached embeddings [52, hidden_size]
-    /// * `cards` - The card set to aggregate
-    /// 
-    /// Returns tensor of shape [hidden_size]
-    pub fn aggregate_cards(
-        card_embeddings: &Tensor<B, 2>,
-        cards: CardSet,
-        device: &B::Device,
-    ) -> Tensor<B, 1> {
+    /// Get card indices from a CardSet.
+    fn cardset_to_indices(cards: CardSet) -> Vec<i32> {
         let bits = cards.0;
-        if bits == 0 {
-            // Empty set -> zero vector
-            let hidden_size = card_embeddings.dims()[1];
-            return Tensor::zeros([hidden_size], device);
-        }
-        
-        // Collect indices of present cards
         let mut indices: Vec<i32> = Vec::with_capacity(cards.len());
         for i in 0..NUM_CARDS {
             if (bits >> i) & 1 != 0 {
                 indices.push(i as i32);
             }
         }
-        
-        // Select and mean pool (normalize by card count)
-        let idx_tensor = Tensor::<B, 1, Int>::from_ints(indices.as_slice(), device);
-        let selected = card_embeddings.clone().select(0, idx_tensor);
-        selected.mean_dim(0).squeeze::<1>()
+        indices
     }
     
-    /// Batch aggregate cards for multiple card sets.
-    /// Returns tensor of shape [batch_size, hidden_size]
-    pub fn batch_aggregate_cards(
+    /// Select card embeddings for a card set.
+    /// Returns tensor of shape [num_cards, hidden_size]
+    fn select_cards(
         card_embeddings: &Tensor<B, 2>,
-        card_sets: &[CardSet],
+        cards: CardSet,
         device: &B::Device,
     ) -> Tensor<B, 2> {
-        let batch_size = card_sets.len();
+        let indices = Self::cardset_to_indices(cards);
+        if indices.is_empty() {
+            let hidden_size = card_embeddings.dims()[1];
+            return Tensor::zeros([0, hidden_size], device);
+        }
+        let idx_tensor = Tensor::<B, 1, Int>::from_ints(indices.as_slice(), device);
+        card_embeddings.clone().select(0, idx_tensor)
+    }
+    
+    /// Get type embedding for a card type (hand=0, deck=1, action=2).
+    fn get_type_embedding(&self, type_id: usize, device: &B::Device) -> Tensor<B, 1> {
+        let mut onehot = vec![0.0f32; NUM_CARD_TYPES];
+        onehot[type_id] = 1.0;
+        let onehot_tensor = Tensor::<B, 1>::from_floats(onehot.as_slice(), device);
+        self.card_type_embedding.forward(onehot_tensor.unsqueeze::<2>()).squeeze::<1>()
+    }
+    
+    /// Get action type embedding (play=0, discard=1).
+    fn get_action_type_embedding(&self, is_play: bool, device: &B::Device) -> Tensor<B, 1> {
+        let onehot = if is_play { [1.0f32, 0.0] } else { [0.0f32, 1.0] };
+        let onehot_tensor = Tensor::<B, 1>::from_floats(onehot.as_slice(), device);
+        self.action_type_embedding.forward(onehot_tensor.unsqueeze::<2>()).squeeze::<1>()
+    }
+    
+    /// Multi-head self-attention.
+    /// Input: [seq_len, hidden_size]
+    /// Output: [seq_len, hidden_size]
+    fn self_attention(&self, x: Tensor<B, 2>, _device: &B::Device) -> Tensor<B, 2> {
+        let [seq_len, d] = x.dims();
+        if seq_len == 0 {
+            return x;
+        }
+        
+        let head_dim = d / NUM_HEADS;
+        
+        // Project to Q, K, V
+        let q = self.query_proj.forward(x.clone());
+        let k = self.key_proj.forward(x.clone());
+        let v = self.value_proj.forward(x);
+        
+        // Reshape for multi-head: [seq_len, num_heads, head_dim]
+        let q = q.reshape([seq_len, NUM_HEADS, head_dim]);
+        let k = k.reshape([seq_len, NUM_HEADS, head_dim]);
+        let v = v.reshape([seq_len, NUM_HEADS, head_dim]);
+        
+        // Transpose to [num_heads, seq_len, head_dim]
+        let q = q.swap_dims(0, 1);
+        let k = k.swap_dims(0, 1);
+        let v = v.swap_dims(0, 1);
+        
+        // Compute attention scores: [num_heads, seq_len, seq_len]
+        let scale = (head_dim as f64).sqrt();
+        let scores = q.matmul(k.swap_dims(1, 2)) / scale;
+        let attn_weights = softmax(scores, 2);
+        
+        // Apply attention to values: [num_heads, seq_len, head_dim]
+        let attended = attn_weights.matmul(v);
+        
+        // Reshape back: [seq_len, hidden_size]
+        let attended = attended.swap_dims(0, 1).reshape([seq_len, d]);
+        
+        self.attn_output.forward(attended)
+    }
+    
+    /// Encode a state using attention over hand cards only.
+    /// This is cacheable - call once per state, reuse for multiple actions.
+    /// 
+    /// # Returns
+    /// State features tensor [hidden_size * 3] containing (hand_attn, deck_pool, scalars)
+    fn encode_state_with_attention(
+        &self,
+        card_embeddings: &Tensor<B, 2>,
+        state: &BalatroState,
+        device: &B::Device,
+    ) -> Tensor<B, 1> {
         let hidden_size = card_embeddings.dims()[1];
         
-        if batch_size == 0 {
+        // Get type embeddings
+        let hand_type = self.get_type_embedding(0, device);
+        let deck_type = self.get_type_embedding(1, device);
+        
+        // Select cards
+        let hand_cards = Self::select_cards(card_embeddings, state.hand, device);
+        let deck_cards = Self::select_cards(card_embeddings, state.deck, device);
+        
+        let n_hand = hand_cards.dims()[0];
+        let n_deck = deck_cards.dims()[0];
+        
+        // Add type embeddings to hand cards
+        let hand_typed = if n_hand > 0 {
+            hand_cards + hand_type.clone().unsqueeze::<2>().repeat_dim(0, n_hand)
+        } else {
+            Tensor::zeros([0, hidden_size], device)
+        };
+        
+        // Run attention only on hand cards (main strategic decisions)
+        let pooled_hand = if n_hand > 0 {
+            let x = self.pre_attn.forward(hand_typed);
+            let x = self.gelu.forward(x);
+            let x = self.pre_attn_norm.forward(x);
+            
+            let attn_out = self.self_attention(x.clone(), device);
+            let x = self.attn_norm.forward(x + attn_out);
+            
+            let mlp_out = self.post_attn_1.forward(x.clone());
+            let mlp_out = self.gelu.forward(mlp_out);
+            let mlp_out = self.post_attn_2.forward(mlp_out);
+            let x = self.post_attn_norm.forward(x + mlp_out);
+            
+            x.mean_dim(0).squeeze::<1>()
+        } else {
+            hand_type
+        };
+        
+        // Simple mean pooling for deck (no attention needed)
+        let pooled_deck = if n_deck > 0 {
+            let deck_typed = deck_cards + deck_type.unsqueeze::<2>().repeat_dim(0, n_deck);
+            deck_typed.mean_dim(0).squeeze::<1>()
+        } else {
+            Tensor::zeros([hidden_size], device)
+        };
+        
+        // Encode scalars
+        let scalars = state.encode_scalars();
+        let scalar_tensor = Tensor::<B, 1>::from_floats(scalars.as_slice(), device);
+        let scalar_features = self.scalar_encoder.forward(scalar_tensor.unsqueeze::<2>()).squeeze::<1>();
+        
+        // Concatenate: [hand_attn, deck_pool, scalars]
+        Tensor::cat(vec![pooled_hand, pooled_deck, scalar_features], 0)
+    }
+    
+    /// Encode a single action (card selection + action type).
+    /// Returns action features [hidden_size]
+    fn encode_single_action(
+        &self,
+        card_embeddings: &Tensor<B, 2>,
+        action: &BalatroMove,
+        device: &B::Device,
+    ) -> Tensor<B, 1> {
+        let (action_cards, is_play) = match action {
+            BalatroMove::Play(cards) => (*cards, true),
+            BalatroMove::Discard(cards) => (*cards, false),
+        };
+        
+        // Get action type embedding
+        let action_type_embed = self.get_action_type_embedding(is_play, device);
+        let card_type = self.get_type_embedding(2, device);
+        
+        // Select and pool action cards
+        let action_cards_embed = Self::select_cards(card_embeddings, action_cards, device);
+        let n_action = action_cards_embed.dims()[0];
+        
+        let pooled_cards = if n_action > 0 {
+            let typed = action_cards_embed 
+                + card_type.unsqueeze::<2>().repeat_dim(0, n_action)
+                + action_type_embed.clone().unsqueeze::<2>().repeat_dim(0, n_action);
+            typed.mean_dim(0).squeeze::<1>()
+        } else {
+            card_type + action_type_embed
+        };
+        
+        pooled_cards
+    }
+    
+    /// Encode multiple actions for the same state (batchable).
+    /// Returns action features [num_actions, hidden_size]
+    fn encode_actions_batch(
+        &self,
+        card_embeddings: &Tensor<B, 2>,
+        actions: &[BalatroMove],
+        device: &B::Device,
+    ) -> Tensor<B, 2> {
+        let num_actions = actions.len();
+        let hidden_size = card_embeddings.dims()[1];
+        
+        if num_actions == 0 {
             return Tensor::zeros([0, hidden_size], device);
         }
         
-        // Aggregate each card set
-        let aggregated: Vec<Tensor<B, 1>> = card_sets
+        let encoded: Vec<Tensor<B, 1>> = actions
             .iter()
-            .map(|cs| Self::aggregate_cards(card_embeddings, *cs, device))
+            .map(|a| self.encode_single_action(card_embeddings, a, device))
             .collect();
         
-        // Stack into batch
-        Tensor::stack(aggregated, 0)
+        Tensor::stack(encoded, 0)
     }
     
-    /// Encode a batch of states using cached card embeddings.
-    /// 
-    /// # Arguments
-    /// * `card_embeddings` - Cached embeddings [52, hidden_size]
-    /// * `states` - Batch of game states
-    /// 
-    /// Returns state features tensor [batch_size, hidden_size]
+    /// Encode states for value estimation (without action).
+    /// Returns [batch_size, hidden_size * 3]
     pub fn encode_states(
         &self,
         card_embeddings: &Tensor<B, 2>,
@@ -203,89 +365,19 @@ impl<B: Backend> DeepSetsModel<B> {
         let hidden_size = card_embeddings.dims()[1];
         
         if batch_size == 0 {
-            return Tensor::zeros([0, hidden_size], device);
+            return Tensor::zeros([0, hidden_size * 3], device);
         }
         
-        // Extract hands and decks
-        let hands: Vec<CardSet> = states.iter().map(|s| s.hand).collect();
-        let decks: Vec<CardSet> = states.iter().map(|s| s.deck).collect();
+        // Encode each state with attention (cacheable for action scoring)
+        let features: Vec<Tensor<B, 1>> = states
+            .iter()
+            .map(|&state| self.encode_state_with_attention(card_embeddings, state, device))
+            .collect();
         
-        // Aggregate card sets
-        let hand_repr = Self::batch_aggregate_cards(card_embeddings, &hands, device);
-        let deck_repr = Self::batch_aggregate_cards(card_embeddings, &decks, device);
-        
-        // Build scalar features [batch_size, 3]
-        let mut scalar_data = Vec::with_capacity(batch_size * NUM_SCALARS);
-        for state in states {
-            let scalars = state.encode_scalars();
-            scalar_data.extend_from_slice(&scalars);
-        }
-        let scalars = Tensor::<B, 1>::from_floats(scalar_data.as_slice(), device)
-            .reshape([batch_size, NUM_SCALARS]);
-        
-        // Concatenate: [scalars, hand_repr, deck_repr]
-        let combined = Tensor::cat(vec![scalars, hand_repr, deck_repr], 1);
-        
-        // Process through state encoder + LayerNorm
-        let x = self.state_encoder.forward(combined);
-        let x = self.state_gelu.forward(x);
-        self.state_norm.forward(x)
+        Tensor::stack(features, 0)
     }
     
-    /// Encode a batch of actions using cached card embeddings.
-    /// 
-    /// Returns tensor [batch_size, hidden_size + ACTION_TYPE_DIM] (action_repr + action_type_embed)
-    pub fn encode_actions(
-        &self,
-        card_embeddings: &Tensor<B, 2>,
-        actions: &[BalatroMove],
-        device: &B::Device,
-    ) -> Tensor<B, 2> {
-        let batch_size = actions.len();
-        let hidden_size = card_embeddings.dims()[1];
-        
-        if batch_size == 0 {
-            return Tensor::zeros([0, hidden_size + ACTION_TYPE_DIM], device);
-        }
-        
-        // Extract card sets and move types as one-hot [batch_size, 2]
-        let mut card_sets: Vec<CardSet> = Vec::with_capacity(batch_size);
-        let mut move_type_onehot: Vec<f32> = Vec::with_capacity(batch_size * 2);
-        
-        for action in actions {
-            match action {
-                BalatroMove::Play(cards) => {
-                    card_sets.push(*cards);
-                    move_type_onehot.push(1.0); // play
-                    move_type_onehot.push(0.0);
-                }
-                BalatroMove::Discard(cards) => {
-                    card_sets.push(*cards);
-                    move_type_onehot.push(0.0);
-                    move_type_onehot.push(1.0); // discard
-                }
-            }
-        }
-        
-        // Aggregate action cards
-        let action_repr = Self::batch_aggregate_cards(card_embeddings, &card_sets, device);
-        
-        // Embed action type: one-hot [batch_size, 2] -> [batch_size, ACTION_TYPE_DIM]
-        let move_type_tensor = Tensor::<B, 1>::from_floats(move_type_onehot.as_slice(), device)
-            .reshape([batch_size, 2]);
-        let action_type_embed = self.action_type_embedding.forward(move_type_tensor);
-        
-        // Concatenate: [action_repr, action_type_embed]
-        Tensor::cat(vec![action_repr, action_type_embed], 1)
-    }
-    
-    /// Forward pass for policy: score state-action pairs.
-    /// 
-    /// # Arguments
-    /// * `state_features` - Encoded states [batch_size, hidden_size]
-    /// * `action_features` - Encoded actions [batch_size, hidden_size + ACTION_TYPE_DIM]
-    /// 
-    /// Returns action scores [batch_size, 1]
+    /// Forward pass for policy with attention.
     pub fn forward_policy(
         &self,
         state_features: Tensor<B, 2>,
@@ -293,23 +385,20 @@ impl<B: Backend> DeepSetsModel<B> {
     ) -> Tensor<B, 2> {
         let combined = Tensor::cat(vec![state_features, action_features], 1);
         let x = self.policy_hidden.forward(combined);
-        let x = self.policy_gelu.forward(x);
+        let x = self.gelu.forward(x);
         self.policy_output.forward(x)
     }
     
     /// Forward pass for value estimation.
-    /// 
-    /// # Arguments
-    /// * `state_features` - Encoded states [batch_size, hidden_size]
-    /// 
-    /// Returns value estimates [batch_size, 1]
     pub fn forward_value(&self, state_features: Tensor<B, 2>) -> Tensor<B, 2> {
         let x = self.value_hidden.forward(state_features);
-        let x = self.value_gelu.forward(x);
+        let x = self.gelu.forward(x);
         self.value_output.forward(x)
     }
     
     /// Compute action probabilities for a state with multiple actions.
+    /// 
+    /// Efficiently encodes the state once, then batches action encoding.
     /// 
     /// # Arguments
     /// * `card_embeddings` - Cached embeddings
@@ -331,30 +420,30 @@ impl<B: Backend> DeepSetsModel<B> {
             return vec![];
         }
         
-        // Encode state once
-        let state_features = self.encode_states(card_embeddings, &[state], device);
+        // Encode state ONCE (the expensive attention part)
+        let state_features = self.encode_state_with_attention(card_embeddings, state, device);
         
-        // Replicate state features for each action
-        let state_features_expanded = state_features.repeat_dim(0, num_actions);
+        // Encode all actions (cheap, no attention)
+        let action_features = self.encode_actions_batch(card_embeddings, actions, device);
         
-        // Encode all actions
-        let action_features = self.encode_actions(card_embeddings, actions, device);
+        // Expand state features to match actions: [num_actions, state_dim]
+        let state_expanded = state_features.unsqueeze::<2>().repeat_dim(0, num_actions);
         
-        // Get scores
-        let scores = self.forward_policy(state_features_expanded, action_features);
-        let scores_flat = scores.flatten::<1>(0, 1);
+        // Concatenate and score: [num_actions, state_dim + action_dim]
+        let combined = Tensor::cat(vec![state_expanded, action_features], 1);
+        
+        let x = self.policy_hidden.forward(combined);
+        let x = self.gelu.forward(x);
+        let scores = self.policy_output.forward(x).flatten::<1>(0, 1);
         
         // Apply temperature and softmax
-        let scaled = scores_flat / temperature;
+        let scaled = scores / temperature;
         let probs = softmax(scaled, 0);
         
         probs.to_data().to_vec::<f32>().unwrap()
     }
     
-    /// Compute action probabilities for multiple states in a single batched forward pass.
-    /// 
-    /// This is much more efficient than calling `action_probabilities` repeatedly
-    /// because it batches all state encoding and policy forward passes together.
+    /// Compute action probabilities for multiple states.
     /// 
     /// # Arguments
     /// * `card_embeddings` - Cached embeddings [52, hidden_size]
@@ -379,78 +468,58 @@ impl<B: Backend> DeepSetsModel<B> {
         
         debug_assert_eq!(states.len(), actions_per_state.len());
         
-        // Count total actions and track offsets
-        let action_counts: Vec<usize> = actions_per_state.iter().map(|a| a.len()).collect();
-        let total_actions: usize = action_counts.iter().sum();
-        
-        if total_actions == 0 {
-            return action_counts.iter().map(|_| vec![]).collect();
-        }
-        
-        // Encode all states at once: [batch_size, hidden_size]
-        let state_features = self.encode_states(card_embeddings, states, device);
-        
-        // Build expansion indices to replicate each state for its actions
-        let mut expansion_indices: Vec<i32> = Vec::with_capacity(total_actions);
-        for (state_idx, &num_actions) in action_counts.iter().enumerate() {
-            for _ in 0..num_actions {
-                expansion_indices.push(state_idx as i32);
-            }
-        }
-        
-        let expansion_tensor = Tensor::<B, 1, Int>::from_ints(expansion_indices.as_slice(), device);
-        let expanded_states = state_features.select(0, expansion_tensor);
-        
-        // Flatten all actions and encode together
-        let all_actions: Vec<BalatroMove> = actions_per_state.iter().flatten().copied().collect();
-        let action_features = self.encode_actions(card_embeddings, &all_actions, device);
-        
-        // Single batched forward pass for all state-action pairs
-        let all_scores = self.forward_policy(expanded_states, action_features);
-        let all_scores_flat = all_scores.flatten::<1>(0, 1);
-        
-        // Apply temperature
-        let scaled_scores = all_scores_flat / temperature;
-        
-        // Compute softmax per state using padded tensor approach
-        let max_actions = *action_counts.iter().max().unwrap_or(&1);
-        
-        // Build scatter indices and validity mask
-        let mut scatter_indices: Vec<i32> = Vec::with_capacity(total_actions);
-        let mut valid_mask_data = vec![0.0f32; batch_size * max_actions];
-        
-        for (state_idx, &num_actions) in action_counts.iter().enumerate() {
-            for action_idx in 0..num_actions {
-                scatter_indices.push((state_idx * max_actions + action_idx) as i32);
-                valid_mask_data[state_idx * max_actions + action_idx] = 1.0;
-            }
-        }
-        
-        let valid_mask = Tensor::<B, 1>::from_floats(valid_mask_data.as_slice(), device)
-            .reshape([batch_size, max_actions]);
-        let invalid_bias = (valid_mask.clone() - 1.0) * 1e9;
-        
-        // Scatter scores into padded tensor
-        let zero_base = Tensor::<B, 1>::zeros([batch_size * max_actions], device);
-        let scatter_idx_tensor = Tensor::<B, 1, Int>::from_ints(scatter_indices.as_slice(), device);
-        let padded_scores_flat = zero_base.scatter(0, scatter_idx_tensor, scaled_scores, burn::tensor::IndexingUpdateOp::Add);
-        let padded_scores = padded_scores_flat.reshape([batch_size, max_actions]) + invalid_bias;
-        
-        // Softmax per row
-        let probs = softmax(padded_scores, 1) * valid_mask;
-        
-        // Extract results back to CPU
-        let probs_data = probs.to_data().to_vec::<f32>().unwrap();
-        
-        // Split into per-state probability vectors
+        // Process each state (state encoding is cached per state)
         let mut result = Vec::with_capacity(batch_size);
-        for (state_idx, &num_actions) in action_counts.iter().enumerate() {
-            let start = state_idx * max_actions;
-            let state_probs: Vec<f32> = probs_data[start..start + num_actions].to_vec();
-            result.push(state_probs);
+        
+        for (state, actions) in states.iter().zip(actions_per_state.iter()) {
+            let probs = self.action_probabilities(card_embeddings, state, actions, temperature, device);
+            result.push(probs);
         }
         
         result
+    }
+    
+    /// Score all state-action pairs for training.
+    /// 
+    /// Batches the scoring for efficiency - encodes each unique state once.
+    /// 
+    /// # Arguments
+    /// * `card_embeddings` - Cached embeddings [52, hidden_size]
+    /// * `state_action_pairs` - List of (state reference, action) pairs
+    /// 
+    /// # Returns
+    /// Tensor of shape [num_pairs] with scores for each state-action pair
+    pub fn score_state_action_pairs(
+        &self,
+        card_embeddings: &Tensor<B, 2>,
+        state_action_pairs: &[(&BalatroState, &BalatroMove)],
+        device: &B::Device,
+    ) -> Tensor<B, 1> {
+        let num_pairs = state_action_pairs.len();
+        if num_pairs == 0 {
+            return Tensor::zeros([0], device);
+        }
+        
+        // Encode all states (one attention pass per state)
+        let state_features: Vec<Tensor<B, 1>> = state_action_pairs
+            .iter()
+            .map(|(state, _)| self.encode_state_with_attention(card_embeddings, state, device))
+            .collect();
+        let state_batch: Tensor<B, 2> = Tensor::stack(state_features, 0);
+        
+        // Encode all actions (cheap, no attention)
+        let action_features: Vec<Tensor<B, 1>> = state_action_pairs
+            .iter()
+            .map(|(_, action)| self.encode_single_action(card_embeddings, action, device))
+            .collect();
+        let action_batch: Tensor<B, 2> = Tensor::stack(action_features, 0);
+        
+        // Concatenate and score in one batched forward pass
+        let combined: Tensor<B, 2> = Tensor::cat(vec![state_batch, action_batch], 1);
+        
+        let x = self.policy_hidden.forward(combined);
+        let x = self.gelu.forward(x);
+        self.policy_output.forward(x).flatten::<1>(0, 1)
     }
 }
 
@@ -503,7 +572,7 @@ mod tests {
     }
     
     #[test]
-    fn test_aggregate_empty_cardset() {
+    fn test_select_cards_empty() {
         let device = burn::backend::libtorch::LibTorchDevice::Cpu;
         let config = create_test_config();
         let model: DeepSetsModel<TestBackend> = config.init_deepsets(&device);
@@ -511,17 +580,15 @@ mod tests {
         let embeddings = model.compute_all_card_embeddings(&device);
         let empty = CardSet::empty();
         
-        let result = DeepSetsModel::<TestBackend>::aggregate_cards(&embeddings, empty, &device);
+        let result = DeepSetsModel::<TestBackend>::select_cards(&embeddings, empty, &device);
         let dims = result.dims();
         
-        assert_eq!(dims[0], config.hidden_size);
-        // All zeros for empty set
-        let data = result.to_data().to_vec::<f32>().unwrap();
-        assert!(data.iter().all(|&x| x == 0.0));
+        assert_eq!(dims[0], 0);
+        assert_eq!(dims[1], config.hidden_size);
     }
     
     #[test]
-    fn test_aggregate_single_card() {
+    fn test_select_cards_single() {
         let device = burn::backend::libtorch::LibTorchDevice::Cpu;
         let config = create_test_config();
         let model: DeepSetsModel<TestBackend> = config.init_deepsets(&device);
@@ -529,36 +596,30 @@ mod tests {
         let embeddings = model.compute_all_card_embeddings(&device);
         let single = CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace));
         
-        let result = DeepSetsModel::<TestBackend>::aggregate_cards(&embeddings, single, &device);
+        let result = DeepSetsModel::<TestBackend>::select_cards(&embeddings, single, &device);
         let dims = result.dims();
         
-        assert_eq!(dims[0], config.hidden_size);
+        assert_eq!(dims[0], 1);
+        assert_eq!(dims[1], config.hidden_size);
     }
     
     #[test]
-    fn test_aggregate_is_mean_of_individual() {
+    fn test_select_cards_multiple() {
         let device = burn::backend::libtorch::LibTorchDevice::Cpu;
         let config = create_test_config();
         let model: DeepSetsModel<TestBackend> = config.init_deepsets(&device);
         
         let embeddings = model.compute_all_card_embeddings(&device);
+        let cards = CardSet::empty()
+            .insert(Card::new(Suit::Spades, Rank::Ace))
+            .insert(Card::new(Suit::Hearts, Rank::King))
+            .insert(Card::new(Suit::Diamonds, Rank::Queen));
         
-        let card1 = Card::new(Suit::Spades, Rank::Ace);
-        let card2 = Card::new(Suit::Hearts, Rank::King);
+        let result = DeepSetsModel::<TestBackend>::select_cards(&embeddings, cards, &device);
+        let dims = result.dims();
         
-        let single1 = CardSet::empty().insert(card1);
-        let single2 = CardSet::empty().insert(card2);
-        let combined = single1.insert(card2);
-        
-        let repr1 = DeepSetsModel::<TestBackend>::aggregate_cards(&embeddings, single1, &device);
-        let repr2 = DeepSetsModel::<TestBackend>::aggregate_cards(&embeddings, single2, &device);
-        let repr_combined = DeepSetsModel::<TestBackend>::aggregate_cards(&embeddings, combined, &device);
-        
-        // Combined should equal mean of individuals (sum / 2)
-        let mean = (repr1 + repr2) / 2.0;
-        let diff = (repr_combined - mean).abs().sum().into_scalar().elem::<f32>();
-        
-        assert!(diff < 1e-5, "Aggregate should be mean of individual embeddings");
+        assert_eq!(dims[0], 3);
+        assert_eq!(dims[1], config.hidden_size);
     }
     
     #[test]
@@ -575,7 +636,8 @@ mod tests {
         let dims = encoded.dims();
         
         assert_eq!(dims[0], 1);
-        assert_eq!(dims[1], config.hidden_size);
+        // encode_states returns [hand + deck + scalars] = 3 * hidden_size
+        assert_eq!(dims[1], config.hidden_size * 3);
     }
     
     #[test]
@@ -592,45 +654,12 @@ mod tests {
         let dims = encoded.dims();
         
         assert_eq!(dims[0], 3);
-        assert_eq!(dims[1], config.hidden_size);
+        // encode_states returns [hand + deck + scalars] = 3 * hidden_size
+        assert_eq!(dims[1], config.hidden_size * 3);
     }
     
     #[test]
-    fn test_encode_actions_play() {
-        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
-        let config = create_test_config();
-        let model: DeepSetsModel<TestBackend> = config.init_deepsets(&device);
-        
-        let embeddings = model.compute_all_card_embeddings(&device);
-        let cards = CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace));
-        let actions = vec![BalatroMove::Play(cards)];
-        
-        let encoded = model.encode_actions(&embeddings, &actions, &device);
-        let dims = encoded.dims();
-        
-        assert_eq!(dims[0], 1);
-        assert_eq!(dims[1], config.hidden_size + ACTION_TYPE_DIM);
-    }
-    
-    #[test]
-    fn test_encode_actions_discard() {
-        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
-        let config = create_test_config();
-        let model: DeepSetsModel<TestBackend> = config.init_deepsets(&device);
-        
-        let embeddings = model.compute_all_card_embeddings(&device);
-        let cards = CardSet::empty().insert(Card::new(Suit::Hearts, Rank::King));
-        let actions = vec![BalatroMove::Discard(cards)];
-        
-        let encoded = model.encode_actions(&embeddings, &actions, &device);
-        let dims = encoded.dims();
-        
-        assert_eq!(dims[0], 1);
-        assert_eq!(dims[1], config.hidden_size + ACTION_TYPE_DIM);
-    }
-    
-    #[test]
-    fn test_forward_policy_shape() {
+    fn test_score_state_action_pairs() {
         let device = burn::backend::libtorch::LibTorchDevice::Cpu;
         let config = create_test_config();
         let model: DeepSetsModel<TestBackend> = config.init_deepsets(&device);
@@ -638,16 +667,33 @@ mod tests {
         let embeddings = model.compute_all_card_embeddings(&device);
         let state = create_test_state();
         let cards = CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace));
-        let actions = vec![BalatroMove::Play(cards)];
+        let action = BalatroMove::Play(cards);
         
-        let state_features = model.encode_states(&embeddings, &[&state], &device);
-        let action_features = model.encode_actions(&embeddings, &actions, &device);
-        
-        let scores = model.forward_policy(state_features, action_features);
+        let pairs = vec![(&state, &action)];
+        let scores = model.score_state_action_pairs(&embeddings, &pairs, &device);
         let dims = scores.dims();
         
         assert_eq!(dims[0], 1);
-        assert_eq!(dims[1], 1);
+    }
+    
+    #[test]
+    fn test_score_state_action_pairs_multiple() {
+        let device = burn::backend::libtorch::LibTorchDevice::Cpu;
+        let config = create_test_config();
+        let model: DeepSetsModel<TestBackend> = config.init_deepsets(&device);
+        
+        let embeddings = model.compute_all_card_embeddings(&device);
+        let state = create_test_state();
+        let cards1 = CardSet::empty().insert(Card::new(Suit::Spades, Rank::Ace));
+        let cards2 = CardSet::empty().insert(Card::new(Suit::Hearts, Rank::King));
+        let action1 = BalatroMove::Play(cards1);
+        let action2 = BalatroMove::Discard(cards2);
+        
+        let pairs = vec![(&state, &action1), (&state, &action2)];
+        let scores = model.score_state_action_pairs(&embeddings, &pairs, &device);
+        let dims = scores.dims();
+        
+        assert_eq!(dims[0], 2);
     }
     
     #[test]

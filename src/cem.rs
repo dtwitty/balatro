@@ -224,14 +224,9 @@ pub fn train_cem<B: AutodiffBackend>(
             
             // Gather batch data
             let batch_steps: Vec<&StepRef> = batch_indices.iter().map(|&i| &all_steps[i]).collect();
-            let batch_states: Vec<&crate::game::BalatroState> = 
-                batch_steps.iter().map(|s| s.state).collect();
-            
-            // Encode states
-            let state_features = model.encode_states(&card_embeddings, &batch_states, device);
             
             // For each state, we need to score all legal actions and compute cross-entropy loss
-            let mut all_actions: Vec<BalatroMove> = Vec::new();
+            let mut all_state_action_pairs: Vec<(&crate::game::BalatroState, BalatroMove)> = Vec::new();
             let mut action_counts: Vec<usize> = Vec::new();
             let mut chosen_indices_in_batch: Vec<usize> = Vec::new();
             
@@ -240,27 +235,19 @@ pub fn train_cem<B: AutodiffBackend>(
                 let num_actions = legal_moves.len();
                 action_counts.push(num_actions);
                 chosen_indices_in_batch.push(step.action_index);
-                all_actions.extend(legal_moves);
-            }
-            
-            // Build expansion indices for state replication
-            let total_actions = all_actions.len();
-            let mut expansion_indices: Vec<i32> = Vec::with_capacity(total_actions);
-            for (i, &num_actions) in action_counts.iter().enumerate() {
-                for _ in 0..num_actions {
-                    expansion_indices.push(i as i32);
+                for action in legal_moves {
+                    all_state_action_pairs.push((step.state, action));
                 }
             }
             
-            let expansion_tensor = Tensor::<B, 1, Int>::from_ints(expansion_indices.as_slice(), device);
-            let expanded_states = state_features.clone().select(0, expansion_tensor);
+            let total_actions = all_state_action_pairs.len();
             
-            // Encode all actions
-            let action_features = model.encode_actions(&card_embeddings, &all_actions, device);
-            
-            // Forward policy for all state-action pairs
-            let all_scores = model.forward_policy(expanded_states, action_features);
-            let all_scores_flat = all_scores.flatten::<1>(0, 1);
+            // Score all state-action pairs using attention
+            let pairs_with_refs: Vec<_> = all_state_action_pairs
+                .iter()
+                .map(|(s, a)| (*s, a))
+                .collect();
+            let all_scores_flat = model.score_state_action_pairs(&card_embeddings, &pairs_with_refs, device);
             
             // Compute masked log-softmax per state
             let max_actions = *action_counts.iter().max().unwrap();

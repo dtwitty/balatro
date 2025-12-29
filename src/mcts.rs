@@ -15,7 +15,7 @@ struct NodeStats {
     total_reward: f64,
 }
 
-/// A single node in the MCTS tree, keyed by Zobrist hash
+/// A single node in the MCTS tree
 struct TreeNode {
     visits: u32,
     children: FxHashMap<BalatroMove, NodeStats>,
@@ -49,10 +49,9 @@ impl SearchStats {
     }
 }
 
-/// Worker that builds its own independent tree using Zobrist hashing
+/// Worker that builds its own independent tree
 struct Worker {
-    /// Tree indexed by Zobrist hash for O(1) lookup without full state comparison
-    tree: FxHashMap<u64, TreeNode>,
+    tree: FxHashMap<BalatroState, TreeNode>,
     exploration_constant: f64,
     seed_pool: Arc<Vec<u64>>,
     seed_index: usize,
@@ -90,14 +89,13 @@ impl Worker {
             Outcome::Undecided => {}
         }
 
-        let zobrist = state.zobrist();
-        let was_present = self.tree.contains_key(&zobrist);
+        let was_present = self.tree.contains_key(&state);
         if was_present {
             self.tree_hits += 1;
         }
 
         let selected_move = {
-            let node = self.tree.entry(zobrist).or_insert_with(TreeNode::new);
+            let node = self.tree.entry(state.clone()).or_insert_with(TreeNode::new);
             node.visits += 1;
 
             let total_visits = node.visits as f64;
@@ -132,7 +130,7 @@ impl Worker {
         let reward = self.simulate(next_state, rng);
 
         // Backpropagate
-        let node = self.tree.get_mut(&zobrist).expect("node must exist");
+        let node = self.tree.get_mut(&state).expect("node must exist");
         let stats = node.children.entry(selected_move).or_default();
         stats.visits += 1;
         stats.total_reward += reward;
@@ -141,7 +139,7 @@ impl Worker {
     }
 
     fn get_root_stats(&self, state: &BalatroState) -> Option<&FxHashMap<BalatroMove, NodeStats>> {
-        self.tree.get(&state.zobrist()).map(|node| &node.children)
+        self.tree.get(state).map(|node| &node.children)
     }
 }
 
@@ -150,7 +148,7 @@ enum SearchLimit {
     Time(Duration),
 }
 
-/// Monte Carlo Tree Search using root parallelization with Zobrist hashing
+/// Monte Carlo Tree Search using root parallelization
 pub struct MonteCarloTreeSearch {
     exploration_constant: f64,
     seed_pool_size: usize,
@@ -518,23 +516,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_zobrist_transposition() {
-        use Rank::*;
-        use Suit::*;
-
-        // Same hand should have same zobrist hash
-        let hand1 = cs(&[(Spades, Ace), (Hearts, King)]);
-        let hand2 = cs(&[(Hearts, King), (Spades, Ace)]); // Same cards, different order
-
-        let deck = CardSet::new_deck().remove_all(hand1);
-        let state1 = BalatroState::new(100, 50, 2, 3, hand1, deck);
-        let state2 = BalatroState::new(100, 50, 2, 3, hand2, deck);
-
-        assert_eq!(
-            state1.zobrist(),
-            state2.zobrist(),
-            "Same state should have same zobrist hash"
-        );
-    }
 }

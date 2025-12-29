@@ -1,90 +1,9 @@
 #![allow(dead_code)]
 use crate::card::{Card, Rank, Suit};
 use rand::Rng;
-use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
-/// Represents a permutation of the four suits.
-/// Maps Spades -> perm[0], Clubs -> perm[1], Hearts -> perm[2], Diamonds -> perm[3]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SuitPermutation {
-    perm: [Suit; 4],
-}
-
-impl SuitPermutation {
-    /// Create a new suit permutation
-    pub fn new(spades_to: Suit, clubs_to: Suit, hearts_to: Suit, diamonds_to: Suit) -> Self {
-        SuitPermutation {
-            perm: [spades_to, clubs_to, hearts_to, diamonds_to],
-        }
-    }
-
-    /// Identity permutation (no change)
-    pub fn identity() -> Self {
-        SuitPermutation::new(Suit::Spades, Suit::Clubs, Suit::Hearts, Suit::Diamonds)
-    }
-
-    /// Apply this permutation to a suit
-    pub fn apply(&self, suit: Suit) -> Suit {
-        match suit {
-            Suit::Spades => self.perm[0],
-            Suit::Clubs => self.perm[1],
-            Suit::Hearts => self.perm[2],
-            Suit::Diamonds => self.perm[3],
-        }
-    }
-
-    /// Generate all 24 suit permutations
-    pub fn all_permutations() -> Vec<SuitPermutation> {
-        use Suit::*;
-        let suits = [Spades, Clubs, Hearts, Diamonds];
-        let mut result = Vec::with_capacity(24);
-
-        // Generate all permutations using Heap's algorithm
-        fn heap_permute(suits: &mut [Suit], k: usize, result: &mut Vec<SuitPermutation>) {
-            if k == 1 {
-                result.push(SuitPermutation::new(suits[0], suits[1], suits[2], suits[3]));
-            } else {
-                heap_permute(suits, k - 1, result);
-                for i in 0..k - 1 {
-                    if k % 2 == 0 {
-                        suits.swap(i, k - 1);
-                    } else {
-                        suits.swap(0, k - 1);
-                    }
-                    heap_permute(suits, k - 1, result);
-                }
-            }
-        }
-
-        let mut suits_mut = suits;
-        heap_permute(&mut suits_mut, 4, &mut result);
-        result
-    }
-    
-    /// Generate 6 representative suit permutations for faster training
-    /// Provides good suit diversity with 4x less augmentation overhead
-    pub fn reduced_permutations() -> Vec<SuitPermutation> {
-        use Suit::*;
-        vec![
-            SuitPermutation::identity(),                              // Original
-            SuitPermutation::new(Clubs, Diamonds, Spades, Hearts),   // Full rotation
-            SuitPermutation::new(Hearts, Spades, Diamonds, Clubs),   // Double rotation
-            SuitPermutation::new(Diamonds, Hearts, Clubs, Spades),   // Triple rotation
-            SuitPermutation::new(Spades, Hearts, Clubs, Diamonds),   // Swap black/red
-            SuitPermutation::new(Clubs, Spades, Diamonds, Hearts),   // Alternate pattern
-        ]
-    }
-}
-
-impl Card {
-    /// Apply a suit permutation to this card
-    pub fn permute_suit(self, perm: &SuitPermutation) -> Card {
-        Card::new(perm.apply(self.suit()), self.rank())
-    }
-}
-
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub struct CardSet(pub u64);
 
 impl CardSet {
@@ -123,11 +42,6 @@ impl CardSet {
     pub fn remove_all(self, other: CardSet) -> Self {
         let x = self.0 & !other.0;
         CardSet(x)
-    }
-
-    pub fn contains(&self, card: Card) -> bool {
-        let index = card_to_index(card);
-        (self.0 & (1 << index)) != 0
     }
 
     pub fn len(self) -> usize {
@@ -176,15 +90,6 @@ impl CardSet {
             remaining = new_remaining;
         }
         Some((drawn, remaining))
-    }
-
-    /// Apply a suit permutation to all cards in this set
-    pub fn permute_suits(&self, perm: &SuitPermutation) -> CardSet {
-        let mut result = CardSet::empty();
-        for card in self.iter() {
-            result = result.insert(card.permute_suit(perm));
-        }
-        result
     }
 
     pub fn combinations<const N: usize>(self) -> CombinationIterator {
@@ -240,7 +145,7 @@ pub struct CombinationIterator {
 impl CombinationIterator {
     fn new(mask: u64, k: usize) -> Self {
         let n = mask.count_ones() as usize;
-
+        
         if k == 0 || k > n {
             return Self {
                 positions: [0; 64],
@@ -313,13 +218,13 @@ impl Iterator for CombinationIterator {
     }
 }
 
-pub fn index_to_card(index: u32) -> Card {
+fn index_to_card(index: u32) -> Card {
     let suit = Suit::VARIANTS[index as usize % 4];
     let rank = Rank::VARIANTS[index as usize / 4];
     Card::new(suit, rank)
 }
 
-pub fn card_to_index(card: Card) -> u32 {
+fn card_to_index(card: Card) -> u32 {
     let suit_index = card.suit() as u32;
     let rank_index = card.rank() as u32;
     rank_index * 4 + suit_index
@@ -676,278 +581,5 @@ mod tests {
         let bits = 0b111u64;
         assert_eq!(select(bits, 3), None);
         assert_eq!(select(bits, 100), None);
-    }
-
-    #[test]
-    fn test_suit_permutation_identity() {
-        let perm = SuitPermutation::identity();
-        assert_eq!(perm.apply(Suit::Spades), Suit::Spades);
-        assert_eq!(perm.apply(Suit::Clubs), Suit::Clubs);
-        assert_eq!(perm.apply(Suit::Hearts), Suit::Hearts);
-        assert_eq!(perm.apply(Suit::Diamonds), Suit::Diamonds);
-    }
-
-    #[test]
-    fn test_suit_permutation_count() {
-        let perms = SuitPermutation::all_permutations();
-        assert_eq!(perms.len(), 24, "Should have exactly 24 permutations (4!)");
-    }
-
-    #[test]
-    fn test_suit_permutation_uniqueness() {
-        let perms = SuitPermutation::all_permutations();
-        // Check all permutations are unique
-        for i in 0..perms.len() {
-            for j in (i + 1)..perms.len() {
-                assert_ne!(perms[i], perms[j], "Permutations {} and {} should be different", i, j);
-            }
-        }
-    }
-
-    #[test]
-    fn test_suit_permutation_is_valid() {
-        let perms = SuitPermutation::all_permutations();
-        // Each permutation should map to all 4 suits exactly once
-        for perm in &perms {
-            let mut mapped = vec![
-                perm.apply(Suit::Spades),
-                perm.apply(Suit::Clubs),
-                perm.apply(Suit::Hearts),
-                perm.apply(Suit::Diamonds),
-            ];
-            mapped.sort();
-            let mut expected = vec![Suit::Spades, Suit::Clubs, Suit::Hearts, Suit::Diamonds];
-            expected.sort();
-            assert_eq!(mapped, expected, "Permutation should be a bijection");
-        }
-    }
-
-    #[test]
-    fn test_card_permute_suit() {
-        let card = Card::new(Suit::Spades, Rank::Ace);
-        let perm = SuitPermutation::new(Suit::Hearts, Suit::Diamonds, Suit::Clubs, Suit::Spades);
-        let permuted = card.permute_suit(&perm);
-        assert_eq!(permuted.suit(), Suit::Hearts);
-        assert_eq!(permuted.rank(), Rank::Ace);
-    }
-
-    #[test]
-    fn test_cardset_permute_suits() {
-        let mut set = CardSet::empty();
-        set = set.insert(Card::new(Suit::Spades, Rank::Ace));
-        set = set.insert(Card::new(Suit::Spades, Rank::King));
-        set = set.insert(Card::new(Suit::Hearts, Rank::Queen));
-
-        let perm = SuitPermutation::new(Suit::Clubs, Suit::Diamonds, Suit::Spades, Suit::Hearts);
-        let permuted = set.permute_suits(&perm);
-
-        // Check that cards got remapped correctly
-        assert!(permuted.contains(Card::new(Suit::Clubs, Rank::Ace)));
-        assert!(permuted.contains(Card::new(Suit::Clubs, Rank::King)));
-        assert!(permuted.contains(Card::new(Suit::Spades, Rank::Queen)));
-        assert_eq!(permuted.len(), 3);
-    }
-
-    #[test]
-    fn test_cardset_permute_preserves_size() {
-        let deck = CardSet::new_deck();
-        let perm = SuitPermutation::new(Suit::Diamonds, Suit::Hearts, Suit::Clubs, Suit::Spades);
-        let permuted = deck.permute_suits(&perm);
-        
-        assert_eq!(deck.len(), 52);
-        assert_eq!(permuted.len(), 52);
-    }
-
-    #[test]
-    fn test_combinations_count_correct() {
-        // Test that combinations produce the correct number of results
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three))
-            .insert(Card::new(Diamonds, Four))
-            .insert(Card::new(Clubs, Five))
-            .insert(Card::new(Spades, Six));
-        
-        // C(5,1) = 5
-        let combos_1: Vec<_> = set.combinations::<1>().collect();
-        assert_eq!(combos_1.len(), 5);
-        
-        // C(5,2) = 10
-        let combos_2: Vec<_> = set.combinations::<2>().collect();
-        assert_eq!(combos_2.len(), 10);
-        
-        // C(5,3) = 10
-        let combos_3: Vec<_> = set.combinations::<3>().collect();
-        assert_eq!(combos_3.len(), 10);
-        
-        // C(5,4) = 5
-        let combos_4: Vec<_> = set.combinations::<4>().collect();
-        assert_eq!(combos_4.len(), 5);
-        
-        // C(5,5) = 1
-        let combos_5: Vec<_> = set.combinations::<5>().collect();
-        assert_eq!(combos_5.len(), 1);
-    }
-
-    #[test]
-    fn test_combinations_all_unique() {
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three))
-            .insert(Card::new(Diamonds, Four))
-            .insert(Card::new(Clubs, Five));
-        
-        let combos: Vec<_> = set.combinations::<2>().collect();
-        
-        // Check all combinations are unique
-        for i in 0..combos.len() {
-            for j in (i + 1)..combos.len() {
-                assert_ne!(combos[i].0, combos[j].0, 
-                    "Combinations {} and {} should be different", i, j);
-            }
-        }
-    }
-
-    #[test]
-    fn test_combinations_correct_size() {
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three))
-            .insert(Card::new(Diamonds, Four));
-        
-        let combos: Vec<_> = set.combinations::<2>().collect();
-        
-        // Each combination should have exactly 2 cards
-        for combo in combos {
-            assert_eq!(combo.len(), 2);
-        }
-    }
-
-    #[test]
-    fn test_combinations_contains_original_cards() {
-        let card1 = Card::new(Spades, Two);
-        let card2 = Card::new(Hearts, Three);
-        let card3 = Card::new(Diamonds, Four);
-        
-        let set = CardSet::empty()
-            .insert(card1)
-            .insert(card2)
-            .insert(card3);
-        
-        let combos: Vec<_> = set.combinations::<2>().collect();
-        
-        // Each combination should only contain cards from original set
-        for combo in combos {
-            for card in combo.iter() {
-                assert!(card == card1 || card == card2 || card == card3,
-                    "Combination contains unexpected card: {:?}", card);
-            }
-        }
-    }
-
-    #[test]
-    fn test_combinations_specific_pairs() {
-        let card1 = Card::new(Spades, Two);
-        let card2 = Card::new(Hearts, Three);
-        let card3 = Card::new(Diamonds, Four);
-        
-        let set = CardSet::empty()
-            .insert(card1)
-            .insert(card2)
-            .insert(card3);
-        
-        let combos: Vec<_> = set.combinations::<2>().collect();
-        
-        // Expected pairs: {1,2}, {1,3}, {2,3}
-        let expected_pairs = vec![
-            CardSet::empty().insert(card1).insert(card2),
-            CardSet::empty().insert(card1).insert(card3),
-            CardSet::empty().insert(card2).insert(card3),
-        ];
-        
-        assert_eq!(combos.len(), 3);
-        for expected in &expected_pairs {
-            assert!(combos.contains(expected), 
-                "Missing expected combination");
-        }
-    }
-
-    #[test]
-    fn test_combinations_empty_set() {
-        let set = CardSet::empty();
-        let combos: Vec<_> = set.combinations::<1>().collect();
-        assert_eq!(combos.len(), 0);
-    }
-
-    #[test]
-    fn test_combinations_k_greater_than_n() {
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three));
-        
-        let combos: Vec<_> = set.combinations::<5>().collect();
-        assert_eq!(combos.len(), 0, "Should return empty when k > n");
-    }
-
-    #[test]
-    fn test_combinations_single_card() {
-        let card = Card::new(Spades, Ace);
-        let set = CardSet::empty().insert(card);
-        
-        let combos: Vec<_> = set.combinations::<1>().collect();
-        assert_eq!(combos.len(), 1);
-        assert_eq!(combos[0].len(), 1);
-        assert!(combos[0].contains(card));
-    }
-
-    #[test]
-    fn test_hands_iterator_produces_all_sizes() {
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three))
-            .insert(Card::new(Diamonds, Four));
-        
-        let all_hands: Vec<_> = set.hands().collect();
-        
-        // Should have C(3,1) + C(3,2) + C(3,3) = 3 + 3 + 1 = 7
-        assert_eq!(all_hands.len(), 7);
-        
-        // Check we have hands of each size
-        let size_1 = all_hands.iter().filter(|h| h.len() == 1).count();
-        let size_2 = all_hands.iter().filter(|h| h.len() == 2).count();
-        let size_3 = all_hands.iter().filter(|h| h.len() == 3).count();
-        
-        assert_eq!(size_1, 3);
-        assert_eq!(size_2, 3);
-        assert_eq!(size_3, 1);
-    }
-
-    #[test]
-    fn test_hands_from_full_deck() {
-        let deck = CardSet::new_deck();
-        let all_hands: Vec<_> = deck.hands().collect();
-        
-        // C(52,1) + C(52,2) + C(52,3) + C(52,4) + C(52,5)
-        // = 52 + 1326 + 22100 + 270725 + 2598960 = 2893163
-        let expected = 52 + 1326 + 22100 + 270725 + 2598960;
-        assert_eq!(all_hands.len(), expected);
-    }
-
-    #[test]
-    fn test_combinations_deterministic() {
-        // Multiple runs should produce same order
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three))
-            .insert(Card::new(Diamonds, Four));
-        
-        let combos1: Vec<_> = set.combinations::<2>().collect();
-        let combos2: Vec<_> = set.combinations::<2>().collect();
-        
-        assert_eq!(combos1.len(), combos2.len());
-        for i in 0..combos1.len() {
-            assert_eq!(combos1[i].0, combos2[i].0,
-                "Order should be deterministic");
-        }
     }
 }

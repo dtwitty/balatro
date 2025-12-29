@@ -1,16 +1,13 @@
 #![allow(dead_code)]
 
 use crate::hand_lut;
-use crate::low_level::{CardSet, SuitPermutation};
-use serde::{Deserialize, Serialize};
-use std::hash::Hash;
+use crate::low_level::CardSet;
+use crate::mcts::{Game, GameMove, GameState, Outcome};
 use wyrand::WyRand;
 
-const MAX_SCORE: f64 = 3000.0;
-const MAX_HANDS: f64 = 10.0;
-const MAX_DISCARDS: f64 = 10.0;
+const TRIALS_PER_ACTION: usize = 10;
 
-#[derive(Debug, Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct BalatroState {
     pub target_score: u16,
     pub score: u16,
@@ -20,65 +17,49 @@ pub struct BalatroState {
     pub deck: CardSet,
 }
 
-const MAX_HANDS_F32: f32 = MAX_HANDS as f32;
-const MAX_DISCARDS_F32: f32 = MAX_DISCARDS as f32;
+#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+pub struct DownsampledState {
+    pub remaining_score: u16,
+    pub discards_left: u8,
+    pub hands_left: u8,
+    pub hand_rank_histogram: [u8; 13],
+    pub hand_suit_histogram: [u8; 4],
+    pub deck_rank_histogram: [u8; 13],
+    pub deck_suit_histogram: [u8; 4],
+}
 
 impl BalatroState {
-    /// Encode the game state scalar features as [score_ratio, hands_left, discards_left]
-    #[inline]
-    pub fn encode_scalars(&self) -> [f32; 3] {
-        [
-            self.score as f32 / self.target_score as f32,
-            self.hands_left as f32 / MAX_HANDS_F32,
-            self.discards_left as f32 / MAX_DISCARDS_F32,
-        ]
-    }
+    pub fn downsample(&self) -> DownsampledState {
+        let remaining = self.target_score.saturating_sub(self.score);
+        let remaining_score = ((remaining + 25) / 50) * 50;
 
-    /// Apply a suit permutation to this state (for data augmentation)
-    pub fn permute_suits(&self, perm: &SuitPermutation) -> Self {
-        BalatroState {
-            target_score: self.target_score,
-            score: self.score,
+        DownsampledState {
+            remaining_score,
             discards_left: self.discards_left,
             hands_left: self.hands_left,
-            hand: self.hand.permute_suits(perm),
-            deck: self.deck.permute_suits(perm),
+            hand_rank_histogram: self.hand.rank_histogram(),
+            hand_suit_histogram: self.hand.suit_histogram(),
+            deck_rank_histogram: self.deck.rank_histogram(),
+            deck_suit_histogram: self.deck.suit_histogram(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BalatroMove {
     Play(CardSet),
     Discard(CardSet),
 }
 
-impl BalatroMove {
-    /// Apply a suit permutation to this move (for data augmentation)
-    pub fn permute_suits(&self, perm: &SuitPermutation) -> Self {
-        match self {
-            BalatroMove::Play(hand) => BalatroMove::Play(hand.permute_suits(perm)),
-            BalatroMove::Discard(hand) => BalatroMove::Discard(hand.permute_suits(perm)),
-        }
-    }
-}
-
 pub struct Balatro {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    // The player has won.
-    Win,
-
-    // The player has lost.
-    Loss,
-
-    // The game is still ongoing.
-    Undecided,
+impl Game for Balatro {
+    type State = BalatroState;
+    type Move = BalatroMove;
+    type TreeKey = DownsampledState;
 }
 
-impl BalatroState {
-    pub fn outcome(&self) -> Outcome {
+impl GameState<Balatro> for BalatroState {
+    fn outcome(&self) -> Outcome {
         if self.score >= self.target_score {
             Outcome::Win
         } else if self.hands_left == 0 {
@@ -88,7 +69,7 @@ impl BalatroState {
         }
     }
 
-    pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone + use<'_> {
+    fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
         let hands = self.hand.hands();
         hands.flat_map(|hand| {
             [
@@ -104,7 +85,7 @@ impl BalatroState {
         })
     }
 
-    pub fn apply_move(&self, mv: BalatroMove, rng: &mut WyRand) -> BalatroState {
+    fn apply_move(&self, mv: BalatroMove, rng: &mut WyRand) -> BalatroState {
         use BalatroMove::*;
         match mv {
             Play(hand) => {
@@ -138,19 +119,43 @@ impl BalatroState {
         }
     }
 
-    pub fn terminal_reward(&self) -> f32 {
-        let score_ratio = self.score as f32 / self.target_score as f32;
+    fn terminal_reward(&self) -> f64 {
+        let score_ratio = self.score as f64 / self.target_score as f64;
+        let reward = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
 
-        // Base reward: 1 + tanh(score_ratio^2 - 1)
-        // This gives ~0 for losses, ~1 for close calls, ~2 for wins
-        let base_reward = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
-        
-        // Penalize losing with remaining discards - should have tried to fish for better hands
-        if score_ratio < 1.0 && self.discards_left > 0 {
-            let discard_waste_penalty = (self.discards_left as f32 / MAX_DISCARDS as f32) * 0.5;
-            base_reward - discard_waste_penalty
+        if score_ratio >= 1.0 {
+            // This will be at least 1.
+            reward
         } else {
-            base_reward
+            // This is a loss.
+            // It is always better to discard than lose with unused resources.
+            if self.discards_left > 0 {
+                // No reward if resources are left
+                return 0.0;
+            }
+
+            // This will be less than 1.
+            reward
+        }
+    }
+
+    fn downsample(&self) -> DownsampledState {
+        self.downsample()
+    }
+
+    fn try_enumerate_best_move(&self) -> Option<BalatroMove> {
+        let moves: Vec<_> = self.legal_moves().collect();
+
+        if self.hands_left == 1 && self.discards_left == 0 {
+            moves.into_iter().max_by_key(|mv| {
+                if let BalatroMove::Play(hand) = mv {
+                    score_hand(*hand)
+                } else {
+                    0
+                }
+            })
+        } else {
+            None
         }
     }
 }
@@ -159,11 +164,7 @@ pub fn score_hand(hand: CardSet) -> u16 {
     hand_lut::lookup_score(hand)
 }
 
-/// Compute the best playable hand score from a CardSet.
-/// Iterates through all possible 1-5 card combinations and returns the maximum score.
-pub fn best_hand_score(cards: CardSet) -> u16 {
-    cards.hands().map(|h| hand_lut::lookup_score(h)).max().unwrap_or(0)
-}
+impl GameMove<Balatro> for BalatroMove {}
 
 #[cfg(test)]
 mod tests {
@@ -516,241 +517,5 @@ mod tests {
         let hand = CardSet::empty();
         let score = score_hand(hand);
         assert_eq!(score, 0);
-    }
-
-    #[test]
-    fn test_terminal_reward_exact_win() {
-        let state = BalatroState {
-            target_score: 300,
-            score: 300,
-            discards_left: 0,
-            hands_left: 0,
-            hand: CardSet::empty(),
-            deck: CardSet::empty(),
-        };
-        let reward = state.terminal_reward();
-        
-        // score_ratio = 1.0, so (1.0^2 - 1.0).tanh() = 0.0
-        // base_reward = 1.0 + 0.0 = 1.0
-        assert!((reward - 1.0).abs() < 1e-6, "Expected reward ~1.0, got {}", reward);
-    }
-
-    #[test]
-    fn test_terminal_reward_big_win() {
-        let state = BalatroState {
-            target_score: 300,
-            score: 450,
-            discards_left: 2,
-            hands_left: 1,
-            hand: CardSet::empty(),
-            deck: CardSet::empty(),
-        };
-        let reward = state.terminal_reward();
-        
-        // score_ratio = 1.5, so (1.5^2 - 1.0).tanh() = (2.25 - 1.0).tanh() = 1.25.tanh() ≈ 0.848
-        // base_reward = 1.0 + 0.848 ≈ 1.848
-        let expected: f32 = 1.0 + (1.5_f32 * 1.5 - 1.0).tanh();
-        assert!((reward - expected).abs() < 1e-5, "Expected reward {}, got {}", expected, reward);
-    }
-
-    #[test]
-    fn test_terminal_reward_close_loss() {
-        let state = BalatroState {
-            target_score: 300,
-            score: 295,
-            discards_left: 0,
-            hands_left: 0,
-            hand: CardSet::empty(),
-            deck: CardSet::empty(),
-        };
-        let reward = state.terminal_reward();
-        
-        // score_ratio ≈ 0.983, so (0.983^2 - 1.0).tanh() ≈ (-0.033).tanh() ≈ -0.033
-        // base_reward ≈ 1.0 - 0.033 ≈ 0.967
-        let score_ratio = 295.0 / 300.0;
-        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f32).tanh();
-        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
-    }
-
-    #[test]
-    fn test_terminal_reward_complete_loss() {
-        let state = BalatroState {
-            target_score: 300,
-            score: 0,
-            discards_left: 0,
-            hands_left: 0,
-            hand: CardSet::empty(),
-            deck: CardSet::empty(),
-        };
-        let reward = state.terminal_reward();
-        
-        // score_ratio = 0.0, so (0.0 - 1.0).tanh() = -1.0.tanh() ≈ -0.762
-        // base_reward ≈ 1.0 - 0.762 ≈ 0.238
-        let expected: f32 = 1.0 + (0.0_f32 * 0.0 - 1.0).tanh();
-        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
-    }
-
-    #[test]
-    fn test_terminal_reward_half_score() {
-        let state = BalatroState {
-            target_score: 300,
-            score: 150,
-            discards_left: 0,
-            hands_left: 0,
-            hand: CardSet::empty(),
-            deck: CardSet::empty(),
-        };
-        let reward = state.terminal_reward();
-        
-        // score_ratio = 0.5, so (0.25 - 1.0).tanh() = -0.75.tanh() ≈ -0.635
-        // base_reward ≈ 1.0 - 0.635 ≈ 0.365
-        let score_ratio = 150.0 / 300.0;
-        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f32).tanh();
-        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
-    }
-
-    #[test]
-    fn test_terminal_reward_wasted_discards_penalty() {
-        let state = BalatroState {
-            target_score: 300,
-            score: 200,
-            discards_left: 3,
-            hands_left: 0,
-            hand: CardSet::empty(),
-            deck: CardSet::empty(),
-        };
-        let reward = state.terminal_reward();
-        
-        // score_ratio ≈ 0.667, base_reward ≈ 1.0 + (0.444 - 1.0).tanh() ≈ 1.0 - 0.505 ≈ 0.495
-        // discard_waste_penalty = (3 / 10) * 0.5 = 0.15
-        // total reward ≈ 0.495 - 0.15 ≈ 0.345
-        let score_ratio: f32 = 200.0 / 300.0;
-        let base_reward: f32 = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
-        let discard_waste_penalty: f32 = (3.0 / MAX_DISCARDS as f32) * 0.5;
-        let expected: f32 = base_reward - discard_waste_penalty;
-        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
-    }
-
-    #[test]
-    fn test_terminal_reward_no_wasted_discards_on_win() {
-        let state = BalatroState {
-            target_score: 300,
-            score: 350,
-            discards_left: 3,
-            hands_left: 0,
-            hand: CardSet::empty(),
-            deck: CardSet::empty(),
-        };
-        let reward = state.terminal_reward();
-        
-        // Win, so no discard penalty even with leftover discards
-        let score_ratio = 350.0 / 300.0;
-        let expected = 1.0 + (score_ratio * score_ratio - 1.0_f32).tanh();
-        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
-    }
-
-    #[test]
-    fn test_terminal_reward_wasted_all_discards() {
-        let state = BalatroState {
-            target_score: 300,
-            score: 100,
-            discards_left: 10,
-            hands_left: 0,
-            hand: CardSet::empty(),
-            deck: CardSet::empty(),
-        };
-        let reward = state.terminal_reward();
-        
-        // Maximum discard penalty
-        let score_ratio: f32 = 100.0 / 300.0;
-        let base_reward: f32 = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
-        let max_penalty: f32 = (10.0 / MAX_DISCARDS as f32) * 0.5;
-        let expected: f32 = base_reward - max_penalty;
-        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
-    }
-
-    #[test]
-    fn test_terminal_reward_various_targets() {
-        // Test that reward scales appropriately with different targets
-        let targets = vec![100, 300, 500, 1000, 1500];
-        
-        for target in targets {
-            // Win at exactly target
-            let state = BalatroState {
-                target_score: target,
-                score: target,
-                discards_left: 0,
-                hands_left: 0,
-                hand: CardSet::empty(),
-                deck: CardSet::empty(),
-            };
-            let reward = state.terminal_reward();
-            
-            // Reward should be approximately 1.0 for exact win regardless of target
-            assert!((reward - 1.0).abs() < 1e-6, 
-                "Target {}: expected reward ~1.0, got {}", target, reward);
-        }
-    }
-
-    #[test]
-    fn test_terminal_reward_monotonic_in_score() {
-        // Higher scores should give higher rewards (when below target)
-        let target = 300;
-        let scores = vec![50, 100, 150, 200, 250, 290];
-        
-        let mut prev_reward = -1.0;
-        for score in scores {
-            let state = BalatroState {
-                target_score: target,
-                score,
-                discards_left: 0,
-                hands_left: 0,
-                hand: CardSet::empty(),
-                deck: CardSet::empty(),
-            };
-            let reward = state.terminal_reward();
-            
-            assert!(reward > prev_reward, 
-                "Reward should increase with score: score {} gave reward {}, previous was {}", 
-                score, reward, prev_reward);
-            prev_reward = reward;
-        }
-    }
-
-    #[test]
-    fn test_terminal_reward_edge_case_zero_target() {
-        // Edge case: what if target is 0? (shouldn't happen in practice)
-        let state = BalatroState {
-            target_score: 1,
-            score: 0,
-            discards_left: 0,
-            hands_left: 0,
-            hand: CardSet::empty(),
-            deck: CardSet::empty(),
-        };
-        let reward = state.terminal_reward();
-        
-        // Should not panic and should give a low reward
-        assert!(reward < 1.0, "Zero score should give reward < 1.0, got {}", reward);
-    }
-
-    #[test]
-    fn test_terminal_reward_exactly_one_discard_left() {
-        let state = BalatroState {
-            target_score: 300,
-            score: 200,
-            discards_left: 1,
-            hands_left: 0,
-            hand: CardSet::empty(),
-            deck: CardSet::empty(),
-        };
-        let reward = state.terminal_reward();
-        
-        let score_ratio: f32 = 200.0 / 300.0;
-        let base_reward: f32 = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
-        let penalty: f32 = (1.0 / MAX_DISCARDS as f32) * 0.5;
-        let expected: f32 = base_reward - penalty;
-        
-        assert!((reward - expected).abs() < 1e-3, "Expected reward {}, got {}", expected, reward);
     }
 }

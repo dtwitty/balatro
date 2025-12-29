@@ -1,21 +1,8 @@
 [package]
 name = "balatro"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 build = "build.rs"
-default-run = "balatro"
-
-[[bin]]
-name = "balatro"
-path = "src/main.rs"
-
-[[bin]]
-name = "collector"
-path = "src/bin/collector.rs"
-
-[[bin]]
-name = "trainer"
-path = "src/bin/trainer.rs"
 
 [dependencies]
 arrayvec = "0.7.6"
@@ -29,11 +16,5 @@ dashmap = "5.5.3"
 wyrand = "0.3.2"
 rustc-hash = "2.1.1"
 clap = { version = "4.5.0", features = ["derive"] }
-burn = { git = "https://github.com/tracel-ai/burn", features = ["autodiff", "tch"] }
-sysinfo = "0.32"
-serde = { version = "1.0", features = ["derive"] }
-bincode = "1.3"
-ctrlc = "3.4"
-libc = "0.2"
 
  

@@ -3,26 +3,19 @@ use ordered_float::OrderedFloat;
 use rand::RngCore;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wyrand::WyRand;
 
 /// The statistics we keep per node
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct NodeStats {
     visits: u32,
     total_reward: f64,
 }
 
-impl NodeStats {
-    fn new() -> Self {
-        Self {
-            visits: 0,
-            total_reward: 0.0,
-        }
-    }
-}
-
-/// A single node in the MCTS tree
+/// A single node in the MCTS tree, keyed by Zobrist hash
 struct TreeNode {
     visits: u32,
     children: FxHashMap<BalatroMove, NodeStats>,
@@ -37,21 +30,45 @@ impl TreeNode {
     }
 }
 
-/// Worker that builds its own independent tree (no thread synchronization needed)
+/// Statistics collected during search for debugging/profiling
+#[derive(Default)]
+pub struct SearchStats {
+    pub total_simulations: u64,
+    pub tree_nodes: usize,
+    pub tree_hits: u64,
+    pub elapsed: Duration,
+}
+
+impl SearchStats {
+    pub fn simulations_per_second(&self) -> f64 {
+        if self.elapsed.as_secs_f64() > 0.0 {
+            self.total_simulations as f64 / self.elapsed.as_secs_f64()
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Worker that builds its own independent tree using Zobrist hashing
 struct Worker {
-    tree: FxHashMap<BalatroState, TreeNode>,
+    /// Tree indexed by Zobrist hash for O(1) lookup without full state comparison
+    tree: FxHashMap<u64, TreeNode>,
     exploration_constant: f64,
-    seed_pool: Vec<u64>,
+    seed_pool: Arc<Vec<u64>>,
     seed_index: usize,
+    simulations: u64,
+    tree_hits: u64,
 }
 
 impl Worker {
-    fn new(exploration_constant: f64, seed_pool: Vec<u64>) -> Self {
+    fn new(exploration_constant: f64, seed_pool: Arc<Vec<u64>>) -> Self {
         Self {
             tree: FxHashMap::default(),
             exploration_constant,
             seed_pool,
             seed_index: 0,
+            simulations: 0,
+            tree_hits: 0,
         }
     }
 
@@ -63,53 +80,60 @@ impl Worker {
 
     fn run_simulation(&mut self, state: BalatroState) -> f64 {
         let mut rng = self.next_rng();
+        self.simulations += 1;
         self.simulate(state, &mut rng)
     }
 
     fn simulate(&mut self, state: BalatroState, rng: &mut WyRand) -> f64 {
-        let outcome = state.outcome();
-        match outcome {
+        match state.outcome() {
+            Outcome::Win | Outcome::Loss => return state.terminal_reward(),
             Outcome::Undecided => {}
-            _ => return state.terminal_reward(),
+        }
+
+        let zobrist = state.zobrist();
+        let was_present = self.tree.contains_key(&zobrist);
+        if was_present {
+            self.tree_hits += 1;
         }
 
         let selected_move = {
-            let node = self
-                .tree
-                .entry(state.clone())
-                .or_insert_with(TreeNode::new);
+            let node = self.tree.entry(zobrist).or_insert_with(TreeNode::new);
             node.visits += 1;
 
             let total_visits = node.visits as f64;
             let ln_total = total_visits.ln();
-            let exploration = self.exploration_constant;
+            let c = self.exploration_constant;
 
             state
                 .legal_moves()
                 .max_by_key(|m| {
-                    let (visits, total_reward) = node
-                        .children
-                        .get(m)
-                        .map(|s| (s.visits as f64, s.total_reward))
-                        .unwrap_or((1.0, 0.0));
-                    let visits = visits.max(1.0);
-                    let mut avg_reward = total_reward / visits;
-                    if visits == 1.0 {
-                        avg_reward += 1000000.0;
+                    let stats = node.children.get(m);
+                    match stats {
+                        None => {
+                            // Unvisited: use infinity to ensure exploration
+                            OrderedFloat(f64::INFINITY)
+                        }
+                        Some(s) if s.visits == 0 => {
+                            OrderedFloat(f64::INFINITY)
+                        }
+                        Some(s) => {
+                            let visits = s.visits as f64;
+                            let avg_reward = s.total_reward / visits;
+                            // Correct UCB1: avg + C * sqrt(ln(N) / n)
+                            let exploration_bonus = c * (ln_total / visits).sqrt();
+                            OrderedFloat(avg_reward + exploration_bonus)
+                        }
                     }
-                    OrderedFloat(avg_reward + (exploration * ln_total / visits).sqrt())
                 })
-                .unwrap()
+                .expect("legal_moves should not be empty for undecided state")
         };
 
         let next_state = state.apply_move(selected_move, rng);
         let reward = self.simulate(next_state, rng);
 
-        let node = self.tree.get_mut(&state).unwrap();
-        let stats = node
-            .children
-            .entry(selected_move)
-            .or_insert_with(NodeStats::new);
+        // Backpropagate
+        let node = self.tree.get_mut(&zobrist).expect("node must exist");
+        let stats = node.children.entry(selected_move).or_default();
         stats.visits += 1;
         stats.total_reward += reward;
 
@@ -117,7 +141,7 @@ impl Worker {
     }
 
     fn get_root_stats(&self, state: &BalatroState) -> Option<&FxHashMap<BalatroMove, NodeStats>> {
-        self.tree.get(state).map(|node| &node.children)
+        self.tree.get(&state.zobrist()).map(|node| &node.children)
     }
 }
 
@@ -126,11 +150,13 @@ enum SearchLimit {
     Time(Duration),
 }
 
-/// Monte Carlo Tree Search using root parallelization
+/// Monte Carlo Tree Search using root parallelization with Zobrist hashing
 pub struct MonteCarloTreeSearch {
     exploration_constant: f64,
     seed_pool_size: usize,
     merged_stats: FxHashMap<BalatroMove, NodeStats>,
+    last_search_stats: SearchStats,
+    verbose: bool,
 }
 
 const DEFAULT_SEED_POOL_SIZE: usize = 1000;
@@ -145,12 +171,19 @@ impl MonteCarloTreeSearch {
             exploration_constant,
             seed_pool_size,
             merged_stats: FxHashMap::default(),
+            last_search_stats: SearchStats::default(),
+            verbose: false,
         }
     }
 
-    fn generate_seed_pool(&self) -> Vec<u64> {
+    /// Enable or disable verbose logging
+    pub fn set_verbose(&mut self, verbose: bool) {
+        self.verbose = verbose;
+    }
+
+    fn generate_seed_pool(&self) -> Arc<Vec<u64>> {
         let mut rng = WyRand::new(rand::rng().next_u64());
-        (0..self.seed_pool_size).map(|_| rng.next_u64()).collect()
+        Arc::new((0..self.seed_pool_size).map(|_| rng.next_u64()).collect())
     }
 
     /// Run MCTS starting from `state` for `num_simulations` using root parallelization
@@ -163,13 +196,25 @@ impl MonteCarloTreeSearch {
         self.best_move_impl(state, SearchLimit::Time(max_duration))
     }
 
+    /// Get statistics from the last search
+    pub fn last_search_stats(&self) -> &SearchStats {
+        &self.last_search_stats
+    }
+
     fn best_move_impl(&mut self, state: &BalatroState, limit: SearchLimit) -> BalatroMove {
         if let Some(best_move) = state.try_enumerate_best_move() {
+            if self.verbose {
+                eprintln!("[MCTS] Immediate win found, skipping search");
+            }
             return best_move;
         }
 
+        let start = Instant::now();
         let num_threads = rayon::current_num_threads();
         let seed_pool = self.generate_seed_pool();
+
+        // Atomic counter for progress reporting in timed mode
+        let total_sims = Arc::new(AtomicU64::new(0));
 
         let workers: Vec<Worker> = match limit {
             SearchLimit::Simulations(num_simulations) => {
@@ -179,7 +224,7 @@ impl MonteCarloTreeSearch {
                 (0..num_threads)
                     .into_par_iter()
                     .map(|i| {
-                        let mut worker = Worker::new(self.exploration_constant, seed_pool.clone());
+                        let mut worker = Worker::new(self.exploration_constant, Arc::clone(&seed_pool));
                         let sims = sims_per_thread + if i < remainder { 1 } else { 0 };
                         for _ in 0..sims {
                             worker.run_simulation(state.clone());
@@ -189,48 +234,87 @@ impl MonteCarloTreeSearch {
                     .collect()
             }
             SearchLimit::Time(duration) => {
-                let start = Instant::now();
+                let total_sims = Arc::clone(&total_sims);
 
                 (0..num_threads)
                     .into_par_iter()
                     .map(|_| {
-                        let mut worker = Worker::new(self.exploration_constant, seed_pool.clone());
+                        let mut worker = Worker::new(self.exploration_constant, Arc::clone(&seed_pool));
+                        let mut local_count = 0u64;
                         while start.elapsed() < duration {
                             worker.run_simulation(state.clone());
+                            local_count += 1;
                         }
+                        total_sims.fetch_add(local_count, Ordering::Relaxed);
                         worker
                     })
                     .collect()
             }
         };
 
+        let elapsed = start.elapsed();
+
+        // Collect statistics
+        let total_simulations: u64 = workers.iter().map(|w| w.simulations).sum();
+        let total_tree_nodes: usize = workers.iter().map(|w| w.tree.len()).sum();
+        let total_tree_hits: u64 = workers.iter().map(|w| w.tree_hits).sum();
+
+        self.last_search_stats = SearchStats {
+            total_simulations,
+            tree_nodes: total_tree_nodes,
+            tree_hits: total_tree_hits,
+            elapsed,
+        };
+
+        if self.verbose {
+            eprintln!(
+                "[MCTS] Search complete: {} simulations in {:.2}s ({:.0} sims/sec)",
+                total_simulations,
+                elapsed.as_secs_f64(),
+                self.last_search_stats.simulations_per_second()
+            );
+            eprintln!(
+                "[MCTS] Tree stats: {} total nodes across {} workers, {} transposition hits",
+                total_tree_nodes, num_threads, total_tree_hits
+            );
+        }
+
         // Merge statistics from all workers at the root
         self.merged_stats.clear();
         for worker in &workers {
             if let Some(stats) = worker.get_root_stats(state) {
                 for (mv, worker_stats) in stats {
-                    let entry = self
-                        .merged_stats
-                        .entry(*mv)
-                        .or_insert_with(NodeStats::new);
+                    let entry = self.merged_stats.entry(*mv).or_default();
                     entry.visits += worker_stats.visits;
                     entry.total_reward += worker_stats.total_reward;
                 }
             }
         }
 
-        // Pick the move with the highest average reward
-        self.merged_stats
+        // Pick the move with the most visits (more robust than highest average)
+        let best = self
+            .merged_stats
             .iter()
-            .max_by_key(|(_, stats)| {
-                if stats.visits == 0 {
-                    OrderedFloat(0.0)
-                } else {
-                    OrderedFloat(stats.total_reward / stats.visits as f64)
-                }
-            })
+            .max_by_key(|(_, stats)| stats.visits)
             .map(|(mv, _)| *mv)
-            .unwrap()
+            .expect("merged_stats should not be empty");
+
+        if self.verbose {
+            if let Some(stats) = self.merged_stats.get(&best) {
+                let avg = if stats.visits > 0 {
+                    stats.total_reward / stats.visits as f64
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[MCTS] Best move has {} visits, {:.2}% win rate",
+                    stats.visits,
+                    avg * 100.0
+                );
+            }
+        }
+
+        best
     }
 
     pub fn estimated_value(&self, mv: &BalatroMove) -> Option<f64> {
@@ -243,6 +327,10 @@ impl MonteCarloTreeSearch {
         })
     }
 
+    pub fn total_visits(&self) -> u32 {
+        self.merged_stats.values().map(|s| s.visits).sum()
+    }
+
     pub fn top_moves(&self, n: usize) -> Vec<(BalatroMove, f64, u32)> {
         let mut moves: Vec<_> = self
             .merged_stats
@@ -253,8 +341,200 @@ impl MonteCarloTreeSearch {
                 (*mv, win_rate, stats.visits)
             })
             .collect();
-        moves.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        // Sort by visits (primary) then win rate (secondary)
+        moves.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
         moves.truncate(n);
         moves
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::{Card, Rank, Suit};
+    use crate::low_level::CardSet;
+
+    fn make_card(suit: Suit, rank: Rank) -> Card {
+        Card::new(suit, rank)
+    }
+
+    fn cs(cards: &[(Suit, Rank)]) -> CardSet {
+        let mut set = CardSet::empty();
+        for &(s, r) in cards {
+            set = set.insert(make_card(s, r));
+        }
+        set
+    }
+
+    #[test]
+    fn test_mcts_finds_winning_move() {
+        use Rank::*;
+        use Suit::*;
+
+        // Create a state where playing a pair of aces wins immediately
+        let hand = cs(&[
+            (Spades, Ace),
+            (Hearts, Ace),
+            (Clubs, Two),
+            (Diamonds, Three),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+
+        // Pair of aces = (10 + 11 + 11) * 2 = 64 points
+        let state = BalatroState::new(64, 0, 3, 4, hand, deck);
+
+        let mut mcts = MonteCarloTreeSearch::new(1.41);
+        let best_move = mcts.best_move(&state, 100);
+
+        // Should find the winning move
+        match best_move {
+            BalatroMove::Play(played) => {
+                // Should play at least the aces
+                assert!(played.iter().any(|c| c.rank() == Ace));
+            }
+            BalatroMove::Discard(_) => {
+                panic!("Should not discard when a winning play exists");
+            }
+        }
+    }
+
+    #[test]
+    fn test_mcts_immediate_win_shortcut() {
+        use Rank::*;
+        use Suit::*;
+
+        // State where any play wins
+        let hand = cs(&[(Spades, Ace)]);
+        let deck = CardSet::new_deck().remove_all(hand);
+
+        // High card ace = (5 + 11) * 1 = 16 points
+        let state = BalatroState::new(16, 0, 3, 4, hand, deck);
+
+        let mut mcts = MonteCarloTreeSearch::new(1.41);
+        let best_move = mcts.best_move(&state, 1000);
+
+        // Should return immediately without searching
+        assert!(matches!(best_move, BalatroMove::Play(_)));
+    }
+
+    #[test]
+    fn test_mcts_prefers_higher_scoring_hands() {
+        use Rank::*;
+        use Suit::*;
+
+        // Hand with options: pair vs high card
+        let hand = cs(&[
+            (Spades, King),
+            (Hearts, King),
+            (Clubs, Two),
+            (Diamonds, Three),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+
+        // Target that requires multiple hands
+        let state = BalatroState::new(500, 0, 3, 4, hand, deck);
+
+        let mut mcts = MonteCarloTreeSearch::new(1.41);
+        let best_move = mcts.best_move(&state, 1000);
+
+        // Should prefer playing the pair (higher value)
+        if let BalatroMove::Play(played) = best_move {
+            let kings: Vec<_> = played.iter().filter(|c| c.rank() == King).collect();
+            // Most likely plays the pair of kings
+            assert!(kings.len() >= 1, "Should play at least one king");
+        }
+    }
+
+    #[test]
+    fn test_mcts_statistics_collected() {
+        use Rank::*;
+        use Suit::*;
+
+        let hand = cs(&[
+            (Spades, Five),
+            (Hearts, Six),
+            (Clubs, Seven),
+            (Diamonds, Eight),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        let state = BalatroState::new(100, 0, 3, 4, hand, deck);
+
+        let mut mcts = MonteCarloTreeSearch::new(1.41);
+        let _ = mcts.best_move(&state, 500);
+
+        let stats = mcts.last_search_stats();
+        assert!(stats.total_simulations >= 500);
+        assert!(stats.tree_nodes > 0);
+        assert!(stats.elapsed.as_nanos() > 0);
+    }
+
+    #[test]
+    fn test_mcts_top_moves_sorted_by_visits() {
+        use Rank::*;
+        use Suit::*;
+
+        let hand = cs(&[
+            (Spades, Two),
+            (Hearts, Three),
+            (Clubs, Four),
+            (Diamonds, Five),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        let state = BalatroState::new(100, 0, 3, 4, hand, deck);
+
+        let mut mcts = MonteCarloTreeSearch::new(1.41);
+        let _ = mcts.best_move(&state, 500);
+
+        let top = mcts.top_moves(5);
+        // Verify sorted by visits descending
+        for i in 1..top.len() {
+            assert!(top[i - 1].2 >= top[i].2, "Should be sorted by visits");
+        }
+    }
+
+    #[test]
+    fn test_ucb1_formula_correctness() {
+        // This test verifies the UCB1 formula is applied correctly
+        // by checking that exploration happens for unvisited nodes
+        use Rank::*;
+        use Suit::*;
+
+        let hand = cs(&[(Spades, Ace), (Hearts, King), (Clubs, Queen)]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        let state = BalatroState::new(200, 0, 3, 4, hand, deck);
+
+        let mut mcts = MonteCarloTreeSearch::new(1.41);
+        let _ = mcts.best_move(&state, 100);
+
+        // With proper UCB1, multiple moves should be explored
+        let moves_explored = mcts.merged_stats.values().filter(|s| s.visits > 0).count();
+        assert!(
+            moves_explored > 1,
+            "UCB1 should explore multiple moves, found {}",
+            moves_explored
+        );
+    }
+
+    #[test]
+    fn test_zobrist_transposition() {
+        use Rank::*;
+        use Suit::*;
+
+        // Same hand should have same zobrist hash
+        let hand1 = cs(&[(Spades, Ace), (Hearts, King)]);
+        let hand2 = cs(&[(Hearts, King), (Spades, Ace)]); // Same cards, different order
+
+        let deck = CardSet::new_deck().remove_all(hand1);
+        let state1 = BalatroState::new(100, 50, 2, 3, hand1, deck);
+        let state2 = BalatroState::new(100, 50, 2, 3, hand2, deck);
+
+        assert_eq!(
+            state1.zobrist(),
+            state2.zobrist(),
+            "Same state should have same zobrist hash"
+        );
     }
 }

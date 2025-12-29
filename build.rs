@@ -114,7 +114,11 @@ fn classify_and_find_scoring_cards(mask: u64) -> (HandType, u64) {
         let is_straight = if ranks_present.len() == 5 {
             let mut sorted = ranks_present.clone();
             sorted.sort_unstable();
-            sorted.windows(2).all(|w| w[1] == w[0] + 1)
+            // Check for regular straight (consecutive ranks)
+            let regular_straight = sorted.windows(2).all(|w| w[1] == w[0] + 1);
+            // Check for wheel straight: A-2-3-4-5 (ranks 0,1,2,3,12 where 12=Ace)
+            let wheel = sorted == [0, 1, 2, 3, 12];
+            regular_straight || wheel
         } else {
             false
         };

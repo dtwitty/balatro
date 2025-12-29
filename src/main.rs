@@ -44,6 +44,9 @@ struct Args {
 
     #[arg(long, help = "Random seed for reproducibility")]
     seed: Option<u64>,
+
+    #[arg(long, default_value_t = false, help = "Enable verbose MCTS logging")]
+    verbose: bool,
 }
 
 fn main() {
@@ -80,14 +83,14 @@ fn main() {
     let deck = CardSet::new_deck();
     let (hand, deck) = deck.draw_multiple(args.initial_hand_size as usize, &mut rng).unwrap();
 
-    let mut state = BalatroState {
-        target_score: args.target_score,
-        score: 0,
-        discards_left: args.initial_discards,
-        hands_left: args.initial_hands,
+    let mut state = BalatroState::new(
+        args.target_score,
+        0,
+        args.initial_discards,
+        args.initial_hands,
         hand,
         deck,
-    };
+    );
 
     loop {
         use Outcome::*;
@@ -109,6 +112,7 @@ fn main() {
 
         println!("Current hand: {}", state.hand.iter().join(", "));
         let mut mcts = mcts::MonteCarloTreeSearch::with_seed_pool_size(args.exploration_constant, args.seed_pool_size);
+        mcts.set_verbose(args.verbose);
         let best_move = if let Some(num_sims) = args.num_simulations {
             mcts.best_move(&state, num_sims)
         } else if let Some(time_secs) = args.max_thinking_time {

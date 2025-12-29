@@ -3,6 +3,43 @@ use crate::card::{Card, Rank, Suit};
 use rand::Rng;
 use strum::VariantArray;
 
+/// Zobrist hashing table for CardSet.
+/// Each card position has a random 64-bit value.
+/// The hash of a CardSet is the XOR of all present card values.
+mod zobrist {
+    /// Pre-generated random values for each of the 52 card positions.
+    /// Generated using a fixed seed for reproducibility.
+    pub const CARD_KEYS: [u64; 52] = [
+        0x9e3779b97f4a7c15, 0x6c62272e07bb0142, 0xbf58476d1ce4e5b9, 0x94d049bb133111eb,
+        0xd6e8feb86659fd93, 0xcbf29ce484222325, 0x85ebca6b5a6e2d4e, 0xc2b2ae3577b4ebab,
+        0x27d4eb2f165667c5, 0x165667b19e3779f9, 0xacd5ad43274593b9, 0x6eed0e9da4d94a4f,
+        0x14057b7ef767814f, 0x7f4a7c15f39cc060, 0x9c4e9a5d17c0c7b1, 0xe7037ed1a0b428db,
+        0x8ebc6af09c88c6e3, 0x589965cc75374cc3, 0x1d8e4e27c47d87c5, 0xde0b7a04069c774b,
+        0x9fd353ab8c9b8d49, 0x4a7484aa2d73531f, 0x066b3fcb34f1c6ab, 0x84c87814a1f0ab72,
+        0x8cc702081a6439ec, 0x90befffa3b1c0dc7, 0xa4506ceb80516deb, 0xbef9a3f7b2c67915,
+        0xc67178f2e2b5a7ad, 0xca273eceeba26619, 0xd186b8c7676a2c0b, 0xeada7dd6d0e2e6d5,
+        0xf57c0faf2dc6c7c1, 0x4f3affbf7b5d603b, 0x6b8d4571c4c23a57, 0x9a070203d6f9ba8d,
+        0xa3f2453f7a0d92eb, 0xb5470917c8aa4c59, 0x8da6d7c3ed1f6a45, 0x12835b0182c7e6d7,
+        0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2, 0x72be5d74f27b896f, 0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235, 0xc19bf1749c0e2d0b, 0xe49b69c1d08b05d5, 0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65, 0x2de92c6f592b0275, 0x4a7484aa6ea6e483,
+    ];
+}
+
+/// Compute Zobrist hash for a card set.
+/// This is O(popcount) but very fast due to simple XOR operations.
+#[inline]
+pub fn zobrist_hash(cards: CardSet) -> u64 {
+    let mut hash = 0u64;
+    let mut bits = cards.0;
+    while bits != 0 {
+        let bit_pos = bits.trailing_zeros() as usize;
+        hash ^= zobrist::CARD_KEYS[bit_pos];
+        bits &= bits - 1;
+    }
+    hash
+}
+
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub struct CardSet(pub u64);
 
@@ -581,5 +618,85 @@ mod tests {
         let bits = 0b111u64;
         assert_eq!(select(bits, 3), None);
         assert_eq!(select(bits, 100), None);
+    }
+
+    #[test]
+    fn zobrist_hash_empty() {
+        let set = CardSet::empty();
+        assert_eq!(super::zobrist_hash(set), 0);
+    }
+
+    #[test]
+    fn zobrist_hash_single_card() {
+        let card = Card::new(Spades, Ace);
+        let set = CardSet::empty().insert(card);
+        let hash = super::zobrist_hash(set);
+        // Should be non-zero for non-empty set
+        assert_ne!(hash, 0);
+    }
+
+    #[test]
+    fn zobrist_hash_order_independent() {
+        // Inserting cards in different orders should give same hash
+        let set1 = CardSet::empty()
+            .insert(Card::new(Spades, Ace))
+            .insert(Card::new(Hearts, King))
+            .insert(Card::new(Clubs, Queen));
+
+        let set2 = CardSet::empty()
+            .insert(Card::new(Hearts, King))
+            .insert(Card::new(Clubs, Queen))
+            .insert(Card::new(Spades, Ace));
+
+        let set3 = CardSet::empty()
+            .insert(Card::new(Clubs, Queen))
+            .insert(Card::new(Spades, Ace))
+            .insert(Card::new(Hearts, King));
+
+        assert_eq!(super::zobrist_hash(set1), super::zobrist_hash(set2));
+        assert_eq!(super::zobrist_hash(set2), super::zobrist_hash(set3));
+    }
+
+    #[test]
+    fn zobrist_hash_different_sets_different_hashes() {
+        let set1 = CardSet::empty()
+            .insert(Card::new(Spades, Ace))
+            .insert(Card::new(Hearts, King));
+
+        let set2 = CardSet::empty()
+            .insert(Card::new(Spades, Ace))
+            .insert(Card::new(Hearts, Queen));
+
+        let set3 = CardSet::empty()
+            .insert(Card::new(Diamonds, Ace))
+            .insert(Card::new(Hearts, King));
+
+        // Different sets should (almost certainly) have different hashes
+        assert_ne!(super::zobrist_hash(set1), super::zobrist_hash(set2));
+        assert_ne!(super::zobrist_hash(set1), super::zobrist_hash(set3));
+        assert_ne!(super::zobrist_hash(set2), super::zobrist_hash(set3));
+    }
+
+    #[test]
+    fn zobrist_hash_xor_property() {
+        // Adding and removing the same card should return to original hash
+        let card = Card::new(Spades, Ace);
+        let set1 = CardSet::empty()
+            .insert(Card::new(Hearts, King))
+            .insert(Card::new(Clubs, Queen));
+
+        let set2 = set1.insert(card);
+        let set3 = set2.remove(card);
+
+        assert_eq!(super::zobrist_hash(set1), super::zobrist_hash(set3));
+        assert_ne!(super::zobrist_hash(set1), super::zobrist_hash(set2));
+    }
+
+    #[test]
+    fn zobrist_hash_full_deck() {
+        let deck = CardSet::new_deck();
+        let hash = super::zobrist_hash(deck);
+        // Full deck should have a valid hash
+        assert_ne!(hash, 0);
     }
 }

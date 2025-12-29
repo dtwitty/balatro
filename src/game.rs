@@ -2,10 +2,13 @@
 
 use crate::hand_lut;
 use crate::low_level::CardSet;
-use crate::mcts::{Game, GameMove, GameState, Outcome};
 use wyrand::WyRand;
 
-const TRIALS_PER_ACTION: usize = 10;
+pub enum Outcome {
+    Win,
+    Loss,
+    Undecided,
+}
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct BalatroState {
@@ -17,49 +20,14 @@ pub struct BalatroState {
     pub deck: CardSet,
 }
 
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
-pub struct DownsampledState {
-    pub remaining_score: u16,
-    pub discards_left: u8,
-    pub hands_left: u8,
-    pub hand_rank_histogram: [u8; 13],
-    pub hand_suit_histogram: [u8; 4],
-    pub deck_rank_histogram: [u8; 13],
-    pub deck_suit_histogram: [u8; 4],
-}
-
-impl BalatroState {
-    pub fn downsample(&self) -> DownsampledState {
-        let remaining = self.target_score.saturating_sub(self.score);
-        let remaining_score = ((remaining + 25) / 50) * 50;
-
-        DownsampledState {
-            remaining_score,
-            discards_left: self.discards_left,
-            hands_left: self.hands_left,
-            hand_rank_histogram: self.hand.rank_histogram(),
-            hand_suit_histogram: self.hand.suit_histogram(),
-            deck_rank_histogram: self.deck.rank_histogram(),
-            deck_suit_histogram: self.deck.suit_histogram(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BalatroMove {
     Play(CardSet),
     Discard(CardSet),
 }
 
-pub struct Balatro {}
-impl Game for Balatro {
-    type State = BalatroState;
-    type Move = BalatroMove;
-    type TreeKey = DownsampledState;
-}
-
-impl GameState<Balatro> for BalatroState {
-    fn outcome(&self) -> Outcome {
+impl BalatroState {
+    pub fn outcome(&self) -> Outcome {
         if self.score >= self.target_score {
             Outcome::Win
         } else if self.hands_left == 0 {
@@ -69,7 +37,7 @@ impl GameState<Balatro> for BalatroState {
         }
     }
 
-    fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
+    pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
         let hands = self.hand.hands();
         hands.flat_map(|hand| {
             [
@@ -85,7 +53,7 @@ impl GameState<Balatro> for BalatroState {
         })
     }
 
-    fn apply_move(&self, mv: BalatroMove, rng: &mut WyRand) -> BalatroState {
+    pub fn apply_move(&self, mv: BalatroMove, rng: &mut WyRand) -> BalatroState {
         use BalatroMove::*;
         match mv {
             Play(hand) => {
@@ -119,7 +87,7 @@ impl GameState<Balatro> for BalatroState {
         }
     }
 
-    fn terminal_reward(&self) -> f64 {
+    pub fn terminal_reward(&self) -> f64 {
         let score_ratio = self.score as f64 / self.target_score as f64;
         let reward = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
 
@@ -139,11 +107,7 @@ impl GameState<Balatro> for BalatroState {
         }
     }
 
-    fn downsample(&self) -> DownsampledState {
-        self.downsample()
-    }
-
-    fn try_enumerate_best_move(&self) -> Option<BalatroMove> {
+    pub fn try_enumerate_best_move(&self) -> Option<BalatroMove> {
         let moves: Vec<_> = self.legal_moves().collect();
 
         if self.hands_left == 1 && self.discards_left == 0 {
@@ -163,8 +127,6 @@ impl GameState<Balatro> for BalatroState {
 pub fn score_hand(hand: CardSet) -> u16 {
     hand_lut::lookup_score(hand)
 }
-
-impl GameMove<Balatro> for BalatroMove {}
 
 #[cfg(test)]
 mod tests {

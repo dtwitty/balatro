@@ -1,6 +1,5 @@
-use crate::game::BalatroState;
+use crate::game::{BalatroState, Outcome};
 use crate::low_level::CardSet;
-use crate::mcts::GameState;
 use crate::played_hand::HandType;
 use clap::Parser;
 use itertools::Itertools;
@@ -87,7 +86,7 @@ fn main() {
     };
 
     loop {
-        use mcts::Outcome::*;
+        use Outcome::*;
         println!(
             "\nTarget: {}, Score: {}, hands left: {}, discards left: {}",
             state.target_score, state.score, state.hands_left, state.discards_left
@@ -105,7 +104,7 @@ fn main() {
         }
 
         println!("Current hand: {}", state.hand.iter().join(", "));
-        let mut mcts = mcts::MonteCarloTreeSearch::<game::Balatro>::new(args.exploration_constant);
+        let mut mcts = mcts::MonteCarloTreeSearch::new(args.exploration_constant);
         let best_move = if let Some(num_sims) = args.num_simulations {
             mcts.best_move(&state, num_sims)
         } else if let Some(time_secs) = args.max_thinking_time {
@@ -117,7 +116,7 @@ fn main() {
         use game::BalatroMove::*;
 
         let print_prob = || {
-            if let Some(value) = mcts.estimated_value(&state, &best_move) {
+            if let Some(value) = mcts.estimated_value(&best_move) {
                 println!(
                     "Estimated value after this move: {:.2}%",
                     value * 100.0

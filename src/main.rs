@@ -36,8 +36,11 @@ struct Args {
     #[arg(long, help = "Max thinking time in seconds per move (conflicts with num-simulations)")]
     max_thinking_time: Option<f64>,
 
-    #[arg(long, default_value_t = 1.0, help = "MCTS exploration constant")]
+    #[arg(long, default_value_t = 1.41, help = "MCTS exploration constant")]
     exploration_constant: f64,
+
+    #[arg(long, default_value_t = 1000, help = "Size of seed pool for MCTS rollouts (reduces variance)")]
+    seed_pool_size: usize,
 
     #[arg(long, help = "Random seed for reproducibility")]
     seed: Option<u64>,
@@ -65,6 +68,7 @@ fn main() {
     println!("  Initial hands: {}", args.initial_hands);
     println!("  Initial discards: {}", args.initial_discards);
     println!("  Exploration constant: {}", args.exploration_constant);
+    println!("  Seed pool size: {}", args.seed_pool_size);
     if let Some(sims) = args.num_simulations {
         println!("  MCTS simulations: {}", sims);
     }
@@ -104,7 +108,7 @@ fn main() {
         }
 
         println!("Current hand: {}", state.hand.iter().join(", "));
-        let mut mcts = mcts::MonteCarloTreeSearch::new(args.exploration_constant);
+        let mut mcts = mcts::MonteCarloTreeSearch::with_seed_pool_size(args.exploration_constant, args.seed_pool_size);
         let best_move = if let Some(num_sims) = args.num_simulations {
             mcts.best_move(&state, num_sims)
         } else if let Some(time_secs) = args.max_thinking_time {
@@ -115,16 +119,21 @@ fn main() {
 
         use game::BalatroMove::*;
 
-        let print_prob = || {
-            if let Some(value) = mcts.estimated_value(&best_move) {
-                println!(
-                    "Estimated value after this move: {:.2}%",
-                    value * 100.0
-                );
-            } else {
-                println!("Unknown estimated value for playing this move");
-            }
-        };
+        println!("\nTop 5 moves:");
+        for (i, (mv, win_rate, visits)) in mcts.top_moves(5).iter().enumerate() {
+            let mv_str = match mv {
+                Play(hand) => format!("Play: {}", hand.iter().join(", ")),
+                Discard(hand) => format!("Discard: {}", hand.iter().join(", ")),
+            };
+            println!(
+                "  {}. {:50} | Win: {:5.2}% | Visits: {}",
+                i + 1,
+                mv_str,
+                win_rate * 100.0,
+                visits
+            );
+        }
+        println!();
 
         match &best_move {
             Play(hand) => {
@@ -138,13 +147,11 @@ fn main() {
                     "This is a {:?} worth {} points: ({} + {}) * {} ",
                     ht, hand_score, base_chips, bonus, mult
                 );
-                print_prob();
                 state = state.apply_move(best_move, &mut rng);
             }
 
             Discard(hand) => {
                 println!("AI chooses to discard hand: {}", hand.iter().join(", "));
-                print_prob();
                 state = state.apply_move(best_move, &mut rng);
             }
         }

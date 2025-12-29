@@ -88,39 +88,24 @@ impl BalatroState {
     }
 
     pub fn terminal_reward(&self) -> f64 {
-        let score_ratio = self.score as f64 / self.target_score as f64;
-        let reward = 1.0 + (score_ratio * score_ratio - 1.0).tanh();
-
-        if score_ratio >= 1.0 {
-            // This will be at least 1.
-            reward
+        if self.score >= self.target_score {
+            1.0
         } else {
-            // This is a loss.
-            // It is always better to discard than lose with unused resources.
-            if self.discards_left > 0 {
-                // No reward if resources are left
-                return 0.0;
-            }
-
-            // This will be less than 1.
-            reward
+            0.0
         }
     }
 
     pub fn try_enumerate_best_move(&self) -> Option<BalatroMove> {
-        let moves: Vec<_> = self.legal_moves().collect();
+        let score_needed = self.target_score.saturating_sub(self.score);
 
-        if self.hands_left == 1 && self.discards_left == 0 {
-            moves.into_iter().max_by_key(|mv| {
-                if let BalatroMove::Play(hand) = mv {
-                    score_hand(*hand)
-                } else {
-                    0
-                }
-            })
-        } else {
-            None
+        // If any hand wins immediately, play it
+        for hand in self.hand.hands() {
+            if score_hand(hand) >= score_needed {
+                return Some(BalatroMove::Play(hand));
+            }
         }
+
+        None
     }
 }
 

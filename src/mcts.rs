@@ -41,19 +41,32 @@ impl TreeNode {
 struct Worker {
     tree: FxHashMap<BalatroState, TreeNode>,
     exploration_constant: f64,
-    rng: WyRand,
+    seed_pool: Vec<u64>,
+    seed_index: usize,
 }
 
 impl Worker {
-    fn new(exploration_constant: f64) -> Self {
+    fn new(exploration_constant: f64, seed_pool: Vec<u64>) -> Self {
         Self {
             tree: FxHashMap::default(),
             exploration_constant,
-            rng: WyRand::new(rand::rng().next_u64()),
+            seed_pool,
+            seed_index: 0,
         }
     }
 
-    fn simulate(&mut self, state: BalatroState) -> f64 {
+    fn next_rng(&mut self) -> WyRand {
+        let seed = self.seed_pool[self.seed_index % self.seed_pool.len()];
+        self.seed_index += 1;
+        WyRand::new(seed)
+    }
+
+    fn run_simulation(&mut self, state: BalatroState) -> f64 {
+        let mut rng = self.next_rng();
+        self.simulate(state, &mut rng)
+    }
+
+    fn simulate(&mut self, state: BalatroState, rng: &mut WyRand) -> f64 {
         let outcome = state.outcome();
         match outcome {
             Outcome::Undecided => {}
@@ -89,8 +102,8 @@ impl Worker {
                 .unwrap()
         };
 
-        let next_state = state.apply_move(selected_move, &mut self.rng);
-        let reward = self.simulate(next_state);
+        let next_state = state.apply_move(selected_move, rng);
+        let reward = self.simulate(next_state, rng);
 
         let node = self.tree.get_mut(&state).unwrap();
         let stats = node
@@ -116,15 +129,28 @@ enum SearchLimit {
 /// Monte Carlo Tree Search using root parallelization
 pub struct MonteCarloTreeSearch {
     exploration_constant: f64,
+    seed_pool_size: usize,
     merged_stats: FxHashMap<BalatroMove, NodeStats>,
 }
 
+const DEFAULT_SEED_POOL_SIZE: usize = 1000;
+
 impl MonteCarloTreeSearch {
     pub fn new(exploration_constant: f64) -> Self {
+        Self::with_seed_pool_size(exploration_constant, DEFAULT_SEED_POOL_SIZE)
+    }
+
+    pub fn with_seed_pool_size(exploration_constant: f64, seed_pool_size: usize) -> Self {
         Self {
             exploration_constant,
+            seed_pool_size,
             merged_stats: FxHashMap::default(),
         }
+    }
+
+    fn generate_seed_pool(&self) -> Vec<u64> {
+        let mut rng = WyRand::new(rand::rng().next_u64());
+        (0..self.seed_pool_size).map(|_| rng.next_u64()).collect()
     }
 
     /// Run MCTS starting from `state` for `num_simulations` using root parallelization
@@ -143,6 +169,7 @@ impl MonteCarloTreeSearch {
         }
 
         let num_threads = rayon::current_num_threads();
+        let seed_pool = self.generate_seed_pool();
 
         let workers: Vec<Worker> = match limit {
             SearchLimit::Simulations(num_simulations) => {
@@ -152,10 +179,10 @@ impl MonteCarloTreeSearch {
                 (0..num_threads)
                     .into_par_iter()
                     .map(|i| {
-                        let mut worker = Worker::new(self.exploration_constant);
+                        let mut worker = Worker::new(self.exploration_constant, seed_pool.clone());
                         let sims = sims_per_thread + if i < remainder { 1 } else { 0 };
                         for _ in 0..sims {
-                            worker.simulate(state.clone());
+                            worker.run_simulation(state.clone());
                         }
                         worker
                     })
@@ -167,9 +194,9 @@ impl MonteCarloTreeSearch {
                 (0..num_threads)
                     .into_par_iter()
                     .map(|_| {
-                        let mut worker = Worker::new(self.exploration_constant);
+                        let mut worker = Worker::new(self.exploration_constant, seed_pool.clone());
                         while start.elapsed() < duration {
-                            worker.simulate(state.clone());
+                            worker.run_simulation(state.clone());
                         }
                         worker
                     })
@@ -214,5 +241,20 @@ impl MonteCarloTreeSearch {
                 Some(stats.total_reward / stats.visits as f64)
             }
         })
+    }
+
+    pub fn top_moves(&self, n: usize) -> Vec<(BalatroMove, f64, u32)> {
+        let mut moves: Vec<_> = self
+            .merged_stats
+            .iter()
+            .filter(|(_, stats)| stats.visits > 0)
+            .map(|(mv, stats)| {
+                let win_rate = stats.total_reward / stats.visits as f64;
+                (*mv, win_rate, stats.visits)
+            })
+            .collect();
+        moves.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        moves.truncate(n);
+        moves
     }
 }

@@ -13,5 +13,7 @@ rayon = "1.11.0"
 wyrand = "0.3.2"
 rustc-hash = "2.1.1"
 clap = { version = "4.5.0", features = ["derive"] }
+dashmap = "6.1.0"
+parking_lot = "0.12.3"
 
  

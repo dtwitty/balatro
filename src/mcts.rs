@@ -172,7 +172,10 @@ impl Worker {
 
     fn run_simulation(&mut self, state: BalatroState) -> f64 {
         self.simulations += 1;
-        self.simulate(state, &mut self.rng.clone())
+        // Generate a fresh seed from self.rng so each simulation gets different randomness
+        let seed = self.rng.rand();
+        let mut sim_rng = WyRand::new(seed);
+        self.simulate(state, &mut sim_rng)
     }
 
     fn simulate(&mut self, state: BalatroState, rng: &mut WyRand) -> f64 {

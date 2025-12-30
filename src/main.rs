@@ -13,6 +13,7 @@ pub mod hand_lut;
 mod low_level;
 mod mcts;
 mod played_hand;
+mod shared_mcts;
 
 #[derive(Parser, Debug)]
 #[command(name = "balatro")]

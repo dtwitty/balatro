@@ -216,12 +216,6 @@ impl BalatroState {
             return Some(BalatroMove::Play(hand));
         }
 
-        // Heuristic: if straight or better exists, just play the best one
-        let analysis = self.analyze_plays();
-        if let Some(hand) = analysis.dominated_play {
-            return Some(BalatroMove::Play(hand));
-        }
-
         None
     }
 }
@@ -732,6 +726,80 @@ mod tests {
             if let BalatroMove::Discard(cards) = mv {
                 assert!(cards.len() > 1, "Single-card discard should not be allowed");
             }
+        }
+    }
+
+    #[test]
+    fn test_score_wheel_straight_flush_all_suits() {
+        // Test wheel straight flush in all suits
+        for suit in [Spades, Hearts, Clubs, Diamonds] {
+            let hand = cs(&[
+                (suit, Ace),
+                (suit, Two),
+                (suit, Three),
+                (suit, Four),
+                (suit, Five),
+            ]);
+            let score = score_hand(hand);
+            // Straight flush: base 100 chips, mult 8
+            // Cards: A(11) + 2 + 3 + 4 + 5 = 25
+            // Total: (100 + 25) * 8 = 1000
+            assert_eq!(score, 1000, "Wheel straight flush in {:?} should score 1000", suit);
+        }
+    }
+
+    #[test]
+    fn test_legal_moves_no_discards_when_zero() {
+        let hand = cs(&[(Spades, Ace), (Hearts, King), (Clubs, Queen)]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        
+        // Zero discards left
+        let state = BalatroState::new(1000, 0, 0, 4, hand, deck);
+        
+        // Should have no discard moves
+        for mv in state.legal_moves() {
+            assert!(!matches!(mv, BalatroMove::Discard(_)), "Should have no discards when discards_left is 0");
+        }
+    }
+
+    #[test]
+    fn test_saturating_score() {
+        // Test that score saturates instead of overflowing
+        let hand = cs(&[(Spades, Ace), (Hearts, Ace)]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        
+        // Start with score near u16::MAX
+        let state = BalatroState::new(100, 65500, 3, 4, hand, deck);
+        
+        use rand::SeedableRng;
+        let mut rng = wyrand::WyRand::seed_from_u64(42);
+        
+        let play_move = BalatroMove::Play(cs(&[(Spades, Ace), (Hearts, Ace)]));
+        let new_state = state.apply_move(play_move, &mut rng);
+        
+        // Score should saturate at u16::MAX, not wrap around
+        assert!(new_state.score >= 65500, "Score should not wrap around");
+    }
+
+    #[test]
+    fn test_try_enumerate_prefers_smaller_winning_hand() {
+        // If multiple hands can win, prefer the one with fewer cards
+        let hand = cs(&[
+            (Spades, Ace),
+            (Hearts, Ace),
+            (Clubs, Ace),
+            (Diamonds, King),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        
+        // Target that can be met by single ace (16 pts) or pair (64 pts)
+        let state = BalatroState::new(16, 0, 3, 4, hand, deck);
+        
+        let best_move = state.try_enumerate_best_move();
+        assert!(best_move.is_some());
+        if let Some(BalatroMove::Play(played)) = best_move {
+            // Should play single ace (smaller hand), not pair
+            assert_eq!(played.len(), 1, "Should prefer single-card winning hand");
         }
     }
 }

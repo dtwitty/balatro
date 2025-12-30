@@ -151,37 +151,28 @@ struct Worker {
     tree: FxHashMap<BalatroState, TreeNode>,
     exploration_constant: f64,
     hopeless_config: HopelessConfig,
-    seed_pool: Arc<Vec<u64>>,
-    seed_index: usize,
+    rng: WyRand,
     simulations: u64,
     tree_hits: u64,
     pruned_moves: u64,
 }
 
 impl Worker {
-    fn new(exploration_constant: f64, hopeless_config: HopelessConfig, seed_pool: Arc<Vec<u64>>) -> Self {
+    fn new(exploration_constant: f64, hopeless_config: HopelessConfig, seed: u64) -> Self {
         Self {
             tree: FxHashMap::default(),
             exploration_constant,
             hopeless_config,
-            seed_pool,
-            seed_index: 0,
+            rng: WyRand::new(seed),
             simulations: 0,
             tree_hits: 0,
             pruned_moves: 0,
         }
     }
 
-    fn next_rng(&mut self) -> WyRand {
-        let seed = self.seed_pool[self.seed_index % self.seed_pool.len()];
-        self.seed_index += 1;
-        WyRand::new(seed)
-    }
-
     fn run_simulation(&mut self, state: BalatroState) -> f64 {
-        let mut rng = self.next_rng();
         self.simulations += 1;
-        self.simulate(state, &mut rng)
+        self.simulate(state, &mut self.rng.clone())
     }
 
     fn simulate(&mut self, state: BalatroState, rng: &mut WyRand) -> f64 {
@@ -272,28 +263,20 @@ enum SearchLimit {
 pub struct MonteCarloTreeSearch {
     exploration_constant: f64,
     hopeless_config: HopelessConfig,
-    seed_pool_size: usize,
     merged_stats: FxHashMap<BalatroMove, NodeStats>,
     last_search_stats: SearchStats,
     verbose: bool,
 }
 
-const DEFAULT_SEED_POOL_SIZE: usize = 1000;
-
 impl MonteCarloTreeSearch {
     pub fn new(exploration_constant: f64) -> Self {
-        Self::with_options(exploration_constant, DEFAULT_SEED_POOL_SIZE, HopelessConfig::default())
-    }
-
-    pub fn with_seed_pool_size(exploration_constant: f64, seed_pool_size: usize) -> Self {
-        Self::with_options(exploration_constant, seed_pool_size, HopelessConfig::default())
+        Self::with_options(exploration_constant, HopelessConfig::default())
     }
     
-    pub fn with_options(exploration_constant: f64, seed_pool_size: usize, hopeless_config: HopelessConfig) -> Self {
+    pub fn with_options(exploration_constant: f64, hopeless_config: HopelessConfig) -> Self {
         Self {
             exploration_constant,
             hopeless_config,
-            seed_pool_size,
             merged_stats: FxHashMap::default(),
             last_search_stats: SearchStats::default(),
             verbose: false,
@@ -310,9 +293,9 @@ impl MonteCarloTreeSearch {
         self.verbose = verbose;
     }
 
-    fn generate_seed_pool(&self) -> Arc<Vec<u64>> {
+    fn generate_worker_seeds(&self, num_workers: usize) -> Vec<u64> {
         let mut rng = WyRand::new(rand::rng().next_u64());
-        Arc::new((0..self.seed_pool_size).map(|_| rng.next_u64()).collect())
+        (0..num_workers).map(|_| rng.next_u64()).collect()
     }
 
     /// Run MCTS starting from `state` for `num_simulations` using root parallelization
@@ -340,7 +323,7 @@ impl MonteCarloTreeSearch {
 
         let start = Instant::now();
         let num_threads = rayon::current_num_threads();
-        let seed_pool = self.generate_seed_pool();
+        let worker_seeds = self.generate_worker_seeds(num_threads);
 
         // Atomic counter for progress reporting in timed mode
         let total_sims = Arc::new(AtomicU64::new(0));
@@ -350,10 +333,11 @@ impl MonteCarloTreeSearch {
                 let sims_per_thread = num_simulations / num_threads;
                 let remainder = num_simulations % num_threads;
 
-                (0..num_threads)
+                worker_seeds
                     .into_par_iter()
-                    .map(|i| {
-                        let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, Arc::clone(&seed_pool));
+                    .enumerate()
+                    .map(|(i, seed)| {
+                        let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, seed);
                         let sims = sims_per_thread + if i < remainder { 1 } else { 0 };
                         for _ in 0..sims {
                             worker.run_simulation(state.clone());
@@ -365,10 +349,10 @@ impl MonteCarloTreeSearch {
             SearchLimit::Time(duration) => {
                 let total_sims = Arc::clone(&total_sims);
 
-                (0..num_threads)
+                worker_seeds
                     .into_par_iter()
-                    .map(|_| {
-                        let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, Arc::clone(&seed_pool));
+                    .map(|seed| {
+                        let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, seed);
                         let mut local_count = 0u64;
                         while start.elapsed() < duration {
                             worker.run_simulation(state.clone());
@@ -651,6 +635,107 @@ mod tests {
             "UCB1 should explore multiple moves, found {}",
             moves_explored
         );
+    }
+
+    #[test]
+    fn test_wilson_score_bounds() {
+        // Test Wilson score upper bound calculation
+        let mut stats = NodeStats::default();
+        
+        // No visits should return 1.0 (assume could be winning)
+        assert_eq!(stats.wilson_upper_bound(1.96), 1.0);
+        
+        // 0% win rate with many visits should have low upper bound
+        stats.visits = 100;
+        stats.total_reward = 0.0;
+        let upper = stats.wilson_upper_bound(1.96);
+        assert!(upper < 0.05, "0% win rate upper bound should be low: {}", upper);
+        
+        // 100% win rate should have upper bound near 1.0
+        stats.total_reward = 100.0;
+        let upper = stats.wilson_upper_bound(1.96);
+        assert!(upper > 0.95, "100% win rate upper bound should be near 1.0: {}", upper);
+        
+        // 50% win rate should have upper bound between 0.5 and 0.7
+        stats.total_reward = 50.0;
+        let upper = stats.wilson_upper_bound(1.96);
+        assert!(upper > 0.5 && upper < 0.7, "50% win rate upper bound should be ~0.6: {}", upper);
+    }
+
+    #[test]
+    fn test_hopeless_detection() {
+        let mut stats = NodeStats::default();
+        stats.visits = 100;
+        stats.total_reward = 0.0; // 0% win rate
+        
+        // Wilson upper bound for 0/100 is ~0.036, so use 5% threshold
+        assert!(stats.is_hopeless(0.05, 1.96, 10));
+        
+        // Should NOT be hopeless if min_visits not met
+        assert!(!stats.is_hopeless(0.05, 1.96, 200));
+        
+        // Should NOT be hopeless with 0 threshold (disabled)
+        assert!(!stats.is_hopeless(0.0, 1.96, 10));
+        
+        // 50% win rate should never be hopeless with 5% threshold
+        stats.total_reward = 50.0;
+        assert!(!stats.is_hopeless(0.05, 1.96, 10));
+        
+        // With many more visits, 0% should be hopeless even with 1% threshold
+        stats.visits = 1000;
+        stats.total_reward = 0.0;
+        assert!(stats.is_hopeless(0.01, 1.96, 10));
+    }
+
+    #[test]
+    fn test_hopeless_config_z_scores() {
+        // Test that confidence levels map to reasonable z-scores
+        let config_90 = HopelessConfig::new(0.01, 0.90, 10);
+        assert!(config_90.z_score > 1.2 && config_90.z_score < 1.8, "90% should be ~1.645: {}", config_90.z_score);
+        
+        let config_95 = HopelessConfig::new(0.01, 0.95, 10);
+        assert!(config_95.z_score > 1.8 && config_95.z_score < 2.1, "95% should be ~1.96: {}", config_95.z_score);
+        
+        let config_99 = HopelessConfig::new(0.01, 0.99, 10);
+        assert!(config_99.z_score > 2.3 && config_99.z_score < 2.7, "99% should be ~2.576: {}", config_99.z_score);
+    }
+
+    #[test]
+    fn test_hopeless_config_disabled() {
+        let disabled = HopelessConfig::disabled();
+        assert_eq!(disabled.threshold, 0.0);
+        assert_eq!(disabled.min_visits, u32::MAX);
+        
+        // Even with terrible stats, should never be considered hopeless
+        let mut stats = NodeStats::default();
+        stats.visits = 1000;
+        stats.total_reward = 0.0;
+        assert!(!stats.is_hopeless(disabled.threshold, disabled.z_score, disabled.min_visits));
+    }
+
+    #[test]
+    fn test_mcts_with_hopeless_pruning() {
+        use Rank::*;
+        use Suit::*;
+
+        let hand = cs(&[
+            (Spades, Two),
+            (Hearts, Three),
+            (Clubs, Four),
+            (Diamonds, Five),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        let state = BalatroState::new(500, 0, 3, 4, hand, deck);
+
+        // Run with hopeless pruning enabled
+        let hopeless_config = HopelessConfig::new(0.01, 0.95, 5);
+        let mut mcts = MonteCarloTreeSearch::with_options(1.41, hopeless_config);
+        let _ = mcts.best_move(&state, 1000);
+
+        let stats = mcts.last_search_stats();
+        // With pruning, we should have skipped some branches
+        // (can't guarantee pruning happens, but stats should be collected)
+        assert!(stats.total_simulations >= 1000);
     }
 
 }

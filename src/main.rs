@@ -36,11 +36,8 @@ struct Args {
     #[arg(long, conflicts_with = "num_simulations", help = "Max thinking time in seconds per move")]
     max_thinking_time: Option<f64>,
 
-    #[arg(long, default_value_t = 1.41, help = "MCTS exploration constant")]
+    #[arg(long, default_value_t = 1.41, help = "MCTS exploration constant (must be > 0)")]
     exploration_constant: f64,
-
-    #[arg(long, default_value_t = 1000, help = "Size of seed pool for MCTS rollouts (reduces variance)")]
-    seed_pool_size: usize,
 
     #[arg(long, help = "Random seed for reproducibility")]
     seed: Option<u64>,
@@ -69,6 +66,32 @@ fn main() {
         std::process::exit(1);
     }
 
+    // Input validation
+    if args.target_score == 0 {
+        eprintln!("Error: --target-score must be > 0");
+        std::process::exit(1);
+    }
+    if args.initial_hand_size == 0 || args.initial_hand_size > 52 {
+        eprintln!("Error: --initial-hand-size must be between 1 and 52");
+        std::process::exit(1);
+    }
+    if args.initial_hands == 0 {
+        eprintln!("Error: --initial-hands must be > 0");
+        std::process::exit(1);
+    }
+    if args.exploration_constant <= 0.0 {
+        eprintln!("Error: --exploration-constant must be > 0");
+        std::process::exit(1);
+    }
+    if args.hopeless_threshold < 0.0 || args.hopeless_threshold > 1.0 {
+        eprintln!("Error: --hopeless-threshold must be between 0 and 1");
+        std::process::exit(1);
+    }
+    if args.hopeless_confidence < 0.5 || args.hopeless_confidence >= 1.0 {
+        eprintln!("Error: --hopeless-confidence must be between 0.5 and 1.0 (exclusive)");
+        std::process::exit(1);
+    }
+
     // Configure thread pool if specified
     if let Some(num_threads) = args.num_threads {
         rayon::ThreadPoolBuilder::new()
@@ -86,7 +109,6 @@ fn main() {
     println!("  Initial hands: {}", args.initial_hands);
     println!("  Initial discards: {}", args.initial_discards);
     println!("  Exploration constant: {}", args.exploration_constant);
-    println!("  Seed pool size: {}", args.seed_pool_size);
     if let Some(sims) = args.num_simulations {
         println!("  MCTS simulations: {}", sims);
     }
@@ -139,7 +161,6 @@ fn main() {
         );
         let mut mcts = mcts::MonteCarloTreeSearch::with_options(
             args.exploration_constant,
-            args.seed_pool_size,
             hopeless_config,
         );
         mcts.set_verbose(args.verbose);

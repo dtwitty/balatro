@@ -206,9 +206,14 @@ impl Iterator for CombinationIterator {
 
         // Gosper's hack for next combination
         let smallest = self.combination & self.combination.wrapping_neg();
+        if smallest == 0 {
+            // Edge case: combination is 0, we're done
+            self.done = true;
+            return Some(result);
+        }
         let ripple = self.combination.wrapping_add(smallest);
         let ones = self.combination ^ ripple;
-        let ones = (ones >> 2).wrapping_div(smallest);
+        let ones = (ones >> 2) / smallest;
         let next = ripple | ones;
 
         if next >= (1u64 << self.n) {
@@ -584,6 +589,83 @@ mod tests {
         let bits = 0b111u64;
         assert_eq!(select(bits, 3), None);
         assert_eq!(select(bits, 100), None);
+    }
+
+    #[test]
+    fn select_full_u64() {
+        // Test with all 52 card bits set
+        let deck = CardSet::new_deck();
+        // Select first, middle, and last card
+        assert_eq!(select(deck.0, 0), Some(0));
+        assert_eq!(select(deck.0, 25), Some(25));
+        assert_eq!(select(deck.0, 51), Some(51));
+        assert_eq!(select(deck.0, 52), None);
+    }
+
+    #[test]
+    fn combinations_k_equals_n() {
+        // When k == n, should yield exactly one combination (the full set)
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three));
+        let combos: Vec<CardSet> = set.combinations::<2>().collect();
+        assert_eq!(combos.len(), 1);
+        assert_eq!(combos[0], set);
+    }
+
+    #[test]
+    fn combinations_k_greater_than_n() {
+        // When k > n, should yield no combinations
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two));
+        let combos: Vec<CardSet> = set.combinations::<3>().collect();
+        assert_eq!(combos.len(), 0);
+    }
+
+    #[test]
+    fn combinations_k_zero() {
+        // When k == 0, should yield no combinations
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three));
+        let combos: Vec<CardSet> = set.combinations::<0>().collect();
+        assert_eq!(combos.len(), 0);
+    }
+
+    #[test]
+    fn combinations_empty_set() {
+        let set = CardSet::empty();
+        let combos: Vec<CardSet> = set.combinations::<1>().collect();
+        assert_eq!(combos.len(), 0);
+    }
+
+    #[test]
+    fn hands_five_card_count() {
+        // 5 cards should have C(5,1) + C(5,2) + C(5,3) + C(5,4) + C(5,5) = 5+10+10+5+1 = 31 hands
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four))
+            .insert(Card::new(Clubs, Five))
+            .insert(Card::new(Spades, Six));
+        let all_hands: Vec<CardSet> = set.hands().collect();
+        assert_eq!(all_hands.len(), 31);
+    }
+
+    #[test]
+    fn hands_eight_card_count() {
+        // 8 cards: C(8,1)+C(8,2)+C(8,3)+C(8,4)+C(8,5) = 8+28+56+70+56 = 218
+        let set = CardSet::empty()
+            .insert(Card::new(Spades, Two))
+            .insert(Card::new(Hearts, Three))
+            .insert(Card::new(Diamonds, Four))
+            .insert(Card::new(Clubs, Five))
+            .insert(Card::new(Spades, Six))
+            .insert(Card::new(Hearts, Seven))
+            .insert(Card::new(Diamonds, Eight))
+            .insert(Card::new(Clubs, Nine));
+        let all_hands: Vec<CardSet> = set.hands().collect();
+        assert_eq!(all_hands.len(), 218);
     }
 
 }

@@ -7,6 +7,7 @@ use strum::VariantArray;
 pub struct CardSet(pub u64);
 
 impl CardSet {
+    #[inline(always)]
     pub fn empty() -> Self {
         CardSet(0)
     }
@@ -22,28 +23,33 @@ impl CardSet {
         set
     }
 
+    #[inline(always)]
     pub fn insert(self, card: Card) -> Self {
         let index = card_to_index(card);
         let x = self.0 | 1 << index;
         CardSet(x)
     }
 
+    #[inline(always)]
     pub fn insert_all(self, other: CardSet) -> Self {
         let x = self.0 | other.0;
         CardSet(x)
     }
 
+    #[inline(always)]
     pub fn remove(self, card: Card) -> Self {
         let index = card_to_index(card);
         let x = self.0 & !(1 << index);
         CardSet(x)
     }
 
+    #[inline(always)]
     pub fn remove_all(self, other: CardSet) -> Self {
         let x = self.0 & !other.0;
         CardSet(x)
     }
 
+    #[inline(always)]
     pub fn len(self) -> usize {
         self.0.count_ones() as usize
     }
@@ -61,6 +67,7 @@ impl CardSet {
     }
 
     /// Draw a single card from the set.
+    #[inline]
     pub fn draw(self, rng: &mut impl Rng) -> Option<(Card, Self)> {
         let num_cards = self.0.count_ones() as u64;
         if num_cards == 0 {
@@ -77,19 +84,28 @@ impl CardSet {
     /// Draw multiple cards from the set.
     /// Returns None if there are not enough cards.
     /// Returns a tuple of (drawn cards, remaining cards).
+    #[inline]
     pub fn draw_multiple(self, n: usize, rng: &mut impl Rng) -> Option<(Self, Self)> {
-        if self.len() < n {
+        let num_cards = self.0.count_ones() as usize;
+        if num_cards < n {
             return None;
         }
 
-        let mut remaining = self;
-        let mut drawn = CardSet::empty();
+        // Optimized: select n random bit positions directly
+        let mut remaining = self.0;
+        let mut drawn = 0u64;
+        let mut cards_left = num_cards as u64;
+        
         for _ in 0..n {
-            let (card, new_remaining) = remaining.draw(rng)?;
-            drawn = drawn.insert(card);
-            remaining = new_remaining;
+            let idx = rng.random_range(0..cards_left);
+            let bit_pos = select(remaining, idx).unwrap();
+            let bit = 1u64 << bit_pos;
+            drawn |= bit;
+            remaining &= !bit;
+            cards_left -= 1;
         }
-        Some((drawn, remaining))
+        
+        Some((CardSet(drawn), CardSet(remaining)))
     }
 
     pub fn combinations<const N: usize>(self) -> CombinationIterator {
@@ -169,23 +185,23 @@ impl CombinationIterator {
 
     /// Convert combination bits to actual card positions
     /// Uses the mask to map selection indices to card bits
-    #[inline]
+    #[inline(always)]
     fn to_cardset(&self) -> CardSet {
         let mut result = 0u64;
         let mut comb = self.combination;
         let mut remaining_mask = self.mask;
         
         while comb != 0 {
-            // Find next set bit position in mask
-            let bit_pos = remaining_mask.trailing_zeros();
+            // Extract the lowest set bit from remaining_mask
+            let lowest_bit = remaining_mask & remaining_mask.wrapping_neg();
             
             // If this index is selected in combination, add to result
-            if comb & 1 != 0 {
-                result |= 1u64 << bit_pos;
-            }
+            // Use branchless selection: mask with -(comb & 1) which is all 1s or all 0s
+            let select_mask = (comb & 1).wrapping_neg();
+            result |= lowest_bit & select_mask;
             
-            // Move to next card in mask
-            remaining_mask &= remaining_mask - 1;
+            // Move to next card in mask and combination
+            remaining_mask ^= lowest_bit;
             comb >>= 1;
         }
         
@@ -226,18 +242,21 @@ impl Iterator for CombinationIterator {
     }
 }
 
+#[inline(always)]
 fn index_to_card(index: u32) -> Card {
     let suit = Suit::VARIANTS[index as usize % 4];
     let rank = Rank::VARIANTS[index as usize / 4];
     Card::new(suit, rank)
 }
 
+#[inline(always)]
 fn card_to_index(card: Card) -> u32 {
     let suit_index = card.suit() as u32;
     let rank_index = card.rank() as u32;
     rank_index * 4 + suit_index
 }
 
+#[inline(always)]
 pub fn select(x: u64, n: u64) -> Option<u32> {
     if n >= x.count_ones() as u64 {
         return None;

@@ -73,31 +73,24 @@ fn binomial(n: usize, k: usize) -> usize {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn mask_to_index(mask: u64, hand_size: usize) -> usize {
-    let mut cards = [0usize; 5];
-    let mut count = 0;
+    // Optimized: compute index directly without intermediate array
+    let mut index = 0usize;
     let mut bits = mask;
+    let mut i = 1usize;
     
-    while bits != 0 && count < hand_size {
+    while bits != 0 && i <= hand_size {
         let card_idx = bits.trailing_zeros() as usize;
-        cards[count] = card_idx;
+        index += BINOMIAL_LUT[card_idx][i];
         bits &= bits - 1;
-        count += 1;
+        i += 1;
     }
     
-    if count != hand_size {
-        return 0;
-    }
-    
-    let mut index = 0;
-    for i in 0..hand_size {
-        index += binomial(cards[i], i + 1);
-    }
     index
 }
 
-#[inline]
+#[inline(always)]
 pub fn lookup_hand_type(cards: CardSet) -> HandType {
     let len = cards.len();
     if len == 0 || len > 5 {
@@ -116,7 +109,7 @@ pub fn lookup_hand_type(cards: CardSet) -> HandType {
     HandType::from_u8(hand_type_val)
 }
 
-#[inline]
+#[inline(always)]
 pub fn lookup_scoring_cards(cards: CardSet, _hand_type: HandType) -> Option<CardSet> {
     let len = cards.len();
     if len == 0 || len > 5 {
@@ -140,7 +133,7 @@ pub fn lookup_scoring_cards(cards: CardSet, _hand_type: HandType) -> Option<Card
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn lookup_score(cards: CardSet) -> u16 {
     let len = cards.len();
     if len == 0 || len > 5 {

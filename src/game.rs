@@ -10,7 +10,7 @@ pub enum Outcome {
     Undecided,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct BalatroState {
     pub target_score: u16,
     pub score: u16,

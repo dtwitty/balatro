@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use wyrand::WyRand;
 
 /// The statistics we keep per node
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 struct NodeStats {
     visits: u32,
     total_reward: f64,
@@ -160,7 +160,8 @@ struct Worker {
 impl Worker {
     fn new(exploration_constant: f64, hopeless_config: HopelessConfig, seed: u64) -> Self {
         Self {
-            tree: FxHashMap::default(),
+            // Pre-allocate for typical tree sizes to reduce rehashing
+            tree: FxHashMap::with_capacity_and_hasher(4096, Default::default()),
             exploration_constant,
             hopeless_config,
             rng: WyRand::new(seed),
@@ -184,13 +185,16 @@ impl Worker {
             Outcome::Undecided => {}
         }
 
-        let was_present = self.tree.contains_key(&state);
-        if was_present {
-            self.tree_hits += 1;
-        }
-
+        // Use entry API to avoid double lookup (contains_key + entry)
         let selected_move = {
-            let node = self.tree.entry(state.clone()).or_insert_with(TreeNode::new);
+            use std::collections::hash_map::Entry;
+            let entry = self.tree.entry(state);
+            let is_new_node = matches!(&entry, Entry::Vacant(_));
+            if !is_new_node {
+                self.tree_hits += 1;
+            }
+            
+            let node = entry.or_insert_with(TreeNode::new);
             node.visits += 1;
 
             let total_visits = node.visits as f64;

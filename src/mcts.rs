@@ -207,6 +207,7 @@ impl Worker {
             // Collect moves with their UCB scores, filtering hopeless ones
             let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
             let mut best_non_hopeless: Option<(BalatroMove, OrderedFloat<f64>)> = None;
+            let mut hopeless_count = 0u64;
             
             for m in state.legal_moves() {
                 let stats = node.children.get(&m);
@@ -231,19 +232,20 @@ impl Worker {
                     s.is_hopeless(hopeless_cfg.threshold, hopeless_cfg.z_score, hopeless_cfg.min_visits)
                 });
                 
-                if !is_hopeless {
-                    if best_non_hopeless.map_or(true, |(_, best_score)| score > best_score) {
-                        best_non_hopeless = Some((m, score));
-                    }
+                if is_hopeless {
+                    hopeless_count += 1;
+                } else if best_non_hopeless.map_or(true, |(_, best_score)| score > best_score) {
+                    best_non_hopeless = Some((m, score));
                 }
             }
             
-            // Prefer non-hopeless move, but fall back to best overall if all are hopeless
-            best_non_hopeless.or(best_move)
+            (hopeless_count, best_non_hopeless.or(best_move)
                 .map(|(m, _)| m)
-                .expect("legal_moves should not be empty for undecided state")
+                .expect("legal_moves should not be empty for undecided state"))
         };
+        let (hopeless_count, selected_move) = selected_move;
 
+        self.pruned_moves += hopeless_count;
         let next_state = state.apply_move(selected_move, rng);
         let reward = self.simulate(next_state, rng);
 
@@ -405,6 +407,10 @@ impl MonteCarloTreeSearch {
             eprintln!(
                 "[MCTS] Tree stats: {} total nodes across {} workers, {} transposition hits",
                 total_tree_nodes, num_threads, total_tree_hits
+            );
+            eprintln!(
+                "[MCTS] Pruning stats: {} hopeless branches skipped",
+                total_pruned
             );
         }
 

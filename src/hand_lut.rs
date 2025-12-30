@@ -39,21 +39,38 @@ impl HandType {
 
 const NUM_CARDS: usize = 52;
 
-const fn binomial(n: usize, k: usize) -> usize {
-    if k > n {
-        return 0;
+/// Precomputed binomial coefficients C(n, k) for n < 52, k <= 5
+/// Only 2.5KB but eliminates loop in hot path
+static BINOMIAL_LUT: [[usize; 6]; NUM_CARDS] = {
+    let mut table = [[0usize; 6]; NUM_CARDS];
+    let mut n = 0;
+    while n < NUM_CARDS {
+        table[n][0] = 1;
+        let mut k = 1;
+        while k <= 5 && k <= n {
+            table[n][k] = table[n - 1][k - 1] + table[n - 1][k];
+            k += 1;
+        }
+        n += 1;
     }
-    if k == 0 || k == n {
-        return 1;
+    table
+};
+
+#[inline]
+fn binomial(n: usize, k: usize) -> usize {
+    if k > 5 || n >= NUM_CARDS {
+        // Fallback for out-of-range (shouldn't happen in practice)
+        if k > n { return 0; }
+        if k == 0 || k == n { return 1; }
+        let k = if k > n - k { n - k } else { k };
+        let mut result = 1usize;
+        for i in 0..k {
+            result = result * (n - i) / (i + 1);
+        }
+        result
+    } else {
+        BINOMIAL_LUT[n][k]
     }
-    let k = if k > n - k { n - k } else { k };
-    let mut result = 1usize;
-    let mut i = 0;
-    while i < k {
-        result = result * (n - i) / (i + 1);
-        i += 1;
-    }
-    result
 }
 
 #[inline]

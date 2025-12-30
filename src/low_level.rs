@@ -133,63 +133,62 @@ impl CardSet {
     }
 }
 
-const NUM_CARDS: usize = 52;
-
-#[derive(Debug, Clone)]
+/// Compact combination iterator - only 24 bytes instead of 220 bytes
+/// Stores the original mask and computes positions on-the-fly
+#[derive(Debug, Clone, Copy)]
 pub struct CombinationIterator {
-    positions: [u32; NUM_CARDS],
-    n: usize,
-    k: usize,
-    combination: u64,
+    mask: u64,        // Original card positions
+    combination: u64, // Current selection (indices into popcount)
+    n: u8,            // Number of cards in mask
+    k: u8,            // Combination size
     done: bool,
 }
 
 impl CombinationIterator {
     fn new(mask: u64, k: usize) -> Self {
-        let n = mask.count_ones() as usize;
+        let n = mask.count_ones() as u8;
         
-        if k == 0 || k > n {
+        if k == 0 || k as u8 > n {
             return Self {
-                positions: [0; NUM_CARDS],
-                n,
-                k,
+                mask,
                 combination: 0,
+                n,
+                k: k as u8,
                 done: true,
             };
         }
 
-        let mut positions = [0u32; NUM_CARDS];
-        let mut idx = 0;
-        let mut bits = mask;
-        while bits != 0 {
-            let bit_pos = bits.trailing_zeros();
-            positions[idx] = bit_pos;
-            bits &= bits - 1;
-            idx += 1;
-        }
-
-        let combination = (1u64 << k) - 1;
-
         Self {
-            positions,
+            mask,
+            combination: (1u64 << k) - 1,
             n,
-            k,
-            combination,
+            k: k as u8,
             done: false,
         }
     }
 
+    /// Convert combination bits to actual card positions
+    /// Uses the mask to map selection indices to card bits
+    #[inline]
     fn to_cardset(&self) -> CardSet {
         let mut result = 0u64;
         let mut comb = self.combination;
-        let mut idx = 0;
+        let mut remaining_mask = self.mask;
+        
         while comb != 0 {
+            // Find next set bit position in mask
+            let bit_pos = remaining_mask.trailing_zeros();
+            
+            // If this index is selected in combination, add to result
             if comb & 1 != 0 {
-                result |= 1u64 << self.positions[idx];
+                result |= 1u64 << bit_pos;
             }
+            
+            // Move to next card in mask
+            remaining_mask &= remaining_mask - 1;
             comb >>= 1;
-            idx += 1;
         }
+        
         CardSet(result)
     }
 }
@@ -197,6 +196,7 @@ impl CombinationIterator {
 impl Iterator for CombinationIterator {
     type Item = CardSet;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
             return None;
@@ -204,6 +204,7 @@ impl Iterator for CombinationIterator {
 
         let result = self.to_cardset();
 
+        // Gosper's hack for next combination
         let smallest = self.combination & self.combination.wrapping_neg();
         let ripple = self.combination.wrapping_add(smallest);
         let ones = self.combination ^ ripple;

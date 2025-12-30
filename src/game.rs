@@ -46,6 +46,13 @@ pub enum BalatroMove {
     Discard(CardSet),
 }
 
+/// Result of single-pass hand analysis
+#[derive(Clone, Copy)]
+struct PlayAnalysis {
+    dominated_play: Option<CardSet>,
+    has_non_high_card: bool,
+}
+
 impl BalatroState {
     pub fn outcome(&self) -> Outcome {
         if self.score >= self.target_score {
@@ -58,14 +65,13 @@ impl BalatroState {
     }
 
     pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
-        let dominated_play = self.dominated_play();
         let dominated_discard = self.dominated_discard();
-        let has_non_high_card = self.has_non_high_card_play();
+        let analysis = self.analyze_plays();
         let hands = self.hand.hands();
         let discards_left = self.discards_left;
         hands.flat_map(move |hand| {
-            let dominated_play = dominated_play;
-            let dominated_discard = dominated_discard;
+            let dominated_play = analysis.dominated_play;
+            let has_non_high_card = analysis.has_non_high_card;
             [
                 // Heuristic: if straight+ exists, only play that (dominated_play is Some)
                 // Heuristic: never play high card if better options exist
@@ -96,30 +102,39 @@ impl BalatroState {
         })
     }
 
-    /// Returns true if there's at least one non-high-card play available.
-    fn has_non_high_card_play(&self) -> bool {
-        self.hand.hands().any(|hand| {
-            hand_lut::lookup_hand_type(hand) != HandType::HighCard
-        })
-    }
-
-    /// Returns Some(hand) if there's a "straight or better" play that dominates.
-    /// When this returns Some, only that hand should be considered for playing.
-    fn dominated_play(&self) -> Option<CardSet> {
-        let mut best_hand: Option<(CardSet, u16)> = None;
+    /// Analyzes all possible plays in a single pass to find:
+    /// - dominated_play: best straight-or-better hand (if any)
+    /// - has_non_high_card: whether any non-high-card play exists
+    fn analyze_plays(&self) -> PlayAnalysis {
+        let mut best_straight_plus: Option<(CardSet, u16, HandType)> = None;
+        let mut has_non_high_card = false;
         
         for hand in self.hand.hands() {
             let hand_type = hand_lut::lookup_hand_type(hand);
-            // Straight or better (Straight=4, Flush=5, FullHouse=6, FourOfAKind=7, StraightFlush=8)
+            
+            // Track if any non-high-card exists
+            if hand_type != HandType::HighCard {
+                has_non_high_card = true;
+            }
+            
+            // Track best straight-or-better
             if hand_type >= HandType::Straight {
                 let score = score_hand(hand);
-                if best_hand.map_or(true, |(_, best_score)| score > best_score) {
-                    best_hand = Some((hand, score));
+                if best_straight_plus.map_or(true, |(_, best_score, _)| score > best_score) {
+                    best_straight_plus = Some((hand, score, hand_type));
+                    
+                    // Early exit: straight flush can't be beaten, stop searching
+                    if hand_type == HandType::StraightFlush {
+                        break;
+                    }
                 }
             }
         }
         
-        best_hand.map(|(hand, _)| hand)
+        PlayAnalysis {
+            dominated_play: best_straight_plus.map(|(hand, _, _)| hand),
+            has_non_high_card,
+        }
     }
 
     /// Returns Some(hand) if there's a dominated discard.
@@ -134,8 +149,15 @@ impl BalatroState {
             Play(hand) => {
                 let score = self.score.saturating_add(score_hand(hand));
                 let hands_left = self.hands_left - 1;
-                let (new_cards, new_deck) = self.deck.draw_multiple(hand.len(), rng).unwrap();
-                let new_hand = self.hand.remove_all(hand).insert_all(new_cards);
+                let remaining_hand = self.hand.remove_all(hand);
+                // Draw as many cards as possible from deck (may be fewer than played)
+                let cards_to_draw = hand.len().min(self.deck.len());
+                let (new_cards, new_deck) = if cards_to_draw > 0 {
+                    self.deck.draw_multiple(cards_to_draw, rng).unwrap()
+                } else {
+                    (CardSet::empty(), self.deck)
+                };
+                let new_hand = remaining_hand.insert_all(new_cards);
                 BalatroState::new(
                     self.target_score,
                     score,
@@ -148,8 +170,15 @@ impl BalatroState {
 
             Discard(hand) => {
                 let discards_left = self.discards_left - 1;
-                let (new_cards, new_deck) = self.deck.draw_multiple(hand.len(), rng).unwrap();
-                let new_hand = self.hand.remove_all(hand).insert_all(new_cards);
+                let remaining_hand = self.hand.remove_all(hand);
+                // Draw as many cards as possible from deck (may be fewer than discarded)
+                let cards_to_draw = hand.len().min(self.deck.len());
+                let (new_cards, new_deck) = if cards_to_draw > 0 {
+                    self.deck.draw_multiple(cards_to_draw, rng).unwrap()
+                } else {
+                    (CardSet::empty(), self.deck)
+                };
+                let new_hand = remaining_hand.insert_all(new_cards);
                 BalatroState::new(
                     self.target_score,
                     self.score,
@@ -188,7 +217,8 @@ impl BalatroState {
         }
 
         // Heuristic: if straight or better exists, just play the best one
-        if let Some(hand) = self.dominated_play() {
+        let analysis = self.analyze_plays();
+        if let Some(hand) = analysis.dominated_play {
             return Some(BalatroMove::Play(hand));
         }
 
@@ -585,5 +615,123 @@ mod tests {
         // Cards: A(11) + 2 + 3 + 4 + 5 = 25
         // Total: (100 + 25) * 8 = 1000
         assert_eq!(score, 1000);
+    }
+
+    #[test]
+    fn test_apply_move_with_empty_deck() {
+        use rand::SeedableRng;
+        let mut rng = wyrand::WyRand::seed_from_u64(42);
+        
+        let hand = cs(&[(Spades, Ace), (Hearts, King)]);
+        let deck = CardSet::empty(); // Empty deck
+        
+        let state = BalatroState::new(100, 0, 3, 4, hand, deck);
+        
+        // Playing a card should work even with empty deck
+        let play_move = BalatroMove::Play(cs(&[(Spades, Ace)]));
+        let new_state = state.apply_move(play_move, &mut rng);
+        
+        // Hand should have one fewer card (no replacement drawn)
+        assert_eq!(new_state.hand.len(), 1);
+        assert_eq!(new_state.deck.len(), 0);
+        assert!(new_state.score > 0);
+    }
+
+    #[test]
+    fn test_apply_move_discard_with_empty_deck() {
+        use rand::SeedableRng;
+        let mut rng = wyrand::WyRand::seed_from_u64(42);
+        
+        let hand = cs(&[(Spades, Ace), (Hearts, King), (Clubs, Queen)]);
+        let deck = CardSet::empty();
+        
+        let state = BalatroState::new(100, 0, 3, 4, hand, deck);
+        
+        // Discarding should work even with empty deck
+        let discard_move = BalatroMove::Discard(cs(&[(Spades, Ace), (Hearts, King)]));
+        let new_state = state.apply_move(discard_move, &mut rng);
+        
+        // Hand should have fewer cards (no replacement drawn)
+        assert_eq!(new_state.hand.len(), 1);
+        assert_eq!(new_state.discards_left, 2);
+    }
+
+    #[test]
+    fn test_apply_move_partial_draw() {
+        use rand::SeedableRng;
+        let mut rng = wyrand::WyRand::seed_from_u64(42);
+        
+        let hand = cs(&[(Spades, Ace), (Hearts, King), (Clubs, Queen)]);
+        // Deck has only 1 card, but we'll discard 2
+        let deck = cs(&[(Diamonds, Two)]);
+        
+        let state = BalatroState::new(100, 0, 3, 4, hand, deck);
+        
+        let discard_move = BalatroMove::Discard(cs(&[(Spades, Ace), (Hearts, King)]));
+        let new_state = state.apply_move(discard_move, &mut rng);
+        
+        // Hand should have 2 cards: Queen + the one drawn
+        assert_eq!(new_state.hand.len(), 2);
+        assert_eq!(new_state.deck.len(), 0);
+    }
+
+    #[test]
+    fn test_outcome_exact_target_score() {
+        let hand = cs(&[(Spades, Ace)]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        
+        // Score exactly equals target
+        let state = BalatroState::new(100, 100, 3, 4, hand, deck);
+        assert!(matches!(state.outcome(), Outcome::Win));
+    }
+
+    #[test]
+    fn test_outcome_one_below_target() {
+        let hand = cs(&[(Spades, Ace)]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        
+        // Score is one below target
+        let state = BalatroState::new(100, 99, 3, 4, hand, deck);
+        assert!(matches!(state.outcome(), Outcome::Undecided));
+    }
+
+    #[test]
+    fn test_outcome_no_hands_with_discards() {
+        let hand = cs(&[(Spades, Ace)]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        
+        // No hands left but discards remaining - should be loss
+        let state = BalatroState::new(100, 50, 3, 0, hand, deck);
+        assert!(matches!(state.outcome(), Outcome::Loss));
+    }
+
+    #[test]
+    fn test_try_enumerate_finds_exact_winning_hand() {
+        let hand = cs(&[(Spades, Ace), (Hearts, Ace)]); // Pair of aces = 64 points
+        let deck = CardSet::new_deck().remove_all(hand);
+        
+        // Need exactly 64 points to win
+        let state = BalatroState::new(64, 0, 3, 4, hand, deck);
+        
+        let best_move = state.try_enumerate_best_move();
+        assert!(best_move.is_some());
+        if let Some(BalatroMove::Play(played)) = best_move {
+            assert!(played.iter().filter(|c| c.rank() == Ace).count() >= 1);
+        }
+    }
+
+    #[test]
+    fn test_legal_moves_no_single_card_discard() {
+        let hand = cs(&[(Spades, Ace), (Hearts, King)]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        
+        let state = BalatroState::new(1000, 0, 3, 4, hand, deck);
+        
+        // Check that no single-card discards are in legal moves
+        for mv in state.legal_moves() {
+            if let BalatroMove::Discard(cards) = mv {
+                assert!(cards.len() > 1, "Single-card discard should not be allowed");
+            }
+        }
     }
 }

@@ -30,10 +30,10 @@ struct Args {
     #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
 
-    #[arg(long, help = "Number of MCTS simulations per move (conflicts with max-thinking-time)")]
+    #[arg(long, conflicts_with = "max_thinking_time", help = "Number of MCTS simulations per move")]
     num_simulations: Option<usize>,
 
-    #[arg(long, help = "Max thinking time in seconds per move (conflicts with num-simulations)")]
+    #[arg(long, conflicts_with = "num_simulations", help = "Max thinking time in seconds per move")]
     max_thinking_time: Option<f64>,
 
     #[arg(long, default_value_t = 1.41, help = "MCTS exploration constant")]
@@ -47,6 +47,18 @@ struct Args {
 
     #[arg(long, default_value_t = false, help = "Enable verbose MCTS logging")]
     verbose: bool,
+
+    #[arg(long, default_value_t = 0.01, help = "Hopeless pruning threshold (0 to disable)")]
+    hopeless_threshold: f64,
+
+    #[arg(long, default_value_t = 0.95, help = "Confidence level for hopeless pruning (0.90, 0.95, 0.99)")]
+    hopeless_confidence: f64,
+
+    #[arg(long, default_value_t = 10, help = "Minimum visits before considering a branch hopeless")]
+    hopeless_min_visits: u32,
+
+    #[arg(long, help = "Number of threads to use (default: all available)")]
+    num_threads: Option<usize>,
 }
 
 fn main() {
@@ -57,9 +69,12 @@ fn main() {
         std::process::exit(1);
     }
 
-    if args.num_simulations.is_some() && args.max_thinking_time.is_some() {
-        eprintln!("Error: Cannot specify both --num-simulations and --max-thinking-time");
-        std::process::exit(1);
+    // Configure thread pool if specified
+    if let Some(num_threads) = args.num_threads {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build_global()
+            .expect("Failed to configure thread pool");
     }
 
     let seed = args.seed.unwrap_or_else(|| rand::rng().next_u64());
@@ -78,6 +93,12 @@ fn main() {
     if let Some(time) = args.max_thinking_time {
         println!("  Max thinking time: {:.2}s", time);
     }
+    println!("  Hopeless pruning: threshold={}, confidence={}, min_visits={}",
+        args.hopeless_threshold, args.hopeless_confidence, args.hopeless_min_visits);
+    println!("  Threads: {}", args.num_threads.map_or_else(
+        || format!("{} (auto)", rayon::current_num_threads()),
+        |n| n.to_string()
+    ));
     println!("  Random seed: {}\n", seed);
 
     let deck = CardSet::new_deck();
@@ -111,7 +132,16 @@ fn main() {
         }
 
         println!("Current hand: {}", state.hand.iter().join(", "));
-        let mut mcts = mcts::MonteCarloTreeSearch::with_seed_pool_size(args.exploration_constant, args.seed_pool_size);
+        let hopeless_config = mcts::HopelessConfig::new(
+            args.hopeless_threshold,
+            args.hopeless_confidence,
+            args.hopeless_min_visits,
+        );
+        let mut mcts = mcts::MonteCarloTreeSearch::with_options(
+            args.exploration_constant,
+            args.seed_pool_size,
+            hopeless_config,
+        );
         mcts.set_verbose(args.verbose);
         let best_move = if let Some(num_sims) = args.num_simulations {
             mcts.best_move(&state, num_sims)

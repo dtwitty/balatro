@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crate::hand_lut;
+use crate::hand_lut::{self, HandType};
 use crate::low_level::CardSet;
 use wyrand::WyRand;
 
@@ -58,12 +58,35 @@ impl BalatroState {
     }
 
     pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
+        let dominated_play = self.dominated_play();
+        let dominated_discard = self.dominated_discard();
+        let has_non_high_card = self.has_non_high_card_play();
         let hands = self.hand.hands();
-        hands.flat_map(|hand| {
+        let discards_left = self.discards_left;
+        hands.flat_map(move |hand| {
+            let dominated_play = dominated_play;
+            let dominated_discard = dominated_discard;
             [
-                Some(BalatroMove::Play(hand)),
-                if self.discards_left > 0 {
-                    Some(BalatroMove::Discard(hand))
+                // Heuristic: if straight+ exists, only play that (dominated_play is Some)
+                // Heuristic: never play high card if better options exist
+                if dominated_play.is_none() || dominated_play == Some(hand) {
+                    let hand_type = hand_lut::lookup_hand_type(hand);
+                    // Allow high card only if there are no better plays available
+                    if hand_type != HandType::HighCard || !has_non_high_card {
+                        Some(BalatroMove::Play(hand))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                },
+                // Heuristic: never discard one card
+                if discards_left > 0 && hand.len() > 1 {
+                    if dominated_discard.is_none() || dominated_discard == Some(hand) {
+                        Some(BalatroMove::Discard(hand))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 },
@@ -71,6 +94,38 @@ impl BalatroState {
             .into_iter()
             .flatten()
         })
+    }
+
+    /// Returns true if there's at least one non-high-card play available.
+    fn has_non_high_card_play(&self) -> bool {
+        self.hand.hands().any(|hand| {
+            hand_lut::lookup_hand_type(hand) != HandType::HighCard
+        })
+    }
+
+    /// Returns Some(hand) if there's a "straight or better" play that dominates.
+    /// When this returns Some, only that hand should be considered for playing.
+    fn dominated_play(&self) -> Option<CardSet> {
+        let mut best_hand: Option<(CardSet, u16)> = None;
+        
+        for hand in self.hand.hands() {
+            let hand_type = hand_lut::lookup_hand_type(hand);
+            // Straight or better (Straight=4, Flush=5, FullHouse=6, FourOfAKind=7, StraightFlush=8)
+            if hand_type >= HandType::Straight {
+                let score = score_hand(hand);
+                if best_hand.map_or(true, |(_, best_score)| score > best_score) {
+                    best_hand = Some((hand, score));
+                }
+            }
+        }
+        
+        best_hand.map(|(hand, _)| hand)
+    }
+
+    /// Returns Some(hand) if there's a dominated discard.
+    /// Currently returns None (no discard domination logic yet).
+    fn dominated_discard(&self) -> Option<CardSet> {
+        None
     }
 
     pub fn apply_move(&self, mv: BalatroMove, rng: &mut WyRand) -> BalatroState {
@@ -118,11 +173,23 @@ impl BalatroState {
     pub fn try_enumerate_best_move(&self) -> Option<BalatroMove> {
         let score_needed = self.target_score.saturating_sub(self.score);
 
-        // If any hand wins immediately, play it
+        // If any hand wins immediately, play it (prefer lowest score to save cards)
+        let mut winning_hand: Option<(CardSet, u16)> = None;
         for hand in self.hand.hands() {
-            if score_hand(hand) >= score_needed {
-                return Some(BalatroMove::Play(hand));
+            let score = score_hand(hand);
+            if score >= score_needed {
+                if winning_hand.map_or(true, |(_, best)| score < best) {
+                    winning_hand = Some((hand, score));
+                }
             }
+        }
+        if let Some((hand, _)) = winning_hand {
+            return Some(BalatroMove::Play(hand));
+        }
+
+        // Heuristic: if straight or better exists, just play the best one
+        if let Some(hand) = self.dominated_play() {
+            return Some(BalatroMove::Play(hand));
         }
 
         None

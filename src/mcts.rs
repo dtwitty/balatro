@@ -15,6 +15,36 @@ struct NodeStats {
     total_reward: f64,
 }
 
+impl NodeStats {
+    /// Compute the Wilson score upper bound for the win rate.
+    /// Returns the upper bound of the confidence interval.
+    /// `z` is the z-score for desired confidence (e.g., 1.96 for 95%).
+    fn wilson_upper_bound(&self, z: f64) -> f64 {
+        if self.visits == 0 {
+            return 1.0; // No data, assume could be winning
+        }
+        let n = self.visits as f64;
+        let p = self.total_reward / n;
+        let z2 = z * z;
+        
+        // Wilson score interval upper bound:
+        // (p + z²/(2n) + z * sqrt(p*(1-p)/n + z²/(4n²))) / (1 + z²/n)
+        let denominator = 1.0 + z2 / n;
+        let center = p + z2 / (2.0 * n);
+        let spread = z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt();
+        
+        (center + spread) / denominator
+    }
+    
+    /// Check if this move is "hopeless" - win rate upper bound is below threshold.
+    fn is_hopeless(&self, threshold: f64, z: f64, min_visits: u32) -> bool {
+        if self.visits < min_visits {
+            return false; // Not enough data to conclude hopelessness
+        }
+        self.wilson_upper_bound(z) < threshold
+    }
+}
+
 /// A single node in the MCTS tree
 struct TreeNode {
     visits: u32,
@@ -36,6 +66,7 @@ pub struct SearchStats {
     pub total_simulations: u64,
     pub tree_nodes: usize,
     pub tree_hits: u64,
+    pub pruned_moves: u64,
     pub elapsed: Duration,
 }
 
@@ -49,25 +80,95 @@ impl SearchStats {
     }
 }
 
+/// Configuration for hopeless branch pruning
+#[derive(Clone, Copy)]
+pub struct HopelessConfig {
+    /// Win rate threshold - branches with upper bound below this are pruned
+    pub threshold: f64,
+    /// Z-score for confidence interval (1.96 = 95%, 1.645 = 90%, 2.576 = 99%)
+    pub z_score: f64,
+    /// Minimum visits before considering a branch hopeless
+    pub min_visits: u32,
+}
+
+impl Default for HopelessConfig {
+    fn default() -> Self {
+        Self {
+            threshold: 0.01, // 1% win rate threshold
+            z_score: 1.96,   // 95% confidence
+            min_visits: 10,  // Need at least 10 visits
+        }
+    }
+}
+
+impl HopelessConfig {
+    pub fn new(threshold: f64, confidence: f64, min_visits: u32) -> Self {
+        // Convert confidence level to z-score
+        // Common values: 0.90 -> 1.645, 0.95 -> 1.96, 0.99 -> 2.576
+        let z_score = Self::confidence_to_z(confidence);
+        Self {
+            threshold,
+            z_score,
+            min_visits,
+        }
+    }
+    
+    fn confidence_to_z(confidence: f64) -> f64 {
+        // Approximate inverse normal CDF for common confidence levels
+        // Using rational approximation for the upper tail
+        let p = (1.0 + confidence) / 2.0; // Convert to one-sided
+        if p >= 1.0 {
+            return 4.0; // Cap at ~99.997% confidence
+        }
+        if p <= 0.5 {
+            return 0.0;
+        }
+        
+        // Abramowitz and Stegun approximation
+        let t = (-2.0 * (1.0 - p).ln()).sqrt();
+        let c0 = 2.515517;
+        let c1 = 0.802853;
+        let c2 = 0.010328;
+        let d1 = 1.432788;
+        let d2 = 0.189269;
+        let d3 = 0.001308;
+        
+        t - (c0 + c1 * t + c2 * t * t) / (1.0 + d1 * t + d2 * t * t + d3 * t * t * t)
+    }
+    
+    /// Disabled hopeless pruning
+    pub fn disabled() -> Self {
+        Self {
+            threshold: 0.0,
+            z_score: 0.0,
+            min_visits: u32::MAX,
+        }
+    }
+}
+
 /// Worker that builds its own independent tree
 struct Worker {
     tree: FxHashMap<BalatroState, TreeNode>,
     exploration_constant: f64,
+    hopeless_config: HopelessConfig,
     seed_pool: Arc<Vec<u64>>,
     seed_index: usize,
     simulations: u64,
     tree_hits: u64,
+    pruned_moves: u64,
 }
 
 impl Worker {
-    fn new(exploration_constant: f64, seed_pool: Arc<Vec<u64>>) -> Self {
+    fn new(exploration_constant: f64, hopeless_config: HopelessConfig, seed_pool: Arc<Vec<u64>>) -> Self {
         Self {
             tree: FxHashMap::default(),
             exploration_constant,
+            hopeless_config,
             seed_pool,
             seed_index: 0,
             simulations: 0,
             tree_hits: 0,
+            pruned_moves: 0,
         }
     }
 
@@ -101,28 +202,45 @@ impl Worker {
             let total_visits = node.visits as f64;
             let ln_total = total_visits.ln();
             let c = self.exploration_constant;
+            let hopeless_cfg = self.hopeless_config;
 
-            state
-                .legal_moves()
-                .max_by_key(|m| {
-                    let stats = node.children.get(m);
-                    match stats {
-                        None => {
-                            // Unvisited: use infinity to ensure exploration
-                            OrderedFloat(f64::INFINITY)
-                        }
-                        Some(s) if s.visits == 0 => {
-                            OrderedFloat(f64::INFINITY)
-                        }
-                        Some(s) => {
-                            let visits = s.visits as f64;
-                            let avg_reward = s.total_reward / visits;
-                            // Correct UCB1: avg + C * sqrt(ln(N) / n)
-                            let exploration_bonus = c * (ln_total / visits).sqrt();
-                            OrderedFloat(avg_reward + exploration_bonus)
-                        }
+            // Collect moves with their UCB scores, filtering hopeless ones
+            let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
+            let mut best_non_hopeless: Option<(BalatroMove, OrderedFloat<f64>)> = None;
+            
+            for m in state.legal_moves() {
+                let stats = node.children.get(&m);
+                let score = match stats {
+                    None => OrderedFloat(f64::INFINITY),
+                    Some(s) if s.visits == 0 => OrderedFloat(f64::INFINITY),
+                    Some(s) => {
+                        let visits = s.visits as f64;
+                        let avg_reward = s.total_reward / visits;
+                        let exploration_bonus = c * (ln_total / visits).sqrt();
+                        OrderedFloat(avg_reward + exploration_bonus)
                     }
-                })
+                };
+                
+                // Track best overall move
+                if best_move.map_or(true, |(_, best_score)| score > best_score) {
+                    best_move = Some((m, score));
+                }
+                
+                // Track best non-hopeless move
+                let is_hopeless = stats.map_or(false, |s| {
+                    s.is_hopeless(hopeless_cfg.threshold, hopeless_cfg.z_score, hopeless_cfg.min_visits)
+                });
+                
+                if !is_hopeless {
+                    if best_non_hopeless.map_or(true, |(_, best_score)| score > best_score) {
+                        best_non_hopeless = Some((m, score));
+                    }
+                }
+            }
+            
+            // Prefer non-hopeless move, but fall back to best overall if all are hopeless
+            best_non_hopeless.or(best_move)
+                .map(|(m, _)| m)
                 .expect("legal_moves should not be empty for undecided state")
         };
 
@@ -151,6 +269,7 @@ enum SearchLimit {
 /// Monte Carlo Tree Search using root parallelization
 pub struct MonteCarloTreeSearch {
     exploration_constant: f64,
+    hopeless_config: HopelessConfig,
     seed_pool_size: usize,
     merged_stats: FxHashMap<BalatroMove, NodeStats>,
     last_search_stats: SearchStats,
@@ -161,17 +280,27 @@ const DEFAULT_SEED_POOL_SIZE: usize = 1000;
 
 impl MonteCarloTreeSearch {
     pub fn new(exploration_constant: f64) -> Self {
-        Self::with_seed_pool_size(exploration_constant, DEFAULT_SEED_POOL_SIZE)
+        Self::with_options(exploration_constant, DEFAULT_SEED_POOL_SIZE, HopelessConfig::default())
     }
 
     pub fn with_seed_pool_size(exploration_constant: f64, seed_pool_size: usize) -> Self {
+        Self::with_options(exploration_constant, seed_pool_size, HopelessConfig::default())
+    }
+    
+    pub fn with_options(exploration_constant: f64, seed_pool_size: usize, hopeless_config: HopelessConfig) -> Self {
         Self {
             exploration_constant,
+            hopeless_config,
             seed_pool_size,
             merged_stats: FxHashMap::default(),
             last_search_stats: SearchStats::default(),
             verbose: false,
         }
+    }
+    
+    /// Set hopeless pruning configuration
+    pub fn set_hopeless_config(&mut self, config: HopelessConfig) {
+        self.hopeless_config = config;
     }
 
     /// Enable or disable verbose logging
@@ -222,7 +351,7 @@ impl MonteCarloTreeSearch {
                 (0..num_threads)
                     .into_par_iter()
                     .map(|i| {
-                        let mut worker = Worker::new(self.exploration_constant, Arc::clone(&seed_pool));
+                        let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, Arc::clone(&seed_pool));
                         let sims = sims_per_thread + if i < remainder { 1 } else { 0 };
                         for _ in 0..sims {
                             worker.run_simulation(state.clone());
@@ -237,7 +366,7 @@ impl MonteCarloTreeSearch {
                 (0..num_threads)
                     .into_par_iter()
                     .map(|_| {
-                        let mut worker = Worker::new(self.exploration_constant, Arc::clone(&seed_pool));
+                        let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, Arc::clone(&seed_pool));
                         let mut local_count = 0u64;
                         while start.elapsed() < duration {
                             worker.run_simulation(state.clone());
@@ -256,11 +385,13 @@ impl MonteCarloTreeSearch {
         let total_simulations: u64 = workers.iter().map(|w| w.simulations).sum();
         let total_tree_nodes: usize = workers.iter().map(|w| w.tree.len()).sum();
         let total_tree_hits: u64 = workers.iter().map(|w| w.tree_hits).sum();
+        let total_pruned: u64 = workers.iter().map(|w| w.pruned_moves).sum();
 
         self.last_search_stats = SearchStats {
             total_simulations,
             tree_nodes: total_tree_nodes,
             tree_hits: total_tree_hits,
+            pruned_moves: total_pruned,
             elapsed,
         };
 

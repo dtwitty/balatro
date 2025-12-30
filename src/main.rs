@@ -13,7 +13,6 @@ pub mod hand_lut;
 mod low_level;
 mod mcts;
 mod played_hand;
-mod shared_mcts;
 
 #[derive(Parser, Debug)]
 #[command(name = "balatro")]
@@ -174,22 +173,6 @@ fn main() {
         };
 
         use game::BalatroMove::*;
-
-        println!("\nTop 5 moves:");
-        for (i, (mv, win_rate, visits)) in mcts.top_moves(5).iter().enumerate() {
-            let mv_str = match mv {
-                Play(hand) => format!("Play: {}", hand.iter().join(", ")),
-                Discard(hand) => format!("Discard: {}", hand.iter().join(", ")),
-            };
-            println!(
-                "  {}. {:50} | Win: {:5.2}% | Visits: {}",
-                i + 1,
-                mv_str,
-                win_rate * 100.0,
-                visits
-            );
-        }
-        println!();
 
         match &best_move {
             Play(hand) => {

@@ -59,6 +59,9 @@ struct Args {
 
     #[arg(long, help = "Number of threads to use (default: all available)")]
     num_threads: Option<usize>,
+
+    #[arg(long, default_value_t = false, help = "Use single-threaded search (for profiling)")]
+    single_threaded: bool,
 }
 
 fn main() {
@@ -120,10 +123,14 @@ fn main() {
     }
     println!("  Hopeless pruning: threshold={}, confidence={}, min_visits={}",
         args.hopeless_threshold, args.hopeless_confidence, args.hopeless_min_visits);
-    println!("  Threads: {}", args.num_threads.map_or_else(
-        || format!("{} (auto)", rayon::current_num_threads()),
-        |n| n.to_string()
-    ));
+    println!("  Threads: {}", if args.single_threaded {
+        "1 (single-threaded mode)".to_string()
+    } else {
+        args.num_threads.map_or_else(
+            || format!("{} (auto)", rayon::current_num_threads()),
+            |n| n.to_string()
+        )
+    });
     println!("  Random seed: {}\n", seed);
 
     let deck = CardSet::new_deck();
@@ -167,6 +174,7 @@ fn main() {
             hopeless_config,
         );
         mcts.set_verbose(args.verbose);
+        mcts.set_single_threaded(args.single_threaded);
         let best_move = if let Some(num_sims) = args.num_simulations {
             mcts.best_move(&state, num_sims)
         } else if let Some(time_secs) = args.max_thinking_time {

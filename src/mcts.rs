@@ -287,6 +287,8 @@ pub struct MonteCarloTreeSearch {
     merged_stats: FxHashMap<BalatroMove, NodeStats>,
     last_search_stats: SearchStats,
     verbose: bool,
+    /// If true, use single-threaded search (useful for profiling without Rayon overhead)
+    single_threaded: bool,
 }
 
 impl MonteCarloTreeSearch {
@@ -301,6 +303,7 @@ impl MonteCarloTreeSearch {
             merged_stats: FxHashMap::default(),
             last_search_stats: SearchStats::default(),
             verbose: false,
+            single_threaded: false,
         }
     }
     
@@ -312,6 +315,11 @@ impl MonteCarloTreeSearch {
     /// Enable or disable verbose logging
     pub fn set_verbose(&mut self, verbose: bool) {
         self.verbose = verbose;
+    }
+
+    /// Enable or disable single-threaded mode (useful for profiling)
+    pub fn set_single_threaded(&mut self, single_threaded: bool) {
+        self.single_threaded = single_threaded;
     }
 
     fn generate_worker_seeds(&self, num_workers: usize) -> Vec<u64> {
@@ -343,7 +351,7 @@ impl MonteCarloTreeSearch {
         }
 
         let start = Instant::now();
-        let num_threads = rayon::current_num_threads();
+        let num_threads = if self.single_threaded { 1 } else { rayon::current_num_threads() };
         let worker_seeds = self.generate_worker_seeds(num_threads);
 
         // Atomic counter for progress reporting in timed mode
@@ -354,35 +362,66 @@ impl MonteCarloTreeSearch {
                 let sims_per_thread = num_simulations / num_threads;
                 let remainder = num_simulations % num_threads;
 
-                worker_seeds
-                    .into_par_iter()
-                    .enumerate()
-                    .map(|(i, seed)| {
-                        let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, seed);
-                        let sims = sims_per_thread + if i < remainder { 1 } else { 0 };
-                        for _ in 0..sims {
-                            worker.run_simulation(state.clone());
-                        }
-                        worker
-                    })
-                    .collect()
+                if self.single_threaded {
+                    worker_seeds
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, seed)| {
+                            let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, seed);
+                            let sims = sims_per_thread + if i < remainder { 1 } else { 0 };
+                            for _ in 0..sims {
+                                worker.run_simulation(state.clone());
+                            }
+                            worker
+                        })
+                        .collect()
+                } else {
+                    worker_seeds
+                        .into_par_iter()
+                        .enumerate()
+                        .map(|(i, seed)| {
+                            let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, seed);
+                            let sims = sims_per_thread + if i < remainder { 1 } else { 0 };
+                            for _ in 0..sims {
+                                worker.run_simulation(state.clone());
+                            }
+                            worker
+                        })
+                        .collect()
+                }
             }
             SearchLimit::Time(duration) => {
                 let total_sims = Arc::clone(&total_sims);
 
-                worker_seeds
-                    .into_par_iter()
-                    .map(|seed| {
-                        let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, seed);
-                        let mut local_count = 0u64;
-                        while start.elapsed() < duration {
-                            worker.run_simulation(state.clone());
-                            local_count += 1;
-                        }
-                        total_sims.fetch_add(local_count, Ordering::Relaxed);
-                        worker
-                    })
-                    .collect()
+                if self.single_threaded {
+                    worker_seeds
+                        .into_iter()
+                        .map(|seed| {
+                            let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, seed);
+                            let mut local_count = 0u64;
+                            while start.elapsed() < duration {
+                                worker.run_simulation(state.clone());
+                                local_count += 1;
+                            }
+                            total_sims.fetch_add(local_count, Ordering::Relaxed);
+                            worker
+                        })
+                        .collect()
+                } else {
+                    worker_seeds
+                        .into_par_iter()
+                        .map(|seed| {
+                            let mut worker = Worker::new(self.exploration_constant, self.hopeless_config, seed);
+                            let mut local_count = 0u64;
+                            while start.elapsed() < duration {
+                                worker.run_simulation(state.clone());
+                                local_count += 1;
+                            }
+                            total_sims.fetch_add(local_count, Ordering::Relaxed);
+                            worker
+                        })
+                        .collect()
+                }
             }
         };
 

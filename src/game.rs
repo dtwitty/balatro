@@ -46,13 +46,6 @@ pub enum BalatroMove {
     Discard(CardSet),
 }
 
-/// Result of single-pass hand analysis
-#[derive(Clone, Copy)]
-struct PlayAnalysis {
-    dominated_play: Option<CardSet>,
-    has_non_high_card: bool,
-}
-
 impl BalatroState {
     pub fn outcome(&self) -> Outcome {
         if self.score >= self.target_score {
@@ -65,18 +58,41 @@ impl BalatroState {
     }
 
     pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
-        let dominated_discard = self.dominated_discard();
-        let analysis = self.analyze_plays();
-        let hands = self.hand.hands();
+        // Fused single-pass: analyze and collect moves simultaneously
         let discards_left = self.discards_left;
-        hands.flat_map(move |hand| {
-            let dominated_play = analysis.dominated_play;
-            let has_non_high_card = analysis.has_non_high_card;
+        
+        // First pass: collect all hands with their types, track analysis
+        let mut dominated_play: Option<(CardSet, u16)> = None;
+        let mut has_non_high_card = false;
+        let mut hands_with_types: Vec<(CardSet, HandType)> = Vec::with_capacity(220);
+        
+        for hand in self.hand.hands() {
+            let hand_type = hand_lut::lookup_hand_type(hand);
+            hands_with_types.push((hand, hand_type));
+            
+            // Track if any non-high-card exists
+            if hand_type != HandType::HighCard {
+                has_non_high_card = true;
+            }
+            
+            // Track best straight-or-better for domination
+            if hand_type >= HandType::Straight {
+                let score = score_hand(hand);
+                if dominated_play.map_or(true, |(_, best_score)| score > best_score) {
+                    dominated_play = Some((hand, score));
+                }
+            }
+        }
+        
+        // Extract just the dominated hand (if any)
+        let dominated_hand = dominated_play.map(|(h, _)| h);
+        
+        // Second pass: filter and emit moves (no redundant hand_type lookups)
+        hands_with_types.into_iter().flat_map(move |(hand, hand_type)| {
             [
-                // Heuristic: if straight+ exists, only play that (dominated_play is Some)
+                // Heuristic: if straight+ exists, only play that (dominated_hand is Some)
                 // Heuristic: never play high card if better options exist
-                if dominated_play.is_none() || dominated_play == Some(hand) {
-                    let hand_type = hand_lut::lookup_hand_type(hand);
+                if dominated_hand.is_none() || dominated_hand == Some(hand) {
                     // Allow high card only if there are no better plays available
                     if hand_type != HandType::HighCard || !has_non_high_card {
                         Some(BalatroMove::Play(hand))
@@ -88,11 +104,7 @@ impl BalatroState {
                 },
                 // Heuristic: never discard one card
                 if discards_left > 0 && hand.len() > 1 {
-                    if dominated_discard.is_none() || dominated_discard == Some(hand) {
-                        Some(BalatroMove::Discard(hand))
-                    } else {
-                        None
-                    }
+                    Some(BalatroMove::Discard(hand))
                 } else {
                     None
                 },
@@ -100,47 +112,6 @@ impl BalatroState {
             .into_iter()
             .flatten()
         })
-    }
-
-    /// Analyzes all possible plays in a single pass to find:
-    /// - dominated_play: best straight-or-better hand (if any)
-    /// - has_non_high_card: whether any non-high-card play exists
-    fn analyze_plays(&self) -> PlayAnalysis {
-        let mut best_straight_plus: Option<(CardSet, u16, HandType)> = None;
-        let mut has_non_high_card = false;
-        
-        for hand in self.hand.hands() {
-            let hand_type = hand_lut::lookup_hand_type(hand);
-            
-            // Track if any non-high-card exists
-            if hand_type != HandType::HighCard {
-                has_non_high_card = true;
-            }
-            
-            // Track best straight-or-better
-            if hand_type >= HandType::Straight {
-                let score = score_hand(hand);
-                if best_straight_plus.map_or(true, |(_, best_score, _)| score > best_score) {
-                    best_straight_plus = Some((hand, score, hand_type));
-                    
-                    // Early exit: straight flush can't be beaten, stop searching
-                    if hand_type == HandType::StraightFlush {
-                        break;
-                    }
-                }
-            }
-        }
-        
-        PlayAnalysis {
-            dominated_play: best_straight_plus.map(|(hand, _, _)| hand),
-            has_non_high_card,
-        }
-    }
-
-    /// Returns Some(hand) if there's a dominated discard.
-    /// Currently returns None (no discard domination logic yet).
-    fn dominated_discard(&self) -> Option<CardSet> {
-        None
     }
 
     pub fn apply_move(&self, mv: BalatroMove, rng: &mut WyRand) -> BalatroState {

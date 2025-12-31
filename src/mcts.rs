@@ -67,6 +67,7 @@ pub struct SearchStats {
     pub tree_nodes: usize,
     pub tree_hits: u64,
     pub pruned_moves: u64,
+    pub instant_wins: u64,
     pub elapsed: Duration,
 }
 
@@ -155,6 +156,7 @@ struct Worker {
     simulations: u64,
     tree_hits: u64,
     pruned_moves: u64,
+    instant_wins: u64,
 }
 
 impl Worker {
@@ -168,6 +170,7 @@ impl Worker {
             simulations: 0,
             tree_hits: 0,
             pruned_moves: 0,
+            instant_wins: 0,
         }
     }
 
@@ -202,12 +205,23 @@ impl Worker {
             let c = self.exploration_constant;
             let hopeless_cfg = self.hopeless_config;
 
+            // Precompute score needed for winning move check
+            let score_needed = state.target_score.saturating_sub(state.score);
+
             // Collect moves with their UCB scores, filtering hopeless ones
             let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
             let mut best_non_hopeless: Option<(BalatroMove, OrderedFloat<f64>)> = None;
             let mut hopeless_count = 0u64;
             
             for m in state.legal_moves() {
+                // Check for winning move inline - take it immediately
+                if let BalatroMove::Play(hand) = m {
+                    if crate::game::score_hand(hand) >= score_needed {
+                        self.instant_wins += 1;
+                        return 1.0; // Winning move found, return win reward
+                    }
+                }
+
                 let stats = node.children.get(&m);
                 let score = match stats {
                     None => OrderedFloat(f64::INFINITY),
@@ -379,12 +393,14 @@ impl MonteCarloTreeSearch {
         let total_tree_nodes: usize = workers.iter().map(|w| w.tree.len()).sum();
         let total_tree_hits: u64 = workers.iter().map(|w| w.tree_hits).sum();
         let total_pruned: u64 = workers.iter().map(|w| w.pruned_moves).sum();
+        let total_instant_wins: u64 = workers.iter().map(|w| w.instant_wins).sum();
 
         self.last_search_stats = SearchStats {
             total_simulations,
             tree_nodes: total_tree_nodes,
             tree_hits: total_tree_hits,
             pruned_moves: total_pruned,
+            instant_wins: total_instant_wins,
             elapsed,
         };
 
@@ -400,8 +416,8 @@ impl MonteCarloTreeSearch {
                 total_tree_nodes, num_threads, total_tree_hits
             );
             eprintln!(
-                "[MCTS] Pruning stats: {} hopeless branches skipped",
-                total_pruned
+                "[MCTS] Pruning stats: {} hopeless branches skipped, {} instant wins",
+                total_pruned, total_instant_wins
             );
         }
 

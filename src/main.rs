@@ -45,6 +45,9 @@ struct Args {
     #[arg(long, default_value_t = false, help = "Enable verbose MCTS logging")]
     verbose: bool,
 
+    #[arg(long, help = "Show top N moves with win rates")]
+    top_moves: Option<usize>,
+
     #[arg(long, default_value_t = 0.01, help = "Hopeless pruning threshold (0 to disable)")]
     hopeless_threshold: f64,
 
@@ -171,6 +174,19 @@ fn main() {
         } else {
             unreachable!()
         };
+
+        // Display top moves if requested
+        if let Some(n) = args.top_moves {
+            println!("\nTop {} moves:", n);
+            for (i, (mv, win_rate, visits)) in mcts.top_moves(n).iter().enumerate() {
+                let mv_str = match mv {
+                    game::BalatroMove::Play(hand) => format!("Play: {}", hand.iter().join(", ")),
+                    game::BalatroMove::Discard(hand) => format!("Discard: {}", hand.iter().join(", ")),
+                };
+                println!("  {}. {:50} win_rate={:.1}% visits={}", i + 1, mv_str, win_rate * 100.0, visits);
+            }
+            println!();
+        }
 
         use game::BalatroMove::*;
 

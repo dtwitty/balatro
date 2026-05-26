@@ -1,7 +1,7 @@
 use std::fmt::Display;
-use strum::{EnumIter, VariantArray};
+use strum::VariantArray;
 
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter, VariantArray)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, VariantArray)]
 pub enum Suit {
     Spades,
     Clubs,
@@ -9,7 +9,7 @@ pub enum Suit {
     Diamonds,
 }
 
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter, VariantArray)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, VariantArray)]
 pub enum Rank {
     Two,
     Three,

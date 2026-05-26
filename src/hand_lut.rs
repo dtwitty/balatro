@@ -1,41 +1,8 @@
-#![allow(dead_code)]
-
 include!(concat!(env!("OUT_DIR"), "/hand_lut.rs"));
 
 use crate::low_level::CardSet;
-use strum::EnumIter;
 
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, EnumIter)]
-#[repr(u8)]
-pub enum HandType {
-    StraightFlush = 8,
-    FourOfAKind = 7,
-    FullHouse = 6,
-    Flush = 5,
-    Straight = 4,
-    ThreeOfAKind = 3,
-    TwoPair = 2,
-    Pair = 1,
-    HighCard = 0,
-}
-
-impl HandType {
-    #[inline]
-    fn from_u8(val: u8) -> Self {
-        match val {
-            0 => HandType::HighCard,
-            1 => HandType::Pair,
-            2 => HandType::TwoPair,
-            3 => HandType::ThreeOfAKind,
-            4 => HandType::Straight,
-            5 => HandType::Flush,
-            6 => HandType::FullHouse,
-            7 => HandType::FourOfAKind,
-            8 => HandType::StraightFlush,
-            _ => unreachable!(),
-        }
-    }
-}
+pub use crate::hand_types::HandType;
 
 const NUM_CARDS: usize = 52;
 
@@ -55,23 +22,6 @@ static BINOMIAL_LUT: [[usize; 6]; NUM_CARDS] = {
     }
     table
 };
-
-#[inline]
-fn binomial(n: usize, k: usize) -> usize {
-    if k > 5 || n >= NUM_CARDS {
-        // Fallback for out-of-range (shouldn't happen in practice)
-        if k > n { return 0; }
-        if k == 0 || k == n { return 1; }
-        let k = if k > n - k { n - k } else { k };
-        let mut result = 1usize;
-        for i in 0..k {
-            result = result * (n - i) / (i + 1);
-        }
-        result
-    } else {
-        BINOMIAL_LUT[n][k]
-    }
-}
 
 #[inline(always)]
 fn mask_to_index(mask: u64, hand_size: usize) -> usize {

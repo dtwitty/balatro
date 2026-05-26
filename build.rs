@@ -2,21 +2,13 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const NUM_CARDS: usize = 52;
+// Share the HandType definition with the runtime crate so the enum variants
+// and discriminants can't drift between LUT generation and lookup.
+#[path = "src/hand_types.rs"]
+mod hand_types;
+use hand_types::HandType;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
-enum HandType {
-    HighCard = 0,
-    Pair = 1,
-    TwoPair = 2,
-    ThreeOfAKind = 3,
-    Straight = 4,
-    Flush = 5,
-    FullHouse = 6,
-    FourOfAKind = 7,
-    StraightFlush = 8,
-}
+const NUM_CARDS: usize = 52;
 
 fn get_rank(card_idx: usize) -> usize {
     card_idx / 4
@@ -52,33 +44,7 @@ fn get_card_value(card_idx: usize) -> u32 {
     }
 }
 
-fn get_base_chips(hand_type: HandType) -> u32 {
-    match hand_type {
-        HandType::HighCard => 5,
-        HandType::Pair => 10,
-        HandType::TwoPair => 20,
-        HandType::ThreeOfAKind => 30,
-        HandType::Straight => 30,
-        HandType::Flush => 35,
-        HandType::FullHouse => 40,
-        HandType::FourOfAKind => 60,
-        HandType::StraightFlush => 100,
-    }
-}
-
-fn get_base_mult(hand_type: HandType) -> u32 {
-    match hand_type {
-        HandType::HighCard => 1,
-        HandType::Pair => 2,
-        HandType::TwoPair => 2,
-        HandType::ThreeOfAKind => 3,
-        HandType::Straight => 4,
-        HandType::Flush => 4,
-        HandType::FullHouse => 4,
-        HandType::FourOfAKind => 7,
-        HandType::StraightFlush => 8,
-    }
-}
+// Chip and mult lookups are defined on HandType itself in src/hand_types.rs.
 
 fn classify_and_find_scoring_cards(mask: u64) -> (HandType, u64) {
     let cards = mask_to_cards(mask);
@@ -233,10 +199,10 @@ fn combination_to_index(cards: &[usize], _k: usize) -> usize {
 
 fn calculate_score(hand_type: HandType, scoring_mask: u64) -> u16 {
     let scoring_cards = mask_to_cards(scoring_mask);
-    let base_chips = get_base_chips(hand_type);
+    let base_chips = hand_type.base_chips();
     let card_chips: u32 = scoring_cards.iter().map(|&c| get_card_value(c)).sum();
     let total_chips = base_chips + card_chips;
-    let mult = get_base_mult(hand_type);
+    let mult = hand_type.base_mult();
     let score = total_chips * mult;
     score.min(u16::MAX as u32) as u16
 }

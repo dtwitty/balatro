@@ -10,6 +10,7 @@ use wyrand::WyRand;
 mod card;
 mod game;
 pub mod hand_lut;
+mod hand_types;
 mod low_level;
 mod mcts;
 mod played_hand;

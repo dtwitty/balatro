@@ -145,7 +145,9 @@ impl HopelessConfig {
         t - (c0 + c1 * t + c2 * t * t) / (1.0 + d1 * t + d2 * t * t + d3 * t * t * t)
     }
     
-    /// Disabled hopeless pruning
+    /// Disabled hopeless pruning. Exercised by unit tests; kept as part of
+    /// the public configuration surface for callers that want pure UCB1.
+    #[allow(dead_code)]
     pub fn disabled() -> Self {
         Self {
             threshold: 0.0,
@@ -300,10 +302,11 @@ pub struct MonteCarloTreeSearch {
 }
 
 impl MonteCarloTreeSearch {
+    #[allow(dead_code)] // convenience constructor used by tests / downstream callers
     pub fn new(exploration_constant: f64) -> Self {
         Self::with_options(exploration_constant, HopelessConfig::default())
     }
-    
+
     pub fn with_options(exploration_constant: f64, hopeless_config: HopelessConfig) -> Self {
         Self {
             exploration_constant,
@@ -316,6 +319,7 @@ impl MonteCarloTreeSearch {
     }
     
     /// Set hopeless pruning configuration
+    #[allow(dead_code)] // public API for downstream callers / future tuning
     pub fn set_hopeless_config(&mut self, config: HopelessConfig) {
         self.hopeless_config = config;
     }
@@ -345,6 +349,7 @@ impl MonteCarloTreeSearch {
     }
 
     /// Get statistics from the last search
+    #[allow(dead_code)] // used by tests; public so callers can read telemetry
     pub fn last_search_stats(&self) -> &SearchStats {
         &self.last_search_stats
     }
@@ -434,36 +439,30 @@ impl MonteCarloTreeSearch {
 
         let elapsed = start.elapsed();
 
-        // Collect statistics
-        let total_simulations: u64 = workers.iter().map(|w| w.simulations).sum();
-        let total_tree_nodes: usize = workers.iter().map(|w| w.tree.len()).sum();
-        let total_tree_hits: u64 = workers.iter().map(|w| w.tree_hits).sum();
-        let total_pruned: u64 = workers.iter().map(|w| w.pruned_moves).sum();
-        let total_instant_wins: u64 = workers.iter().map(|w| w.instant_wins).sum();
-
         self.last_search_stats = SearchStats {
-            total_simulations,
-            tree_nodes: total_tree_nodes,
-            tree_hits: total_tree_hits,
-            pruned_moves: total_pruned,
-            instant_wins: total_instant_wins,
+            total_simulations: workers.iter().map(|w| w.simulations).sum(),
+            tree_nodes: workers.iter().map(|w| w.tree.len()).sum(),
+            tree_hits: workers.iter().map(|w| w.tree_hits).sum(),
+            pruned_moves: workers.iter().map(|w| w.pruned_moves).sum(),
+            instant_wins: workers.iter().map(|w| w.instant_wins).sum(),
             elapsed,
         };
 
         if self.verbose {
+            let s = &self.last_search_stats;
             eprintln!(
                 "[MCTS] Search complete: {} simulations in {:.2}s ({:.0} sims/sec)",
-                total_simulations,
-                elapsed.as_secs_f64(),
-                self.last_search_stats.simulations_per_second()
+                s.total_simulations,
+                s.elapsed.as_secs_f64(),
+                s.simulations_per_second()
             );
             eprintln!(
                 "[MCTS] Tree stats: {} total nodes across {} workers, {} transposition hits",
-                total_tree_nodes, num_threads, total_tree_hits
+                s.tree_nodes, num_threads, s.tree_hits
             );
             eprintln!(
                 "[MCTS] Pruning stats: {} hopeless branches skipped, {} instant wins",
-                total_pruned, total_instant_wins
+                s.pruned_moves, s.instant_wins
             );
         }
 
@@ -505,6 +504,7 @@ impl MonteCarloTreeSearch {
         best
     }
 
+    #[allow(dead_code)] // public introspection helper used by external callers
     pub fn estimated_value(&self, mv: &BalatroMove) -> Option<f64> {
         self.merged_stats.get(mv).and_then(|stats| {
             if stats.visits == 0 {
@@ -515,6 +515,7 @@ impl MonteCarloTreeSearch {
         })
     }
 
+    #[allow(dead_code)] // public introspection helper used by external callers
     pub fn total_visits(&self) -> u32 {
         self.merged_stats.values().map(|s| s.visits).sum()
     }

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use crate::card::{Card, Rank, Suit};
 use rand::Rng;
 use strum::VariantArray;
@@ -149,27 +148,25 @@ impl CardSet {
     }
 }
 
-/// Compact combination iterator - only 24 bytes instead of 220 bytes
-/// Stores the original mask and computes positions on-the-fly
+/// Compact combination iterator. Stores the original mask and computes
+/// positions on-the-fly via Gosper's hack on `combination`.
 #[derive(Debug, Clone, Copy)]
 pub struct CombinationIterator {
     mask: u64,        // Original card positions
     combination: u64, // Current selection (indices into popcount)
     n: u8,            // Number of cards in mask
-    k: u8,            // Combination size
     done: bool,
 }
 
 impl CombinationIterator {
     fn new(mask: u64, k: usize) -> Self {
         let n = mask.count_ones() as u8;
-        
+
         if k == 0 || k as u8 > n {
             return Self {
                 mask,
                 combination: 0,
                 n,
-                k: k as u8,
                 done: true,
             };
         }
@@ -178,7 +175,6 @@ impl CombinationIterator {
             mask,
             combination: (1u64 << k) - 1,
             n,
-            k: k as u8,
             done: false,
         }
     }

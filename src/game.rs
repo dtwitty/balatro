@@ -1,9 +1,8 @@
-#![allow(dead_code)]
-
 use crate::hand_lut::{self, HandType};
 use crate::low_level::CardSet;
 use wyrand::WyRand;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Win,
     Loss,
@@ -59,7 +58,7 @@ impl BalatroState {
         }
     }
 
-    pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> + Clone {
+    pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> {
         // Fused single-pass: analyze and collect moves simultaneously
         let discards_left = self.discards_left;
         
@@ -121,7 +120,7 @@ impl BalatroState {
         match mv {
             Play(hand) => {
                 let score = self.score.saturating_add(score_hand(hand));
-                let hands_left = self.hands_left - 1;
+                let hands_left = self.hands_left.saturating_sub(1);
                 let remaining_hand = self.hand.remove_all(hand);
                 // Draw as many cards as possible from deck (may be fewer than played)
                 let cards_to_draw = hand.len().min(self.deck.len());
@@ -142,7 +141,7 @@ impl BalatroState {
             }
 
             Discard(hand) => {
-                let discards_left = self.discards_left - 1;
+                let discards_left = self.discards_left.saturating_sub(1);
                 let remaining_hand = self.hand.remove_all(hand);
                 // Draw as many cards as possible from deck (may be fewer than discarded)
                 let cards_to_draw = hand.len().min(self.deck.len());

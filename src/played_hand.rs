@@ -3,36 +3,6 @@ use crate::low_level::CardSet;
 pub use crate::hand_lut::{self, HandType};
 
 impl HandType {
-    pub fn base_chips(&self) -> u32 {
-        use HandType::*;
-        match self {
-            HighCard => 5,
-            Pair => 10,
-            TwoPair => 20,
-            ThreeOfAKind => 30,
-            Straight => 30,
-            Flush => 35,
-            FullHouse => 40,
-            FourOfAKind => 60,
-            StraightFlush => 100,
-        }
-    }
-
-    pub fn base_mult(&self) -> u32 {
-        use HandType::*;
-        match self {
-            HighCard => 1,
-            Pair => 2,
-            TwoPair => 2,
-            ThreeOfAKind => 3,
-            Straight => 4,
-            Flush => 4,
-            FullHouse => 4,
-            FourOfAKind => 7,
-            StraightFlush => 8,
-        }
-    }
-
     /// Returns the set of cards that would make this hand type from the given cards,
     /// or `None` if it's not possible.
     /// We assume that the hand contains at most 5 cards.

@@ -18,8 +18,8 @@ the row when an item lands.
 | M5 | Replace hand-rolled `confidence_to_z` Abramowitz–Stegun approximation | Either depend on `statrs` or move the function to its own well-commented module with a citation. Drop the dead `>= 1.0` branch since `main.rs` already validates `< 1.0`. |
 | M6 | Hide `MonteCarloTreeSearch::merged_stats` behind a `SearchResult` snapshot | `top_moves`, `estimated_value`, `total_visits` all read internal state that's empty before the first `best_move`. Have `best_move` return a snapshot and remove the temporal coupling. |
 | M7 | Make `simulate` non-recursive with an explicit stack of `(state, selected_move)` | Avoids the double tree lookup (entry on the way down, `get_mut` on the way back). Bounded by game length so recursion depth isn't a correctness concern, but the borrow dance is hard to read. |
-| ~~M8~~ | ~~Empty `examples/` / `models/`~~ | Done — `.gitkeep` markers added; both stay as scaffolding for future AlphaZero work. |
-| M9 | Decide on `prompt` file | It's the AlphaZero ask. Move to `docs/prompts/` or `.gitignore` it. Confusing in repo root. |
+| ~~M8~~ | ~~Empty `examples/` / `models/`~~ | Done — directories removed; this project is MCTS-only and has no use for them. |
+| ~~M9~~ | ~~`prompt` file in repo root~~ | Done — removed along with the rest of the AlphaZero scaffolding. |
 | M10 | Split inline `#[cfg(test)] mod tests` blocks into a `tests/` directory | Optional style call. `game.rs` and `mcts.rs` are >700 lines mostly because of test code. |
 | ~~M11~~ | ~~Drop unused `strum::EnumIter`~~ | Done — removed from `HandType`, `Suit`, `Rank`. `VariantArray` retained. |
 | ~~M12~~ | ~~Derive `Debug, PartialEq, Eq, Clone, Copy` on `Outcome`~~ | Done. |

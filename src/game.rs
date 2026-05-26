@@ -50,7 +50,9 @@ impl BalatroState {
     pub fn outcome(&self) -> Outcome {
         if self.score >= self.target_score {
             Outcome::Win
-        } else if self.hands_left == 0 {
+        } else if self.hands_left == 0 || self.hand.len() == 0 {
+            // An empty hand has no legal moves: the deck is exhausted and we
+            // can't play or discard, so the round is lost.
             Outcome::Loss
         } else {
             Outcome::Undecided
@@ -170,24 +172,14 @@ impl BalatroState {
         }
     }
 
+    /// If any single play wins outright, return it. Any winning hand is fine;
+    /// we don't prefer one over another.
     pub fn try_enumerate_best_move(&self) -> Option<BalatroMove> {
         let score_needed = self.target_score.saturating_sub(self.score);
-
-        // If any hand wins immediately, play it (prefer lowest score to save cards)
-        let mut winning_hand: Option<(CardSet, u16)> = None;
-        for hand in self.hand.hands() {
-            let score = score_hand(hand);
-            if score >= score_needed {
-                if winning_hand.map_or(true, |(_, best)| score < best) {
-                    winning_hand = Some((hand, score));
-                }
-            }
-        }
-        if let Some((hand, _)) = winning_hand {
-            return Some(BalatroMove::Play(hand));
-        }
-
-        None
+        self.hand
+            .hands()
+            .find(|&hand| score_hand(hand) >= score_needed)
+            .map(BalatroMove::Play)
     }
 }
 
@@ -542,10 +534,12 @@ mod tests {
     }
 
     #[test]
-    fn test_score_empty_hand() {
-        let hand = CardSet::empty();
-        let score = score_hand(hand);
-        assert_eq!(score, 0);
+    #[should_panic]
+    fn test_score_empty_hand_panics() {
+        // Scoring an empty hand is a programmer error — the LUT only covers
+        // 1..=5 card hands and we no longer silently coerce other sizes to a
+        // zero / HighCard fallback. Empty plays aren't legal moves anyway.
+        let _ = score_hand(CardSet::empty());
     }
 
     #[test]
@@ -661,6 +655,14 @@ mod tests {
     }
 
     #[test]
+    fn test_outcome_empty_hand_is_loss() {
+        // An empty hand with hands_left > 0 must still report Loss: there
+        // are no legal moves once the deck is exhausted and the hand is empty.
+        let state = BalatroState::new(100, 50, 3, 4, CardSet::empty(), CardSet::empty());
+        assert!(matches!(state.outcome(), Outcome::Loss));
+    }
+
+    #[test]
     fn test_outcome_no_hands_with_discards() {
         let hand = cs(&[(Spades, Ace)]);
         let deck = CardSet::new_deck().remove_all(hand);
@@ -753,8 +755,9 @@ mod tests {
     }
 
     #[test]
-    fn test_try_enumerate_prefers_smaller_winning_hand() {
-        // If multiple hands can win, prefer the one with fewer cards
+    fn test_try_enumerate_returns_a_winning_hand() {
+        // Any winning hand is acceptable; we just need to confirm one is found
+        // and that it actually meets the score requirement.
         let hand = cs(&[
             (Spades, Ace),
             (Hearts, Ace),
@@ -762,15 +765,14 @@ mod tests {
             (Diamonds, King),
         ]);
         let deck = CardSet::new_deck().remove_all(hand);
-        
-        // Target that can be met by single ace (16 pts) or pair (64 pts)
+
         let state = BalatroState::new(16, 0, 3, 4, hand, deck);
-        
-        let best_move = state.try_enumerate_best_move();
-        assert!(best_move.is_some());
-        if let Some(BalatroMove::Play(played)) = best_move {
-            // Should play single ace (smaller hand), not pair
-            assert_eq!(played.len(), 1, "Should prefer single-card winning hand");
+
+        let best_move = state.try_enumerate_best_move().expect("should find a winning hand");
+        if let BalatroMove::Play(played) = best_move {
+            assert!(score_hand(played) >= 16, "returned hand must meet the target");
+        } else {
+            panic!("try_enumerate_best_move should only return Play moves");
         }
     }
 }

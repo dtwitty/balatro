@@ -175,10 +175,15 @@ fn main() {
         );
         mcts.set_verbose(args.verbose);
         mcts.set_single_threaded(args.single_threaded);
+        // Draw a per-turn seed from the CLI-seeded RNG so MCTS is fully
+        // reproducible whenever --seed is set. Each turn consumes one u64
+        // from `rng`, alongside the u64s consumed by deck draws in
+        // apply_move.
+        let turn_seed = rng.next_u64();
         let best_move = if let Some(num_sims) = args.num_simulations {
-            mcts.best_move(&state, num_sims)
+            mcts.best_move(&state, num_sims, turn_seed)
         } else if let Some(time_secs) = args.max_thinking_time {
-            mcts.best_move_timed(&state, Duration::from_secs_f64(time_secs))
+            mcts.best_move_timed(&state, Duration::from_secs_f64(time_secs), turn_seed)
         } else {
             unreachable!()
         };
@@ -203,9 +208,14 @@ fn main() {
                 println!("AI chooses to play hand: {}", hand.iter().join(", "));
                 let ht = HandType::classify_hand(*hand);
                 let hand_score = game::score_hand(*hand);
-                let base_chips = ht.base_chips() as u16;
-                let mult = ht.base_mult() as u16;
-                let bonus = hand_score / mult - base_chips;
+                let base_chips = ht.base_chips();
+                let mult = ht.base_mult();
+                // Derive the card-chip bonus from the actual scoring cards
+                // instead of dividing the (possibly saturated) final score by
+                // mult. This keeps the display honest if hand scoring ever
+                // saturates u16.
+                let scoring = ht.matching_cards(*hand).unwrap_or(*hand);
+                let bonus: u32 = scoring.iter().map(|c| c.value()).sum();
                 println!(
                     "This is a {:?} worth {} points: ({} + {}) * {} ",
                     ht, hand_score, base_chips, bonus, mult

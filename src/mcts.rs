@@ -8,6 +8,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wyrand::WyRand;
 
+/// Derive `num_workers` independent seeds from a single master seed. Using a
+/// dedicated WyRand here means the worker seeds are fully determined by
+/// `master_seed`, so a `--seed` on the CLI makes the full search reproducible.
+fn derive_worker_seeds(master_seed: u64, num_workers: usize) -> Vec<u64> {
+    let mut rng = WyRand::new(master_seed);
+    (0..num_workers).map(|_| rng.next_u64()).collect()
+}
+
 /// The statistics we keep per node
 #[derive(Clone, Copy, Default)]
 struct NodeStats {
@@ -322,19 +330,18 @@ impl MonteCarloTreeSearch {
         self.single_threaded = single_threaded;
     }
 
-    fn generate_worker_seeds(&self, num_workers: usize) -> Vec<u64> {
-        let mut rng = WyRand::new(rand::rng().next_u64());
-        (0..num_workers).map(|_| rng.next_u64()).collect()
+    /// Run MCTS starting from `state` for `num_simulations` using root parallelization.
+    /// `seed` controls the worker RNGs: identical (state, num_simulations, seed) inputs
+    /// produce identical decisions.
+    pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize, seed: u64) -> BalatroMove {
+        self.best_move_impl(state, SearchLimit::Simulations(num_simulations), seed)
     }
 
-    /// Run MCTS starting from `state` for `num_simulations` using root parallelization
-    pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize) -> BalatroMove {
-        self.best_move_impl(state, SearchLimit::Simulations(num_simulations))
-    }
-
-    /// Run MCTS starting from `state` for up to `max_duration` using root parallelization
-    pub fn best_move_timed(&mut self, state: &BalatroState, max_duration: Duration) -> BalatroMove {
-        self.best_move_impl(state, SearchLimit::Time(max_duration))
+    /// Run MCTS starting from `state` for up to `max_duration` using root parallelization.
+    /// `seed` controls the worker RNGs. Note that even with a fixed seed timed search
+    /// is not reproducible because each worker stops based on wall-clock elapsed time.
+    pub fn best_move_timed(&mut self, state: &BalatroState, max_duration: Duration, seed: u64) -> BalatroMove {
+        self.best_move_impl(state, SearchLimit::Time(max_duration), seed)
     }
 
     /// Get statistics from the last search
@@ -342,7 +349,7 @@ impl MonteCarloTreeSearch {
         &self.last_search_stats
     }
 
-    fn best_move_impl(&mut self, state: &BalatroState, limit: SearchLimit) -> BalatroMove {
+    fn best_move_impl(&mut self, state: &BalatroState, limit: SearchLimit, seed: u64) -> BalatroMove {
         if let Some(best_move) = state.try_enumerate_best_move() {
             if self.verbose {
                 eprintln!("[MCTS] Immediate win found, skipping search");
@@ -352,7 +359,7 @@ impl MonteCarloTreeSearch {
 
         let start = Instant::now();
         let num_threads = if self.single_threaded { 1 } else { rayon::current_num_threads() };
-        let worker_seeds = self.generate_worker_seeds(num_threads);
+        let worker_seeds = derive_worker_seeds(seed, num_threads);
 
         // Atomic counter for progress reporting in timed mode
         let total_sims = Arc::new(AtomicU64::new(0));
@@ -568,7 +575,7 @@ mod tests {
         let state = BalatroState::new(64, 0, 3, 4, hand, deck);
 
         let mut mcts = MonteCarloTreeSearch::new(1.41);
-        let best_move = mcts.best_move(&state, 100);
+        let best_move = mcts.best_move(&state, 100, 42);
 
         // Should find the winning move
         match best_move {
@@ -595,7 +602,7 @@ mod tests {
         let state = BalatroState::new(16, 0, 3, 4, hand, deck);
 
         let mut mcts = MonteCarloTreeSearch::new(1.41);
-        let best_move = mcts.best_move(&state, 1000);
+        let best_move = mcts.best_move(&state, 1000, 42);
 
         // Should return immediately without searching
         assert!(matches!(best_move, BalatroMove::Play(_)));
@@ -619,7 +626,7 @@ mod tests {
         let state = BalatroState::new(500, 0, 3, 4, hand, deck);
 
         let mut mcts = MonteCarloTreeSearch::new(1.41);
-        let best_move = mcts.best_move(&state, 1000);
+        let best_move = mcts.best_move(&state, 1000, 42);
 
         // Should prefer playing the pair (higher value)
         if let BalatroMove::Play(played) = best_move {
@@ -644,7 +651,7 @@ mod tests {
         let state = BalatroState::new(100, 0, 3, 4, hand, deck);
 
         let mut mcts = MonteCarloTreeSearch::new(1.41);
-        let _ = mcts.best_move(&state, 500);
+        let _ = mcts.best_move(&state, 500, 42);
 
         let stats = mcts.last_search_stats();
         assert!(stats.total_simulations >= 500);
@@ -667,7 +674,7 @@ mod tests {
         let state = BalatroState::new(100, 0, 3, 4, hand, deck);
 
         let mut mcts = MonteCarloTreeSearch::new(1.41);
-        let _ = mcts.best_move(&state, 500);
+        let _ = mcts.best_move(&state, 500, 42);
 
         let top = mcts.top_moves(5);
         // Verify sorted by visits descending
@@ -688,7 +695,7 @@ mod tests {
         let state = BalatroState::new(200, 0, 3, 4, hand, deck);
 
         let mut mcts = MonteCarloTreeSearch::new(1.41);
-        let _ = mcts.best_move(&state, 100);
+        let _ = mcts.best_move(&state, 100, 42);
 
         // With proper UCB1, multiple moves should be explored
         let moves_explored = mcts.merged_stats.values().filter(|s| s.visits > 0).count();
@@ -792,7 +799,7 @@ mod tests {
         // Run with hopeless pruning enabled
         let hopeless_config = HopelessConfig::new(0.01, 0.95, 5);
         let mut mcts = MonteCarloTreeSearch::with_options(1.41, hopeless_config);
-        let _ = mcts.best_move(&state, 1000);
+        let _ = mcts.best_move(&state, 1000, 42);
 
         let stats = mcts.last_search_stats();
         // With pruning, we should have skipped some branches
@@ -800,4 +807,35 @@ mod tests {
         assert!(stats.total_simulations >= 1000);
     }
 
+    #[test]
+    fn test_mcts_seed_makes_search_reproducible() {
+        // Two searches with the same seed and the same simulation count must
+        // produce the same move and the same root-stat distribution.
+        use Rank::*;
+        use Suit::*;
+
+        let hand = cs(&[
+            (Spades, Two),
+            (Hearts, Three),
+            (Clubs, Four),
+            (Diamonds, Five),
+            (Hearts, Six),
+            (Spades, Seven),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        let state = BalatroState::new(500, 0, 3, 4, hand, deck);
+
+        let mut a = MonteCarloTreeSearch::with_options(1.41, HopelessConfig::default());
+        a.set_single_threaded(true);
+        let mv_a = a.best_move(&state, 500, 12345);
+        let visits_a: u32 = a.merged_stats.values().map(|s| s.visits).sum();
+
+        let mut b = MonteCarloTreeSearch::with_options(1.41, HopelessConfig::default());
+        b.set_single_threaded(true);
+        let mv_b = b.best_move(&state, 500, 12345);
+        let visits_b: u32 = b.merged_stats.values().map(|s| s.visits).sum();
+
+        assert_eq!(mv_a, mv_b, "same seed must yield same move");
+        assert_eq!(visits_a, visits_b, "same seed must yield same total visits");
+    }
 }

@@ -90,13 +90,19 @@ fn mask_to_index(mask: u64, hand_size: usize) -> usize {
     index
 }
 
+/// Look up the hand type for a card set. Panics if `cards` is empty or has
+/// more than 5 cards — every caller in this crate constrains hand size to
+/// 1..=5, so an out-of-range input means there's a real bug to fix, not a
+/// case to silently degrade to HighCard.
 #[inline(always)]
 pub fn lookup_hand_type(cards: CardSet) -> HandType {
     let len = cards.len();
-    if len == 0 || len > 5 {
-        return HandType::HighCard;
-    }
-    
+    assert!(
+        (1..=5).contains(&len),
+        "lookup_hand_type requires 1..=5 cards, got {}",
+        len
+    );
+
     let index = mask_to_index(cards.0, len);
     let hand_type_val = match len {
         1 => HAND_TYPES_1[index],
@@ -109,13 +115,18 @@ pub fn lookup_hand_type(cards: CardSet) -> HandType {
     HandType::from_u8(hand_type_val)
 }
 
+/// Look up the subset of `cards` that actually scores. Returns `None` only
+/// when the LUT records no scoring cards for this combination; panics on
+/// out-of-range hand sizes (see `lookup_hand_type`).
 #[inline(always)]
 pub fn lookup_scoring_cards(cards: CardSet, _hand_type: HandType) -> Option<CardSet> {
     let len = cards.len();
-    if len == 0 || len > 5 {
-        return None;
-    }
-    
+    assert!(
+        (1..=5).contains(&len),
+        "lookup_scoring_cards requires 1..=5 cards, got {}",
+        len
+    );
+
     let index = mask_to_index(cards.0, len);
     let scoring_mask = match len {
         1 => SCORING_MASKS_1[index],
@@ -125,7 +136,7 @@ pub fn lookup_scoring_cards(cards: CardSet, _hand_type: HandType) -> Option<Card
         5 => SCORING_MASKS_5[index],
         _ => unreachable!(),
     };
-    
+
     if scoring_mask == 0 {
         None
     } else {
@@ -133,13 +144,17 @@ pub fn lookup_scoring_cards(cards: CardSet, _hand_type: HandType) -> Option<Card
     }
 }
 
+/// Look up the score for a hand. Panics on out-of-range hand sizes
+/// (see `lookup_hand_type`).
 #[inline(always)]
 pub fn lookup_score(cards: CardSet) -> u16 {
     let len = cards.len();
-    if len == 0 || len > 5 {
-        return 0;
-    }
-    
+    assert!(
+        (1..=5).contains(&len),
+        "lookup_score requires 1..=5 cards, got {}",
+        len
+    );
+
     let index = mask_to_index(cards.0, len);
     match len {
         1 => SCORES_1[index],

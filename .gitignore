@@ -2,5 +2,5 @@
 .DS_Store
 experiments/wt/*/
 !experiments/wt/.gitkeep
-experiments/results/*.json
+experiments/results/*
 !experiments/results/.gitkeep

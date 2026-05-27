@@ -1,19 +1,12 @@
-use crate::game::{BalatroState, Outcome};
-use crate::low_level::CardSet;
-use crate::played_hand::HandType;
+use balatro::game::{self, BalatroState, Outcome};
+use balatro::low_level::CardSet;
+use balatro::mcts;
+use balatro::played_hand::HandType;
 use clap::Parser;
 use itertools::Itertools;
 use rand::RngCore;
 use std::time::Duration;
 use wyrand::WyRand;
-
-mod card;
-mod game;
-pub mod hand_lut;
-mod hand_types;
-mod low_level;
-mod mcts;
-mod played_hand;
 
 #[derive(Parser, Debug)]
 #[command(name = "balatro")]

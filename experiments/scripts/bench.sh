@@ -4,22 +4,29 @@
 # Serializes via a system-wide directory lock so concurrent worktrees queue
 # rather than fight for cores.
 #
-# Usage: bench.sh <binary> <tag> [scenario...]
-#   <binary>   Path to the balatro binary to benchmark.
-#   <tag>      Short identifier for the result filenames (e.g. "baseline-eb90ab4").
-#   scenario   One or more scenario names from experiments/scripts/scenarios.sh.
-#              Default: all defined scenarios.
+# Usage: bench.sh <target-dir> <tag> [scenario...]
+#   <target-dir>  Directory containing the release binaries:
+#                   balatro, bench-step, play-many
+#                 (typically `./target/release` or
+#                 `experiments/wt/NNN-slug/target/release`).
+#   <tag>         Short identifier for result filenames
+#                 (e.g. "baseline-eb90ab4" or "001-fooopt").
+#   scenario      One or more scenario names from scenarios.sh, or `e1`
+#                 to run the win-rate sweep across all three targets.
+#                 Default: all S1/S2 scenarios plus e1.
 #
-# Output: experiments/results/<tag>-<scenario>.json (hyperfine --export-json)
+# Output:
+#   experiments/results/<tag>-<scenario>.json        (hyperfine JSON for S1/S2)
+#   experiments/results/<tag>-e1.txt                 (one line per target for E1)
 
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
-  echo "Usage: $0 <binary> <tag> [scenario...]" >&2
+  echo "Usage: $0 <target-dir> <tag> [scenario...]" >&2
   exit 64
 fi
 
-BIN="$1"; shift
+TARGET_DIR="$1"; shift
 TAG="$1"; shift
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -31,19 +38,24 @@ LOCKDIR=/tmp/balatro-bench.lockdir
 source "$SCRIPTS_DIR/scenarios.sh"
 
 if [[ $# -eq 0 ]]; then
-  SETS=("${DEFAULT_SCENARIOS[@]}")
+  SETS=("${DEFAULT_SCENARIOS[@]}" e1)
 else
   SETS=("$@")
 fi
 
 mkdir -p "$RESULTS"
 
-if [[ ! -x "$BIN" ]]; then
-  echo "binary not found or not executable: $BIN" >&2
-  exit 66
-fi
+BIN_MAIN="$TARGET_DIR/balatro"
+BIN_STEP="$TARGET_DIR/bench-step"
+BIN_PLAY="$TARGET_DIR/play-many"
 
-# Hyperfine settings: 3 warmups, 30 runs, JSON export.
+for B in "$BIN_MAIN" "$BIN_STEP" "$BIN_PLAY"; do
+  if [[ ! -x "$B" ]]; then
+    echo "missing binary: $B (run \`cargo build --release\` in $TARGET_DIR/..)" >&2
+    exit 66
+  fi
+done
+
 WARMUP=3
 RUNS=30
 
@@ -55,7 +67,6 @@ acquire_lock() {
     fi
     sleep 2
     waited=$((waited + 2))
-    # Stale-lock recovery: if the lock is older than 1 hour, force-release.
     if [[ $waited -gt 60 ]]; then
       local age
       age=$(( $(date +%s) - $(stat -f %m "$LOCKDIR" 2>/dev/null || echo 0) ))
@@ -70,17 +81,45 @@ trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT
 acquire_lock
 echo "[bench] lock acquired"
 
-for SCENARIO in "${SETS[@]}"; do
-  ARGS_VAR="SCENARIO_${SCENARIO}"
-  if [[ -z "${!ARGS_VAR:-}" ]]; then
-    echo "unknown scenario: $SCENARIO" >&2
+run_e1() {
+  local out="$RESULTS/${TAG}-e1.txt"
+  : >"$out"
+  echo "[bench] $TAG :: e1 (sims=$BUDGET_E1_SIMS N=$BUDGET_E1_SEEDS)"
+  for T in "${E1_TARGETS[@]}"; do
+    echo "[bench]   target=$T"
+    "$BIN_PLAY" \
+      --target-score "$T" \
+      --num-simulations "$BUDGET_E1_SIMS" \
+      --num-seeds "$BUDGET_E1_SEEDS" \
+      | tee -a "$out"
+  done
+}
+
+run_hyperfine() {
+  local scenario="$1"
+  local args_var="SCENARIO_${scenario//-/_}"
+  if [[ -z "${!args_var:-}" ]]; then
+    echo "unknown scenario: $scenario" >&2
     exit 66
   fi
-  ARGS="${!ARGS_VAR}"
-  OUT="$RESULTS/${TAG}-${SCENARIO}.json"
-  echo "[bench] $TAG :: $SCENARIO :: $ARGS"
-  hyperfine -w "$WARMUP" -m "$RUNS" --export-json "$OUT" \
-    "$BIN $ARGS"
+  local args="${!args_var}"
+  local bin
+  case "$scenario" in
+    step-*) bin="$BIN_STEP" ;;
+    game-*) bin="$BIN_MAIN" ;;
+    *) echo "scenario $scenario has no binary mapping" >&2; exit 66 ;;
+  esac
+  local out="$RESULTS/${TAG}-${scenario}.json"
+  echo "[bench] $TAG :: $scenario :: $bin $args"
+  hyperfine -w "$WARMUP" -m "$RUNS" --export-json "$out" "$bin $args"
+}
+
+for SCENARIO in "${SETS[@]}"; do
+  if [[ "$SCENARIO" == "e1" ]]; then
+    run_e1
+  else
+    run_hyperfine "$SCENARIO"
+  fi
 done
 
 echo "[bench] done"

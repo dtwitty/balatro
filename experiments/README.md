@@ -10,12 +10,16 @@ inconclusive). Layout is modeled on `~/experimental/rust-sudoku/experiments/`.
 experiments/
   001-foo.md            # one markdown per experiment
   002-bar.md
+  BASELINE.md           # current S1/S2/E1 numbers
+  PROFILE.md            # current samply hotspot snapshot
   scripts/
     bench.sh            # hyperfine wrapper + play-many sweep + lock
     scenarios.sh        # named CLI args + the E1 budget constants
     compare.py          # Welch's t-test on two hyperfine JSONs (S1/S2)
     compare-e1.py       # two-proportion z-test on two play-many runs
-  results/              # bench output (.gitignored)
+    profile.sh          # samply wrapper (records .json.gz + .syms.json sidecar)
+    samply_top.py       # text top-N by self / inclusive time
+  results/              # bench + profile output (.gitignored)
   wt/                   # per-experiment git worktrees (.gitignored)
 ```
 
@@ -111,22 +115,66 @@ the 95% CI half-width is ~5 pp at p=0.5 and narrower at the extremes.
    experiments. If dropped, leave the file as a record and prune the
    worktree.
 
+## Profiling
+
+`scripts/profile.sh` wraps [`samply`](https://github.com/mstange/samply)
+to record sampling profiles of the bench scenarios. A profile **answers
+where time goes** for one configuration; the bench harness **answers
+whether a change moved the needle.** Reach for samply before designing
+a new performance experiment; reach for the bench harness after
+implementing one.
+
+```
+# 1. Build with debug info (line-tables-only — same codegen as release).
+cargo build --profile profiling           # produces target/profiling/
+
+# 2. Record a profile for one scenario. Default 4000 Hz × 10 iterations.
+experiments/scripts/profile.sh \
+  ./target/profiling baseline step-mid
+
+# 3a. Text top-N by self time and inclusive time.
+experiments/scripts/samply_top.py \
+  experiments/results/profile-baseline-step-mid.json.gz
+
+# 3b. Or open the Firefox profiler UI.
+samply load experiments/results/profile-baseline-step-mid.json.gz
+```
+
+The `--unstable-presymbolicate` flag is passed automatically by
+`profile.sh`, so a `<profile>.syms.json` sidecar is written next to the
+profile and `samply_top.py` resolves frames without needing the UI.
+Both files are gitignored under `results/`; the committed snapshot
+lives in `PROFILE.md`.
+
+Use `--filter <substring>` on `samply_top.py` to drill into one
+namespace (e.g., `--filter hashbrown` to inspect the outer-tree probe
+cost in isolation).
+
 ## Performance backlog
 
-In rough order of expected return on investment. Each row becomes an
-experiment when picked up.
+Rough order of expected return on investment, **reordered by profile
+data** (see `PROFILE.md` for the current self-time breakdown). Each row
+becomes an experiment when picked up.
 
-| # | Item | Source |
-| --- | --- | --- |
-| P1 | Eliminate `Vec::with_capacity(220)` allocation in `legal_moves` (hot path) | review |
-| P2 | Avoid duplicate hand-type / score LUT lookups between `legal_moves` and `simulate` | review |
-| P3 | Reuse MCTS subtree across turns instead of rebuilding from scratch | review |
-| P4 | Drop unused `dashmap` / `parking_lot` deps | review |
-| P5 | Raise `Worker` tree pre-allocation above 4096 | review |
-| P6 | Try BMI2 `PDEP` path in `select()` | review |
-| P7 | Compress 5-card LUTs (relative-positions encoding) | review |
-| P8 | Single iterator for `hands()` instead of 5-way chain | review |
-| P9 | One-pass `lookup_all` returning (type, scoring, score) | review |
-| P10 | Collapse `--single-threaded` flag into `--num-threads 1` | review |
+| # | Item | Hotspot (%self) | Why this rank |
+| --- | --- | --- | --- |
+| P9 | One-pass `lookup_all` returning (type, scoring, score); share between `legal_moves` and `simulate`'s instant-win check | ~60% (`legal_moves` + `score_hand`) | Merges the two LUT-driven loops that together dominate the profile. Same code touches both top-two self-time entries. |
+| P11 | Cache `legal_moves` output (move list + per-move hand_type + score) on `TreeNode` on first visit; reuse on every revisit (new) | up to 60% of legal-moves cost on revisits | Most states get many visits; recomputing `hand.hands() × LUT` per visit is the easiest win. Pairs with P9. |
+| P2 | Avoid duplicate hand-type / score LUT lookups between `legal_moves` and `simulate` (instant-win) | ~8% (`score_hand` self) | Stand-alone slice of P9 if we'd rather ship a smaller change first. |
+| P3 | Reuse MCTS subtree across turns instead of rebuilding from scratch | not visible in S2 — game-level | Doesn't show in per-call profile (rebuilds happen between `best_move` calls), but expected ~2× on game-mid / E1. |
+| P7 | Compress / reshape 5-card LUTs for better L2 fit | folded into legal_moves & score_hand (~60%) | Only worth it once we've cut LUT call counts; until then more lookups, not fewer, dominate. |
+| P8 | Single iterator for `hands()` instead of 5-way `Chain` | folded into legal_moves (~53%) | Removes branch-predictor pressure inside the legal-moves loop. Smaller piece than P9/P11. |
+| P12 | Tighter dominance filter in `legal_moves` (drop Pairs when Trips of same rank exist; drop sub-set Plays of any existing Flush) (new) | shrinks legal-moves output → drops simulate UCB loop cost | Linear-in-output: smaller move set ⇒ less per-visit work everywhere. May also help E1 by concentrating visits. |
+| ~~P1~~ | ~~Eliminate `Vec::with_capacity(220)` allocation~~ | ~0.5% (allocator total) | **Tested in 005: regressed −48% to −59%.** Alloc isn't the cost. See `005-legal-moves-alloc.md`. |
+| P5 | Raise `Worker` tree pre-allocation above 4096 | 0.7% (`reserve_rehash` self) | Marginal — even eliminating rehash entirely saves <1%. |
+| P6 | BMI2 `PDEP` path in `select()` | ~0.05% (`apply_move` self) | Inside `apply_move` which is 0.2% total. Effectively zero ceiling. |
+| P4 | Drop unused `dashmap` / `parking_lot` deps | n/a | Cargo hygiene, not perf. Move to `BACKLOG.md`. |
+| P10 | Collapse `--single-threaded` flag into `--num-threads 1` | n/a | UX hygiene, not perf. Move to `BACKLOG.md`. |
+
+The HashMap-related work the earlier backlog implied was load-bearing
+(probes, rehash, get_mut) is, in aggregate, **~2% of self time** —
+not worth a structural refactor. The actual bottleneck is the
+LUT-driven hand enumeration; everything that doesn't touch that
+plateau is a marginal change.
 
 Maintenance items (non-perf) live in `BACKLOG.md` at the repo root.

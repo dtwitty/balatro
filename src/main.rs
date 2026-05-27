@@ -30,7 +30,7 @@ struct Args {
     #[arg(long, conflicts_with = "num_simulations", help = "Max thinking time in seconds per move")]
     max_thinking_time: Option<f64>,
 
-    #[arg(long, default_value_t = 1.41, help = "MCTS exploration constant (must be > 0)")]
+    #[arg(long, default_value_t = 0.5, help = "MCTS exploration constant (must be > 0); 0.5 is the experiment-010 optimum")]
     exploration_constant: f64,
 
     #[arg(long, help = "Random seed for reproducibility")]

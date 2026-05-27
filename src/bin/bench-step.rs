@@ -36,7 +36,7 @@ struct Args {
     #[arg(long, default_value_t = 5_000)]
     num_simulations: usize,
 
-    #[arg(long, default_value_t = 1.41)]
+    #[arg(long, default_value_t = 0.5)]
     exploration_constant: f64,
 
     #[arg(long, default_value_t = true)]

@@ -15,6 +15,11 @@ path (`mcts.rs`, `game.rs`, `low_level.rs`). Profile recorded with
 `cargo build --profile profiling` (release codegen + line-tables-only
 DWARF).
 
+Post-010 (adoption of `c = 0.5`) doesn't change this snapshot: the
+exploration constant only multiplies one term in the UCB formula and
+doesn't materially change tree shape (118,719 vs 118,680 nodes at
+step-mid). Re-record after any change that touches per-call work.
+
 ## Machine
 
 Macbook Pro 2021, M1 Pro, 32 GB. macOS Darwin 25.5.0. samply 0.13.1.
@@ -71,6 +76,32 @@ Total samples per scenario: 3,965 (step-easy) / 18,185 (step-mid) /
    magnitude but the relative breakdown is the same. This means: a
    change that wins on one will win on all, and we don't need to
    over-tune per-scenario.
+
+## Tree topology (from `--verbose`, step-mid)
+
+```
+[MCTS] Search complete: 20000 simulations in 0.47s (42543 sims/sec)
+[MCTS] Tree stats: 118680 total nodes, 20115 transposition hits
+```
+
+- **118,680 unique tree nodes** for 20,000 sims at ~6 levels deep ≈
+  138,795 state visits total.
+- **Transposition rate ≈ 14.5%** (20,115 / 138,795). The stochastic
+  deck-draw transition makes the state space huge; most descents land
+  in a state the worker has never seen.
+
+This bounds what state-keyed memoization can win. **Caching `legal_moves`
+output per node has a ceiling of ~14.5% × 53% ≈ 8% of total wall-clock**
+(experiments 007 / 008 / 009 — all dropped). The other 85% of
+`legal_moves` self-time comes from first-visit work that no per-state
+cache can eliminate.
+
+The real opportunities are therefore:
+- **Lower the per-first-visit cost** of `legal_moves` itself
+  (LUT consolidation, custom hand iterator, tighter dominance filter).
+- **Shrink the first-visit population** structurally — open-loop or
+  determinized MCTS shares one realization of the chance node across
+  sims, raising the transposition rate from ~15% toward 100%.
 
 See `README.md` "Performance backlog" for the re-ranking these
 findings drive.

@@ -47,6 +47,15 @@ BUDGET_E1_SIMS=5000
 BUDGET_E1_SEEDS=400
 E1_TARGETS=(500 1000 1200)
 
+# --- E1 high-budget tier (e1-high) -----------------------------------------
+#
+# Higher sim budget for algorithm experiments that need the AI to be near its
+# converged behavior (e.g., does an exploration strategy still help when each
+# root move gets 200+ visits instead of ~25?). Costs ~6 min on its own —
+# only run when an experiment is explicitly suspected to be sim-budget-bound.
+BUDGET_E1_SIMS_HIGH=50000
+BUDGET_E1_SEEDS_HIGH=200
+
 # --- Defaults consumed by bench.sh -------------------------------------------
 
 # Which S2 / S1 scenarios bench.sh runs when no list is given.

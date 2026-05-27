@@ -82,15 +82,16 @@ acquire_lock
 echo "[bench] lock acquired"
 
 run_e1() {
-  local out="$RESULTS/${TAG}-e1.txt"
+  local tag="$1"; local sims="$2"; local seeds="$3"
+  local out="$RESULTS/${TAG}-${tag}.txt"
   : >"$out"
-  echo "[bench] $TAG :: e1 (sims=$BUDGET_E1_SIMS N=$BUDGET_E1_SEEDS)"
+  echo "[bench] $TAG :: $tag (sims=$sims N=$seeds)"
   for T in "${E1_TARGETS[@]}"; do
     echo "[bench]   target=$T"
     "$BIN_PLAY" \
       --target-score "$T" \
-      --num-simulations "$BUDGET_E1_SIMS" \
-      --num-seeds "$BUDGET_E1_SEEDS" \
+      --num-simulations "$sims" \
+      --num-seeds "$seeds" \
       | tee -a "$out"
   done
 }
@@ -115,11 +116,11 @@ run_hyperfine() {
 }
 
 for SCENARIO in "${SETS[@]}"; do
-  if [[ "$SCENARIO" == "e1" ]]; then
-    run_e1
-  else
-    run_hyperfine "$SCENARIO"
-  fi
+  case "$SCENARIO" in
+    e1)      run_e1 e1      "$BUDGET_E1_SIMS"      "$BUDGET_E1_SEEDS" ;;
+    e1-high) run_e1 e1-high "$BUDGET_E1_SIMS_HIGH" "$BUDGET_E1_SEEDS_HIGH" ;;
+    *)       run_hyperfine "$SCENARIO" ;;
+  esac
 done
 
 echo "[bench] done"

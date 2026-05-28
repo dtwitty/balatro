@@ -1,9 +1,10 @@
 # 013 — lex-mcts (three rules)
 
-**Status**: **inconclusive** — none of the three rules cleanly improve on
-baseline under the user's stated priority order (`win > fewer hands >
-fewer discards`). LexElim is harmless but inert at default `λ = 0`.
-TLO and PF-LEX move secondaries but cost win rate at the easy target.
+**Status**: **dropped** — the τ-sweep (TLO) and λ-sweep (LexElim)
+follow-up confirms that the wrong-direction primary/secondary trade is
+structural, not a tuning artefact. The in-tree lex preference can move
+secondaries but only by spending win rate the user's priority order
+forbids. See "Follow-up sweeps" below for the τ / λ data.
 
 **Branch / worktree**: `worktree-013-lex-mcts` at
 `.claude/worktrees/013-lex-mcts`.
@@ -184,25 +185,122 @@ experiment didn't run.
   see only non-hopeless candidates; the primary-objective Wilson
   prune kicks in before lex tie-breaking. No special-casing needed.
 
-### Follow-up experiments worth running
+## Follow-up sweeps
 
-- **τ-sweep for TLO.** `τ_win ∈ {0.95, 0.97, 0.99}` × secondary τ to
-  find the threshold where hands-savings persists with no win-rate
-  regression.
-- **λ-sweep for LexElim.** `λ ∈ {0.0, 0.5, 1.0, 2.0}` to find the
-  slack escalation that actually produces secondary movement
-  without breaking the primary.
-- **Vector-reward profiling.** S2 spot-check to measure the
-  per-call cost overhead of the vector backprop. None of the runs
-  above were perf-suspect (E1 wall-clock was within `N×t_per_game`
-  noise) but a clean number for `bench-step` would let us baseline
-  whether to gate the aux tracking behind a runtime flag.
+After the initial three-rule comparison, two natural tuning sweeps
+remained: TLO's τ_win and LexElim's λ. The user authorized both. The
+results below revise the verdict from "inconclusive at defaults" to
+"dropped — wrong-direction trade is structural."
 
-The default master continues to use `LexRule::Scalar` (bit-for-bit
-identical to pre-013 behavior). The infrastructure stays in the
-worktree only — none of these is ready to adopt to master.
+### LexElim λ sweep (N=400)
+
+| λ   | t=500 win% / hands | t=1000 win% / hands | t=1200 win% / hands |
+|----:|-------------------:|--------------------:|--------------------:|
+| 0.0 | 97.00 / 3.054      | 18.50 / 2.865       | 10.75 / 2.930       |
+| 0.5 | 97.00 / 3.054      | 18.50 / 2.865       | 10.75 / 2.930       |
+| 1.0 | 97.00 / 3.054      | 18.50 / 2.865       | 10.75 / 2.930       |
+| 2.0 | 97.00 / 3.054      | 18.50 / 2.865       | 10.75 / 2.930       |
+
+**Bit-identical results across all four λ values** — including
+discards_on_win, omitted for space. This confirms the structural
+analysis: at typical MCTS visit counts (`n ≈ 50–200`), Hoeffding
+half-width `c(a) = √(4·ln(6Kmn/δ)/n) ≈ 1.5–2.5` exceeds the reward
+bound `[0, 1]`. The base slack `Λ_0·c(a_t) = 2·c(a_t)` already
+guarantees every candidate clears every priority's elimination
+threshold, so `λ`'s slack-escalation factor never triggers a
+distinguishing filter. LexElim's per-priority filter is decorative
+under our visit budget.
+
+### TLO τ_win sweep (N=1200)
+
+Baseline (`scalar`) at N=1200: t=500 → 97.67%, hands=3.128; t=1000 →
+16.83%, hands=2.950; t=1200 → 9.25%, hands=3.000.
+
+| τ_win | Target | Win%  | Δpp (p)         | hands_on_win | Δh    | discards_on_win | Δd    |
+|------:|-------:|------:|----------------:|-------------:|------:|----------------:|------:|
+| 0.95  |    500 | 96.42 | -1.25 (0.07)    | **2.845**    | -0.28 | 1.863           | +0.36 |
+| 0.95  |   1000 | 16.83 |  0.00 (1.00)    | 2.936        | -0.01 | 2.649           | +0.07 |
+| 0.95  |   1200 | 11.50 | **+2.25 (0.07)**| 2.928        | -0.07 | 2.580           | -0.04 |
+| 0.97  |    500 | 96.83 | -0.84 (0.21)    | **2.857**    | -0.27 | 1.833           | +0.33 |
+| 0.97  |   1000 | 17.42 | +0.58 (0.54)    | 3.086        | +0.14 | 2.598           | +0.02 |
+| 0.97  |   1200 | 10.33 | +1.08 (0.37)    | 2.984        | -0.02 | 2.573           | -0.05 |
+| 0.99  |    500 | 96.58 | -1.08 (0.11)    | **2.881**    | -0.25 | 1.756           | +0.25 |
+| 0.99  |   1000 | 16.92 | +0.08 (0.94)    | 3.089        | +0.14 | 2.645           | +0.07 |
+| 0.99  |   1200 | 10.08 | +0.83 (0.49)    | 3.025        | +0.02 | 2.628           | +0.01 |
+
+**Observation: the magnitude of the primary/secondary trade is
+roughly constant across τ.** Tightening τ from 0.95 → 0.99 was meant
+to reduce the win-rate cost by triggering lex tie-breaks less often.
+It doesn't:
+
+- At `t=500`, all three τ values save 0.25–0.28 hands (highly
+  significant — `n ≈ 1160` wins, std-err of difference ≈ 0.04,
+  z ≈ 6+).
+- At `t=500`, all three τ values cost 0.84–1.25pp win rate (none
+  individually clears p < 0.05, but the consistent sign across three
+  configurations is evidence of a real small effect rather than three
+  independent noisy estimates).
+
+Why τ doesn't help: at well-explored winning subtrees, the UCB upper
+bound on `win` saturates close to 1.0 (it's bounded above by `1 +
+c·√(ln N / n)`, and once a child has 100+ visits with high win rate
+the bonus is tiny). Children regularly clear `τ_win = 0.99`, so the
+tie-break activates regardless of how strict τ_win is. The trade-off
+isn't sensitive to the threshold — it's sensitive to the *number of
+candidates* that the lex tie-break sees at all, and that's
+determined by the tree depth and visit budget, not by τ.
+
+### Revised verdict — dropped
+
+The follow-up sweeps shift the conclusion from "inconclusive" to
+"dropped":
+
+- **LexElim** is a true no-op at any λ. Tuning won't fix it.
+- **TLO** has a real, durable hands-savings effect, but the
+  accompanying win-rate cost is also durable and present at every τ
+  we tested. Tightening τ doesn't break the linkage.
+- **PF-LEX** was already dropped in the main verdict (clearer
+  win-rate violation than TLO).
+
+The structural lesson: at MCTS-visit-count operating points (5000
+sims/decision, 100k–200k tree nodes), per-component bounds suitable
+for bandit BAI (Hoeffding, Wilson) are too wide to differentiate
+candidates on the primary, so any time the secondaries get to vote
+they meaningfully bias the result. **The user's stated priority
+order is incompatible with native in-tree lex selection at this sims
+budget** — a higher sim budget might tighten the bounds enough to
+make the secondary tie-breaks rare, but that's no longer "lex
+selection inside MCTS", it's "lex selection at sims approaching the
+exact-search limit."
+
+The post-hoc display approach we reverted earlier is, in retrospect,
+the right floor: it expresses the lex preference at the moment of
+commitment (where MCTS has the most information) without distorting
+exploration. The Wilson-CI-as-slack variant suggested in the
+literature review would be the right ceiling. Both stay scalar inside
+the tree.
+
+### What remains useful from this experiment
+
+- **Vector-reward backprop infrastructure.** `NodeStats.sum_aux`,
+  `Worker::inv_root_*`, `terminal_vec`. If we ever want to expose
+  `mean_hands_used_on_win` / `mean_discards_used_on_win` for display
+  or post-hoc filtering (the slack-lex direction), this code is
+  ready in the worktree.
+- **Extended `play-many` reporting.** `hands_on_win` and
+  `discards_on_win` columns make every future E1 sweep secondary-aware
+  with no extra code.
+- **The four-rule selection dispatch.** Future lex experiments
+  (e.g., the slack-lex direction) can hang off `LexRule` without
+  re-litigating the vector-reward plumbing.
+
+None of this is adopted to master. The infrastructure ships in the
+worktree as a documented dead-end with the receipts to prove it.
 
 ## Raw results
 
-- N=400 sweep: `experiments/results/013-e1-n400.txt`
-- N=1200 confirmation: `experiments/results/013-e1-n1200.txt`
+- Initial 4-rule sweep, N=400: `experiments/results/013-e1-n400.txt`
+- Initial 4-rule confirmation, N=1200: `experiments/results/013-e1-n1200.txt`
+- TLO τ_win sweep, N=400: `experiments/results/013b-tlo-tau.txt`
+- TLO τ_win confirmation, N=1200: `experiments/results/013b-tlo-tau-n1200.txt`
+- LexElim λ sweep, N=400: `experiments/results/013b-lexelim-lambda.txt`

@@ -20,6 +20,13 @@ exploration constant only multiplies one term in the UCB formula and
 doesn't materially change tree shape (118,719 vs 118,680 nodes at
 step-mid). Re-record after any change that touches per-call work.
 
+Post-011 (single-state-machine `HandsIterator`) shifts the breakdown
+slightly: `legal_moves` 52.6% → 51.1%, `simulate` 34.4% → 34.9%,
+`score_hand` 8.1% → 8.4%. The structural picture (LUT hand enumeration
+dominates; HashMap is noise) is unchanged. Absolute time inside
+`legal_moves` and `simulate` is materially smaller — that's where the
+~5–10% wall-clock win at step-mid / step-hard / game-mid comes from.
+
 ## Machine
 
 Macbook Pro 2021, M1 Pro, 32 GB. macOS Darwin 25.5.0. samply 0.13.1.

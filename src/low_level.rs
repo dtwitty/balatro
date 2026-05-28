@@ -111,12 +111,8 @@ impl CardSet {
         CombinationIterator::new(self.0, N)
     }
 
-    pub fn hands(self) -> impl Iterator<Item = CardSet> + Clone {
-        self.combinations::<1>()
-            .chain(self.combinations::<2>())
-            .chain(self.combinations::<3>())
-            .chain(self.combinations::<4>())
-            .chain(self.combinations::<5>())
+    pub fn hands(self) -> HandsIterator {
+        HandsIterator::new(self.0)
     }
 
     // Returns a random hand of up to 5 cards from the set.
@@ -232,6 +228,92 @@ impl Iterator for CombinationIterator {
             self.done = true;
         } else {
             self.combination = next;
+        }
+
+        Some(result)
+    }
+}
+
+/// Single-state-machine iterator over all 1-to-5 card subsets of a
+/// `CardSet`. Equivalent to `combinations::<1>().chain(<2>).chain(<3>)
+/// .chain(<4>).chain(<5>)` but with one `done` flag and one Gosper
+/// state instead of a 5-deep `Chain` type. See experiment 011.
+#[derive(Debug, Clone, Copy)]
+pub struct HandsIterator {
+    mask: u64,
+    n: u8,           // popcount of mask, cached
+    k: u8,           // current hand size (1..=5)
+    combination: u64,
+    done: bool,
+}
+
+impl HandsIterator {
+    #[inline]
+    fn new(mask: u64) -> Self {
+        let n = mask.count_ones() as u8;
+        if n == 0 {
+            return Self { mask, n, k: 6, combination: 0, done: true };
+        }
+        // Start at k=1; n >= 1 is guaranteed above so k <= n.
+        Self {
+            mask,
+            n,
+            k: 1,
+            combination: 1, // (1 << 1) - 1
+            done: false,
+        }
+    }
+
+    /// Map the current `combination` bits onto card positions from
+    /// `mask`. Same algorithm as `CombinationIterator::to_cardset`.
+    #[inline(always)]
+    fn to_cardset(&self) -> CardSet {
+        let mut result = 0u64;
+        let mut comb = self.combination;
+        let mut remaining_mask = self.mask;
+
+        while comb != 0 {
+            let lowest_bit = remaining_mask & remaining_mask.wrapping_neg();
+            let select_mask = (comb & 1).wrapping_neg();
+            result |= lowest_bit & select_mask;
+            remaining_mask ^= lowest_bit;
+            comb >>= 1;
+        }
+
+        CardSet(result)
+    }
+}
+
+impl Iterator for HandsIterator {
+    type Item = CardSet;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+
+        let result = self.to_cardset();
+
+        // Try Gosper advance within the current k.
+        let smallest = self.combination & self.combination.wrapping_neg();
+        let ripple = self.combination.wrapping_add(smallest);
+        let ones = self.combination ^ ripple;
+        let ones = (ones >> 2) / smallest;
+        let next_comb = ripple | ones;
+
+        if next_comb < (1u64 << self.n) {
+            self.combination = next_comb;
+            return Some(result);
+        }
+
+        // Current k exhausted — advance to the next valid k. We stop
+        // at k > 5 (the game cap) or k > n (not enough cards left).
+        self.k += 1;
+        if self.k > 5 || self.k > self.n {
+            self.done = true;
+        } else {
+            self.combination = (1u64 << self.k) - 1;
         }
 
         Some(result)

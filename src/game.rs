@@ -46,6 +46,11 @@ pub enum BalatroMove {
 }
 
 impl BalatroState {
+    /// `#[inline(never)]` for profile clarity — called once at the top of
+    /// every `Worker::simulate` invocation; folding it into simulate hides
+    /// the outcome-check cost. Tiny body, so call overhead is the only
+    /// extra cost.
+    #[inline(never)]
     pub fn outcome(&self) -> Outcome {
         if self.score >= self.target_score {
             Outcome::Win
@@ -58,6 +63,12 @@ impl BalatroState {
         }
     }
 
+    /// `#[inline(never)]` for profile clarity — folds otherwise into
+    /// `Worker::simulate`. The iterator returned is still inlined at each
+    /// `.next()` call site; the never-inline only exposes the iterator
+    /// *construction* (cheap) as a frame. Net perf impact is ~zero
+    /// because the construction is one or two stack writes.
+    #[inline(never)]
     pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> {
         // Every hand is emittable as a Play and (if discards remain) as a
         // Discard. The dominated-hand, non-high-card, and single-card-

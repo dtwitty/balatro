@@ -45,6 +45,10 @@ impl NodeStats {
     }
     
     /// Check if this move is "hopeless" - win rate upper bound is below threshold.
+    /// `#[inline(never)]` so its cost shows up as its own frame in profiles;
+    /// otherwise it folds into `Worker::simulate`. One call per child per
+    /// visit, so the call-overhead cost is non-zero but small.
+    #[inline(never)]
     fn is_hopeless(&self, threshold: f64, z: f64, min_visits: u32) -> bool {
         if self.visits < min_visits {
             return false; // Not enough data to conclude hopelessness
@@ -171,6 +175,27 @@ struct Worker {
     instant_losses: u64,
 }
 
+/// UCB1 score for a child: `avg_reward + c * sqrt(ln(N) / n)`. Unvisited
+/// children get `+infinity` so they're prioritized.
+///
+/// `#[inline(never)]` is a diagnostic hint — folded into `Worker::simulate`
+/// otherwise. Called once per child per visit (branching factor × node
+/// count × sims = a lot of calls), so the call-overhead cost is the
+/// thing to watch when interpreting the profile delta.
+#[inline(never)]
+fn ucb_score(stats: Option<&NodeStats>, ln_total: f64, c: f64) -> OrderedFloat<f64> {
+    match stats {
+        None => OrderedFloat(f64::INFINITY),
+        Some(s) if s.visits == 0 => OrderedFloat(f64::INFINITY),
+        Some(s) => {
+            let visits = s.visits as f64;
+            let avg_reward = s.total_reward / visits;
+            let exploration_bonus = c * (ln_total / visits).sqrt();
+            OrderedFloat(avg_reward + exploration_bonus)
+        }
+    }
+}
+
 impl Worker {
     fn new(exploration_constant: f64, hopeless_config: HopelessConfig, seed: u64) -> Self {
         Self {
@@ -252,16 +277,7 @@ impl Worker {
                 }
 
                 let stats = node.children.get(&m);
-                let score = match stats {
-                    None => OrderedFloat(f64::INFINITY),
-                    Some(s) if s.visits == 0 => OrderedFloat(f64::INFINITY),
-                    Some(s) => {
-                        let visits = s.visits as f64;
-                        let avg_reward = s.total_reward / visits;
-                        let exploration_bonus = c * (ln_total / visits).sqrt();
-                        OrderedFloat(avg_reward + exploration_bonus)
-                    }
-                };
+                let score = ucb_score(stats, ln_total, c);
                 
                 // Track best overall move
                 if best_move.map_or(true, |(_, best_score)| score > best_score) {

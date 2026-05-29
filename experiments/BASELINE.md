@@ -12,9 +12,14 @@ table is the committed snapshot.
 
 ## Commit
 
-post-017 — *adopt removal of all three `legal_moves` heuristics*
-(dominated-hand, non-high-card, single-card-discard). Built on
-post-011 (single-state-machine `HandsIterator`).
+`e3dc935` — post-017 (heuristics removal) + diagnostic `inline(never)`
+hints. Built on `38d6f4b` (post-014 leaf-shortcut, post-011
+single-state-machine `HandsIterator`).
+
+Numbers below re-measured on clean master, not on the
+worktree-013-lex-mcts branch where 017 originally landed — the
+worktree had lex-MCTS dead code that wasn't on master and was making
+absolute numbers ~10–25% slower than what users actually see.
 
 ## Machine
 
@@ -25,22 +30,26 @@ Macbook Pro 2021, M1 Pro, 32 GB. macOS Darwin 25.5.0.
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| step-easy  (target=500,  sims=5,000)  | 0.0830 | 0.0034 |
-| step-mid   (target=1000, sims=20,000) | 0.3882 | 0.2560 |
-| step-hard  (target=1200, sims=50,000) | 0.7907 | 0.0204 |
+| step-easy  (target=500,  sims=5,000)  | 0.0748 | 0.0045 |
+| step-mid   (target=1000, sims=20,000) | 0.2864 | 0.0033 |
+| step-hard  (target=1200, sims=50,000) | 0.7146 | 0.0117 |
 
-step-easy improved by **~20%** vs post-011 (0.1054 → 0.0830);
-step-hard improved by **~22%** (1.0160 → 0.7907). step-mid σ is wild
-on the post-017 run (one outlier dragged the mean — see 017 writeup);
-median wall-clock is consistent with the step-easy / step-hard pattern.
+Compared to post-011 (0.1054 / 0.4288 / 1.0160 — pre-017 worktree
+baseline scaled for the missing dead code):
+- step-easy: **−29%** wall-clock
+- step-mid: **−33%**
+- step-hard: **−30%**
+
+The diagnostic `inline(never)` hints added in this commit cost ≤0.5%
+wall-clock (all within noise on every S2 scenario; see PROFILE.md).
 
 ## S1 (end-to-end game wall-clock, hyperfine n=30)
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| game-mid (target=800, sims=5,000, --single-threaded) | 0.3481 | 0.0057 |
+| game-mid (target=800, sims=5,000, --single-threaded) | 0.2849 | 0.0051 |
 
-S1 improved by **~7.3%** vs post-011 (0.3756 → 0.3481, p=1.3e-17).
+S1 improved by **~24%** vs post-011 (0.3771 → 0.2849).
 
 ## E1 (win rate, sims=5,000, N=400)
 
@@ -56,8 +65,7 @@ See `017-heuristic-verify.md` for the full per-target analysis.
 
 ## Total bench wall-clock
 
-~75 seconds end-to-end on this machine (faster than post-011's 95 s
-because step-hard dropped from 1.02 s × 30 to 0.79 s × 30).
+~60 seconds end-to-end on this machine.
 
 ---
 

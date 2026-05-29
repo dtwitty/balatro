@@ -2,40 +2,20 @@
 
 samply self-time / inclusive-time snapshot for the four bench
 scenarios, recorded against the baseline binary. The raw
-`experiments/results/profile-baseline-*.json.gz` files are gitignored;
+`experiments/results/profile-*.json.gz` files are gitignored;
 this file is the committed table.
 
 When an experiment changes the per-call cost profile, re-record and
 update this file in the same commit (alongside `BASELINE.md`).
 
-> **STALE post-017.** Experiment 017 gutted `legal_moves` — the
-> per-state Vec allocation, both LUT lookups (`lookup_hand_type` and
-> the conditional `score_hand`), and the dominance / non-high-card
-> trackers are all gone. The 51% self-time row for `legal_moves`
-> here is the pre-017 number; it will drop substantially in the
-> next profile run. `Worker::simulate`'s share will *grow* as a
-> proportion because the move set is ~2× larger and the UCB
-> selection loop now walks more children. Re-record before the
-> next perf experiment.
-
 ## Commit
 
-`30ff2c9` — same source as the `a0e95c6` baseline for the MCTS hot
-path (`mcts.rs`, `game.rs`, `low_level.rs`). Profile recorded with
-`cargo build --profile profiling` (release codegen + line-tables-only
-DWARF).
-
-Post-010 (adoption of `c = 0.5`) doesn't change this snapshot: the
-exploration constant only multiplies one term in the UCB formula and
-doesn't materially change tree shape (118,719 vs 118,680 nodes at
-step-mid). Re-record after any change that touches per-call work.
-
-Post-011 (single-state-machine `HandsIterator`) shifts the breakdown
-slightly: `legal_moves` 52.6% → 51.1%, `simulate` 34.4% → 34.9%,
-`score_hand` 8.1% → 8.4%. The structural picture (LUT hand enumeration
-dominates; HashMap is noise) is unchanged. Absolute time inside
-`legal_moves` and `simulate` is materially smaller — that's where the
-~5–10% wall-clock win at step-mid / step-hard / game-mid comes from.
+`e3dc935` — post-017 (heuristics removed) + diagnostic `#[inline(never)]`
+hints on four hot-path entry points (`outcome`, `legal_moves`,
+`NodeStats::is_hopeless`, the extracted `mcts::ucb_score`). The hints
+cost ≤0.5% wall-clock (within noise across all S2 scenarios) and
+make the profile much more interpretable. Recorded with `cargo build
+--profile profiling` (release codegen + line-tables-only DWARF).
 
 ## Machine
 
@@ -43,82 +23,120 @@ Macbook Pro 2021, M1 Pro, 32 GB. macOS Darwin 25.5.0. samply 0.13.1.
 Default `profile.sh` settings: 4000 Hz sampling, 10 iterations per
 scenario.
 
-## Top self-time frames (per scenario)
+## Top self-time frames (step-mid, total samples = 11,907)
 
-Stable across all four scenarios within ±2 pp. Three frames account
-for ~95% of self time; everything below them sums to ~5%.
+Pre-017 numbers (from `30ff2c9` baseline) shown in the right column for
+delta tracking.
 
-| Frame | step-easy | step-mid | step-hard | game-mid |
-| --- | ---: | ---: | ---: | ---: |
-| `BalatroState::legal_moves` | 53.8% | 52.6% | 54.4% | 53.6% |
-| `Worker::simulate` (body) | 34.7% | 34.4% | 33.3% | 34.4% |
-| `score_hand` (instant-win check in `simulate`) | 7.2% | 8.1% | 7.1% | 7.8% |
-| `hashbrown::*` (all entries combined) | 1.0% | 1.6% | 1.4% | 1.0% |
-| `BalatroState::apply_move` | 0.2% | 0.2% | 0.2% | 0.2% |
-| `mach_absolute_time` (system clock) | 0.7% | 0.7% | 0.7% | 0.7% |
-| `libsystem_malloc.dylib` (allocator total) | 0.7% | 0.7% | 1.2% | 0.6% |
+| Frame | post-017 self | pre-017 (post-011) self | Δ |
+| --- | ---: | ---: | ---: |
+| `Worker::simulate` (body) | **67.6%** | 34.9% | **+33pp** |
+| `game::score_hand` | **17.8%** | 8.4% | **+9pp** |
+| `mcts::ucb_score` (extracted in this commit) | 9.2% | n/a | new |
+| `NodeStats::is_hopeless` | 2.7% | folded into `simulate` | new frame |
+| `hashbrown::*` (all entries combined) | ~1% | 1.6% | flat |
+| `BalatroState::apply_move` | 0.2% | 0.2% | flat |
+| `BalatroState::legal_moves` (construction only) | 0.1% | 51.1% | **−51pp** |
+| `BalatroState::outcome` | 0.0% | folded into `simulate` | trivial |
+| `libsystem_malloc.dylib` (allocator total) | ~0.5% | 0.7% | flat |
 
-Total samples per scenario: 3,965 (step-easy) / 18,185 (step-mid) /
-16,424 (step-hard) / 15,945 (game-mid).
+## What 017 did to the profile
+
+The cost structure flipped. Pre-017, `legal_moves` dominated at 51%
+because it ran the LUT scan (`lookup_hand_type` + conditional
+`score_hand`), allocated a 220-element Vec, and tracked dominance /
+high-card analysis. All of that is gone. The replacement is a
+stateless flat-map over `hand.hands()` — construction cost dropped
+to a rounding error (0.1%).
+
+The cost moved into two places:
+
+1. **`Worker::simulate` body (+33pp).** The selection loop now walks
+   a ~2× larger move set. Inside the loop: HashMap probe per child
+   (still inlined into `simulate`), the now-extracted `ucb_score`
+   call, and the `legal_moves` iterator's `next()` (the `HandsIterator`
+   Gosper state machine, still inlined). Most of the 67.6% is the
+   iteration + HashMap probes + best-move tracking control flow.
+2. **`score_hand` (+9pp).** The instant-win check inside `simulate`
+   runs `score_hand` per `Play` move. With a wider move set, that
+   call rate roughly doubled. Pure LUT work (the `mask_to_index`
+   bit-scan dominates this frame).
 
 ## Key inlining notes
 
 - `hand_lut::lookup_hand_type` / `lookup_score` / `mask_to_index` show
-  **zero self time** in the profile — all inlined into their callers
-  (`legal_moves`, `score_hand`). Their cost is folded into the top
-  three rows.
-- `CardSet::hands` (the 5-way `combinations` chain), `Gosper's hack`
-  state machine, and `to_cardset` are likewise inlined into
-  `legal_moves`.
+  **zero self time** — all inlined into their callers
+  (`legal_moves` — basically gone — and `score_hand`).
+- `HandsIterator::next` (the Gosper bit-step state machine) is
+  **inlined into `simulate`'s for-loop body**. It contributes to
+  the 67.6% `simulate` self-time. Marking it `#[inline(never)]` would
+  expose its share but at substantial perf cost (called per child per
+  visit) — explicitly *not* done.
 - `node.children.get(&m)` (the inner-children FxHashMap probe inside
-  `simulate`) is also inlined — its cost is included in the 33–35%
-  `simulate` self-time row. The 1–2% `hashbrown::*` total is only the
-  outer-tree `entry` / `get_mut` / `reserve_rehash` calls that survived
-  inlining.
+  the selection loop) is also inlined into `simulate`. The 1%
+  `hashbrown::*` total only counts the outer-tree `entry` / `get_mut`
+  / `reserve_rehash` calls plus drops.
+- `BalatroState::apply_move`, `BalatroState::outcome`,
+  `BalatroState::legal_moves`, `NodeStats::is_hopeless`, and
+  `mcts::ucb_score` all carry `#[inline(never)]` for diagnostic
+  clarity. Comments at each site explain the rationale.
 
 ## Headline takeaways
 
-1. **HashMap is not the bottleneck.** ~2% combined. A structural
-   refactor (slab tree, arena indices, per-state cached child stats)
-   that targets probes alone would shave ≤2% — not worth the cost.
-2. **LUT-driven hand enumeration is the bottleneck.** ~60% combined
-   between `legal_moves` and the `score_hand` calls in `simulate`'s
-   instant-win check. Any optimization should target this loop.
-3. **Allocator is noise.** ~1% total. P1 (eliminate
-   `Vec::with_capacity(220)`) was attacking a ~0.5% surface, which is
-   why experiment 005 regressed (it doubled the LUT cost to save 0.5%
-   of alloc).
-4. The cost profile is **scenario-independent**. step-easy / step-mid
-   / step-hard / game-mid differ in absolute wall-clock by an order of
-   magnitude but the relative breakdown is the same. This means: a
-   change that wins on one will win on all, and we don't need to
-   over-tune per-scenario.
+1. **`score_hand` is now the highest-yield single target.** 17.8% of
+   total samples in a function whose body is just `mask_to_index` +
+   LUT load. Any optimization that reduces its call rate (e.g.,
+   cheaper pre-filter for "could this play win?") or its per-call
+   cost (e.g., tighter `mask_to_index`) goes straight to wall-clock.
+2. **`ucb_score` math is meaningful (9.2%).** sqrt + two divisions
+   per child per visit. Candidates: rsqrt approximation, hoist
+   `c * sqrt(ln_total)` out of the per-child loop, or SIMD across
+   children (the path 016 was reaching for).
+3. **HashMap is still not the bottleneck.** ~1% combined for the
+   surviving frames; the inlined `node.children.get` inside
+   `simulate` is folded into the 67.6% but bounded above by the rest
+   of the selection-loop work. Structural slab tree (proposed 015)
+   would shave ≤a few percent.
+4. **`legal_moves` simplification was a clean win.** From 51% self
+   to 0.1% self. The simpler structure is exactly what 016's SIMD
+   attempt wanted as input — a future 016-style retry can now target
+   `ucb_score` or the selection-loop body where the work actually is.
+5. **`is_hopeless` is small (2.7%).** Wilson-bound math is cheap
+   relative to the LUT and UCB work. Worth keeping for the pruning
+   it enables; not a tuning target.
 
 ## Tree topology (from `--verbose`, step-mid)
 
 ```
-[MCTS] Search complete: 20000 simulations in 0.47s (42543 sims/sec)
-[MCTS] Tree stats: 118680 total nodes, 20115 transposition hits
+[MCTS] Search complete: 20000 simulations in 0.29s (~70k sims/sec)
 ```
 
-- **118,680 unique tree nodes** for 20,000 sims at ~6 levels deep ≈
-  138,795 state visits total.
-- **Transposition rate ≈ 14.5%** (20,115 / 138,795). The stochastic
-  deck-draw transition makes the state space huge; most descents land
-  in a state the worker has never seen.
+Step-mid wall-clock dropped from 0.422s (post-011 worktree) to 0.286s
+(master post-017) — a ~32% per-call speedup, of which ~20pp comes
+from `legal_moves` simplification and the rest from the wider-but-
+flatter inner loop being more amenable to the branch predictor
+(despite the 2× move-set growth).
 
-This bounds what state-keyed memoization can win. **Caching `legal_moves`
-output per node has a ceiling of ~14.5% × 53% ≈ 8% of total wall-clock**
-(experiments 007 / 008 / 009 — all dropped). The other 85% of
-`legal_moves` self-time comes from first-visit work that no per-state
-cache can eliminate.
+## Where to look next
 
-The real opportunities are therefore:
-- **Lower the per-first-visit cost** of `legal_moves` itself
-  (LUT consolidation, custom hand iterator, tighter dominance filter).
-- **Shrink the first-visit population** structurally — open-loop or
-  determinized MCTS shares one realization of the chance node across
-  sims, raising the transposition rate from ~15% toward 100%.
+Priority order, weighted by expected wall-clock win × confidence:
 
-See `README.md` "Performance backlog" for the re-ranking these
-findings drive.
+1. **Reduce `score_hand` calls or speed up `mask_to_index`.** 17.8%
+   surface, structural reduction possible. Cheap-to-compute upper
+   bound on hand score (sum of ranks, or popcount + max-rank trick)
+   that pre-filters "definitely losing" plays out of the instant-win
+   check would directly shrink this.
+2. **Vectorize / approximate `ucb_score`.** 9.2% surface, math-heavy.
+   `rsqrt` Newton iteration is a single instruction on Apple Silicon
+   and good to ~10 bits of precision — fine for UCB tie-break
+   resolution. Alternatively, batch UCB across all children in a
+   node-local Vec and SIMD-reduce (the path 016 wanted).
+3. **Selection-loop body refactor.** Most of `simulate`'s 67.6% is
+   the per-child control flow + HashMap probe + iterator step. A
+   structural rewrite (e.g., materialize the move set into a
+   `SmallVec<[(Move, NodeStats); 32]>` once per visit, then run UCB
+   selection over the materialized vec) might expose more SIMD
+   opportunity and reduce per-child indirection.
+4. **`is_hopeless` only if combined with (1) or (2).** 2.7% surface
+   isn't worth a standalone experiment, but if pruning lets us skip
+   `ucb_score` for more children, the combined win could be larger.

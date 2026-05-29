@@ -23,8 +23,15 @@ absolute numbers ~10–25% slower than what users actually see.
 
 ## Machine
 
-Macbook Pro 2021, M1 Pro, 32 GB. macOS Darwin 25.5.0.
-`cargo --version`: 1.85+ (edition 2024).
+Apple M4 Pro, 48 GB. 10 performance cores + 4 efficiency cores
+(rayon default = 14 threads → 14 root-parallel MCTS trees).
+macOS Darwin 25.5.0. `cargo --version`: 1.85+ (edition 2024).
+
+(This file's `## Machine` line previously read "M1 Pro, 32 GB" — that
+was a stale template, not a different machine. All historical post-011 /
+post-010 / older numbers in this repo were also recorded on the M4 Pro
+listed above. The post-011 → post-017 deltas below are valid
+same-machine comparisons.)
 
 ## S2 (per-call wall-clock, hyperfine n=30)
 
@@ -34,14 +41,15 @@ Macbook Pro 2021, M1 Pro, 32 GB. macOS Darwin 25.5.0.
 | step-mid   (target=1000, sims=20,000) | 0.2864 | 0.0033 |
 | step-hard  (target=1200, sims=50,000) | 0.7146 | 0.0117 |
 
-Compared to post-011 (0.1054 / 0.4288 / 1.0160 — pre-017 worktree
-baseline scaled for the missing dead code):
+vs post-011 (0.1054 / 0.4288 / 1.0160), cumulative effect of 014
+leaf-shortcut + 017 heuristics removal:
+
 - step-easy: **−29%** wall-clock
-- step-mid: **−33%**
+- step-mid:  **−33%**
 - step-hard: **−30%**
 
-The diagnostic `inline(never)` hints added in this commit cost ≤0.5%
-wall-clock (all within noise on every S2 scenario; see PROFILE.md).
+The diagnostic `inline(never)` hints in this commit cost ≤0.5% across
+every S2 scenario (within noise; see PROFILE.md).
 
 ## S1 (end-to-end game wall-clock, hyperfine n=30)
 

@@ -19,7 +19,7 @@ make the profile much more interpretable. Recorded with `cargo build
 
 ## Machine
 
-Macbook Pro 2021, M1 Pro, 32 GB. macOS Darwin 25.5.0. samply 0.13.1.
+Apple M4 Pro, 48 GB (10 perf + 4 efficiency cores). macOS Darwin 25.5.0. samply 0.13.1.
 Default `profile.sh` settings: 4000 Hz sampling, 10 iterations per
 scenario.
 

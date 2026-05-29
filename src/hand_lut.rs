@@ -1,15 +1,22 @@
 include!(concat!(env!("OUT_DIR"), "/hand_lut.rs"));
 
+
 use crate::low_level::CardSet;
 
 pub use crate::hand_types::HandType;
 
 const NUM_CARDS: usize = 52;
+/// Padded BINOMIAL_LUT size. We pad to 64 (the natural
+/// `u64::trailing_zeros()` upper bound) with zero entries at 52..64 so the
+/// compiler can prove the index is in-range and elide bounds checks in the
+/// hot path (`raw_score_N` / `mask_to_index`). The pad costs 576 bytes of
+/// static data; total LUT < 3 KB, still L1-resident.
+const BINOMIAL_LUT_LEN: usize = 64;
 
-/// Precomputed binomial coefficients C(n, k) for n < 52, k <= 5
-/// Only 2.5KB but eliminates loop in hot path
-static BINOMIAL_LUT: [[usize; 6]; NUM_CARDS] = {
-    let mut table = [[0usize; 6]; NUM_CARDS];
+/// Precomputed binomial coefficients C(n, k) for n < 52, k <= 5.
+/// Entries at n ∈ 52..64 are all zero. See `BINOMIAL_LUT_LEN`.
+static BINOMIAL_LUT: [[usize; 6]; BINOMIAL_LUT_LEN] = {
+    let mut table = [[0usize; 6]; BINOMIAL_LUT_LEN];
     let mut n = 0;
     while n < NUM_CARDS {
         table[n][0] = 1;
@@ -94,24 +101,97 @@ pub fn lookup_scoring_cards(cards: CardSet, _hand_type: HandType) -> Option<Card
     }
 }
 
-/// Look up the score for a hand. Panics on out-of-range hand sizes
-/// (see `lookup_hand_type`).
+// ---------------------------------------------------------------------------
+// Per-size specialized score lookups (experiment 018).
+//
+// Each `raw_score_N` assumes its `mask` has exactly `N` bits set and that
+// every set bit is at a position < 52 (the CardSet invariant). With the
+// 64-row padded BINOMIAL_LUT, no bounds checks fire on the LUT loads.
+//
+// The N LUT loads inside each function are independent — only the tzcnt+
+// clear-lowest-bit chain on `mask` is sequential — so LLVM can issue them
+// in parallel and amortize the ~3-4 cycle L1 load latency.
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub fn raw_score_1(mask: u64) -> u16 {
+    debug_assert_eq!(mask.count_ones(), 1);
+    let c1 = (mask.trailing_zeros() & 63) as usize;
+    let idx = BINOMIAL_LUT[c1][1];
+    SCORES_1[idx]
+}
+
+#[inline]
+pub fn raw_score_2(mask: u64) -> u16 {
+    debug_assert_eq!(mask.count_ones(), 2);
+    let c1 = (mask.trailing_zeros() & 63) as usize;
+    let m  = mask & (mask - 1);
+    let c2 = (m.trailing_zeros() & 63) as usize;
+    let idx = BINOMIAL_LUT[c1][1] + BINOMIAL_LUT[c2][2];
+    SCORES_2[idx]
+}
+
+#[inline]
+pub fn raw_score_3(mask: u64) -> u16 {
+    debug_assert_eq!(mask.count_ones(), 3);
+    let c1 = (mask.trailing_zeros() & 63) as usize;
+    let m  = mask & (mask - 1);
+    let c2 = (m.trailing_zeros() & 63) as usize;
+    let m  = m & (m - 1);
+    let c3 = (m.trailing_zeros() & 63) as usize;
+    let idx = BINOMIAL_LUT[c1][1] + BINOMIAL_LUT[c2][2] + BINOMIAL_LUT[c3][3];
+    SCORES_3[idx]
+}
+
+#[inline]
+pub fn raw_score_4(mask: u64) -> u16 {
+    debug_assert_eq!(mask.count_ones(), 4);
+    let c1 = (mask.trailing_zeros() & 63) as usize;
+    let m  = mask & (mask - 1);
+    let c2 = (m.trailing_zeros() & 63) as usize;
+    let m  = m & (m - 1);
+    let c3 = (m.trailing_zeros() & 63) as usize;
+    let m  = m & (m - 1);
+    let c4 = (m.trailing_zeros() & 63) as usize;
+    let idx = BINOMIAL_LUT[c1][1]
+            + BINOMIAL_LUT[c2][2]
+            + BINOMIAL_LUT[c3][3]
+            + BINOMIAL_LUT[c4][4];
+    SCORES_4[idx]
+}
+
+#[inline]
+pub fn raw_score_5(mask: u64) -> u16 {
+    debug_assert_eq!(mask.count_ones(), 5);
+    let c1 = (mask.trailing_zeros() & 63) as usize;
+    let m  = mask & (mask - 1);
+    let c2 = (m.trailing_zeros() & 63) as usize;
+    let m  = m & (m - 1);
+    let c3 = (m.trailing_zeros() & 63) as usize;
+    let m  = m & (m - 1);
+    let c4 = (m.trailing_zeros() & 63) as usize;
+    let m  = m & (m - 1);
+    let c5 = (m.trailing_zeros() & 63) as usize;
+    let idx = BINOMIAL_LUT[c1][1]
+            + BINOMIAL_LUT[c2][2]
+            + BINOMIAL_LUT[c3][3]
+            + BINOMIAL_LUT[c4][4]
+            + BINOMIAL_LUT[c5][5];
+    SCORES_5[idx]
+}
+
+/// Look up the score for a hand. Dispatches to the size-specialized
+/// `raw_score_N` so each call's LUT loads can pipeline. Panics on
+/// out-of-range hand sizes (1..=5 only).
 #[inline(always)]
 pub fn lookup_score(cards: CardSet) -> u16 {
-    let len = cards.len();
-    assert!(
-        (1..=5).contains(&len),
-        "lookup_score requires 1..=5 cards, got {}",
-        len
-    );
-
-    let index = mask_to_index(cards.0, len);
+    let len = cards.0.count_ones() as usize;
     match len {
-        1 => SCORES_1[index],
-        2 => SCORES_2[index],
-        3 => SCORES_3[index],
-        4 => SCORES_4[index],
-        5 => SCORES_5[index],
-        _ => unreachable!(),
+        1 => raw_score_1(cards.0),
+        2 => raw_score_2(cards.0),
+        3 => raw_score_3(cards.0),
+        4 => raw_score_4(cards.0),
+        5 => raw_score_5(cards.0),
+        _ => unreachable!("lookup_score requires 1..=5 cards, got {}", len),
     }
 }

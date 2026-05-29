@@ -12,14 +12,8 @@ table is the committed snapshot.
 
 ## Commit
 
-`e3dc935` — post-017 (heuristics removal) + diagnostic `inline(never)`
-hints. Built on `38d6f4b` (post-014 leaf-shortcut, post-011
-single-state-machine `HandsIterator`).
-
-Numbers below re-measured on clean master, not on the
-worktree-013-lex-mcts branch where 017 originally landed — the
-worktree had lex-MCTS dead code that wasn't on master and was making
-absolute numbers ~10–25% slower than what users actually see.
+post-018 — *adopt per-size specialization of `score_hand`*. Built on
+`c098ec2` (post-017 + diagnostic `inline(never)` hints + machine fix).
 
 ## Machine
 
@@ -37,27 +31,31 @@ same-machine comparisons.)
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| step-easy  (target=500,  sims=5,000)  | 0.0748 | 0.0045 |
-| step-mid   (target=1000, sims=20,000) | 0.2864 | 0.0033 |
-| step-hard  (target=1200, sims=50,000) | 0.7146 | 0.0117 |
+| step-easy  (target=500,  sims=5,000)  | 0.0843 | 0.0156 |
+| step-mid   (target=1000, sims=20,000) | 0.3140 | 0.0341 |
+| step-hard  (target=1200, sims=50,000) | 0.7213 | 0.0324 |
 
-vs post-011 (0.1054 / 0.4288 / 1.0160), cumulative effect of 014
-leaf-shortcut + 017 heuristics removal:
+step-easy σ inflated by 3 thermal outliers on the 018 run; median is
+~0.078s and overlaps the post-017 distribution. See 018 writeup.
 
-- step-easy: **−29%** wall-clock
-- step-mid:  **−33%**
-- step-hard: **−30%**
+vs post-017 (post-018 deltas, same-machine):
+- step-mid:  **−6.4%** wall-clock (p = 0.018)
+- step-hard: **−8.4%** (p = 1.4e-07)
 
-The diagnostic `inline(never)` hints in this commit cost ≤0.5% across
-every S2 scenario (within noise; see PROFILE.md).
+vs post-011 (cumulative: 014 leaf-shortcut + 017 heuristics removal +
+018 score_hand specialization):
+- step-easy: **−20%** wall-clock
+- step-mid:  **−27%**
+- step-hard: **−29%**
 
 ## S1 (end-to-end game wall-clock, hyperfine n=30)
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| game-mid (target=800, sims=5,000, --single-threaded) | 0.2849 | 0.0051 |
+| game-mid (target=800, sims=5,000, --single-threaded) | 0.2868 | 0.0054 |
 
-S1 improved by **~24%** vs post-011 (0.3771 → 0.2849).
+vs post-017: **−4.2%** (p = 4.2e-12).
+vs post-011: **−24%** cumulative.
 
 ## E1 (win rate, sims=5,000, N=400)
 

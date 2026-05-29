@@ -23,22 +23,27 @@ Apple M4 Pro, 48 GB (10 perf + 4 efficiency cores). macOS Darwin 25.5.0. samply 
 Default `profile.sh` settings: 4000 Hz sampling, 10 iterations per
 scenario.
 
-## Top self-time frames (step-mid, total samples = 11,907)
+## Top self-time frames (step-mid, total samples = 11,318 post-018)
 
-Pre-017 numbers (from `30ff2c9` baseline) shown in the right column for
-delta tracking.
+Pre-017 numbers (from `30ff2c9` baseline) shown for cumulative delta.
 
-| Frame | post-017 self | pre-017 (post-011) self | Δ |
+| Frame | post-018 self | post-017 self | pre-017 (post-011) self |
 | --- | ---: | ---: | ---: |
-| `Worker::simulate` (body) | **67.6%** | 34.9% | **+33pp** |
-| `game::score_hand` | **17.8%** | 8.4% | **+9pp** |
-| `mcts::ucb_score` (extracted in this commit) | 9.2% | n/a | new |
-| `NodeStats::is_hopeless` | 2.7% | folded into `simulate` | new frame |
-| `hashbrown::*` (all entries combined) | ~1% | 1.6% | flat |
-| `BalatroState::apply_move` | 0.2% | 0.2% | flat |
-| `BalatroState::legal_moves` (construction only) | 0.1% | 51.1% | **−51pp** |
-| `BalatroState::outcome` | 0.0% | folded into `simulate` | trivial |
-| `libsystem_malloc.dylib` (allocator total) | ~0.5% | 0.7% | flat |
+| `Worker::simulate` (body) | **69.5%** | 67.6% | 34.9% |
+| `game::score_hand` | **16.5%** | 17.8% | 8.4% |
+| `mcts::ucb_score` (extracted post-017) | 8.3% | 9.2% | n/a |
+| `NodeStats::is_hopeless` | 2.5% | 2.7% | n/a (folded in) |
+| `hashbrown::*` (all entries combined) | ~1% | ~1% | 1.6% |
+| `BalatroState::apply_move` | 0.2% | 0.2% | 0.2% |
+| `BalatroState::legal_moves` (construction only) | 0.1% | 0.1% | 51.1% |
+| `BalatroState::outcome` | 0.0% | 0.0% | n/a (folded in) |
+| `libsystem_malloc.dylib` (allocator total) | ~0.5% | ~0.5% | 0.7% |
+
+The post-018 → post-017 percentage shifts are small but **total samples
+dropped from 11,907 → 11,318 (≈ 5%)**. score_hand's absolute time
+inside the same workload shrank ~12% (-1.3pp self + the 5% scale shift),
+matching the −6–8% wall-clock S2 wins. simulate's *share* grew because
+the rest of the profile shrank; its absolute time is roughly flat.
 
 ## What 017 did to the profile
 

@@ -180,6 +180,31 @@ impl BalatroState {
             .find(|&hand| score_hand(hand) >= score_needed)
             .map(BalatroMove::Play)
     }
+
+    /// Symmetric to `try_enumerate_best_move`: returns the highest-scoring play
+    /// when the round is provably lost. The proof is only available at the
+    /// terminal step (`hands_left == 1 && discards_left == 0`) because earlier
+    /// states still admit random draws that could yield a winning hand. At the
+    /// terminal step every legal move is a `Play` from the current hand, so if
+    /// the max-scoring 5-card subset still misses the target the round must end
+    /// in a loss. Returning the max play is cosmetic — game-wise any play loses.
+    pub fn try_enumerate_definitive_loss(&self) -> Option<BalatroMove> {
+        if self.hands_left != 1 || self.discards_left != 0 || self.score >= self.target_score {
+            return None;
+        }
+        let score_needed = self.target_score - self.score;
+        let mut best: Option<(CardSet, u16)> = None;
+        for hand in self.hand.hands() {
+            let s = score_hand(hand);
+            if s >= score_needed {
+                return None;
+            }
+            if best.map_or(true, |(_, bs)| s > bs) {
+                best = Some((hand, s));
+            }
+        }
+        best.map(|(h, _)| BalatroMove::Play(h))
+    }
 }
 
 pub fn score_hand(hand: CardSet) -> u16 {
@@ -773,5 +798,69 @@ mod tests {
         } else {
             panic!("try_enumerate_best_move should only return Play moves");
         }
+    }
+
+    #[test]
+    fn test_definitive_loss_terminal_step_unwinnable() {
+        // Hand can only make a Pair (~28 points) — nowhere near 1000.
+        let hand = cs(&[
+            (Spades, Two), (Hearts, Three), (Clubs, Four), (Diamonds, Five),
+            (Spades, Six), (Hearts, Seven), (Clubs, Eight), (Diamonds, Two),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        let state = BalatroState::new(1000, 0, 0, 1, hand, deck);
+
+        let loss_move = state.try_enumerate_definitive_loss()
+            .expect("provably lost terminal-step state should yield a move");
+        if let BalatroMove::Play(played) = loss_move {
+            let s = score_hand(played);
+            assert!(s < 1000, "returned play scores {} which is below target", s);
+            // Verify it's the highest-scoring play among all 5-card subsets.
+            let max = hand.hands().map(score_hand).max().unwrap();
+            assert_eq!(s, max, "should return the highest-scoring play");
+        } else {
+            panic!("try_enumerate_definitive_loss should only return Play moves");
+        }
+    }
+
+    #[test]
+    fn test_definitive_loss_returns_none_when_winnable() {
+        // Three Aces in hand — Three-of-a-Kind clears a low target.
+        let hand = cs(&[
+            (Spades, Ace), (Hearts, Ace), (Clubs, Ace),
+            (Diamonds, Two), (Spades, Three),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        let state = BalatroState::new(100, 0, 0, 1, hand, deck);
+
+        assert!(state.try_enumerate_definitive_loss().is_none(),
+            "winnable terminal-step state must not be flagged as lost");
+    }
+
+    #[test]
+    fn test_definitive_loss_returns_none_with_hands_remaining() {
+        // hands_left=2, discards=0 — randomness from the next draw means we
+        // can't prove loss even if the current hand scores poorly.
+        let hand = cs(&[
+            (Spades, Two), (Hearts, Three), (Clubs, Four),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        let state = BalatroState::new(1000, 0, 0, 2, hand, deck);
+
+        assert!(state.try_enumerate_definitive_loss().is_none(),
+            "non-terminal-step state must not be flagged as lost");
+    }
+
+    #[test]
+    fn test_definitive_loss_returns_none_with_discards_remaining() {
+        // hands_left=1, discards=1 — a discard could draw a winning hand.
+        let hand = cs(&[
+            (Spades, Two), (Hearts, Three), (Clubs, Four),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        let state = BalatroState::new(1000, 0, 1, 1, hand, deck);
+
+        assert!(state.try_enumerate_definitive_loss().is_none(),
+            "state with discards left must not be flagged as lost");
     }
 }

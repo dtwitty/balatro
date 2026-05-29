@@ -76,6 +76,7 @@ pub struct SearchStats {
     pub tree_hits: u64,
     pub pruned_moves: u64,
     pub instant_wins: u64,
+    pub instant_losses: u64,
     pub elapsed: Duration,
 }
 
@@ -167,6 +168,7 @@ struct Worker {
     tree_hits: u64,
     pruned_moves: u64,
     instant_wins: u64,
+    instant_losses: u64,
 }
 
 impl Worker {
@@ -181,6 +183,7 @@ impl Worker {
             tree_hits: 0,
             pruned_moves: 0,
             instant_wins: 0,
+            instant_losses: 0,
         }
     }
 
@@ -196,6 +199,22 @@ impl Worker {
         match state.outcome() {
             Outcome::Win | Outcome::Loss => return state.terminal_reward(),
             Outcome::Undecided => {}
+        }
+
+        // Terminal-step short-circuit: when this is the last hand and we can't
+        // discard, the round outcome is a deterministic function of which Play
+        // we pick. Decide it inline against `hand.hands()` and skip the tree
+        // entry, `legal_moves` Vec allocation, and UCB scoring entirely.
+        if state.hands_left == 1 && state.discards_left == 0 {
+            let score_needed = state.target_score - state.score;
+            for hand in state.hand.hands() {
+                if crate::game::score_hand(hand) >= score_needed {
+                    self.instant_wins += 1;
+                    return 1.0;
+                }
+            }
+            self.instant_losses += 1;
+            return 0.0;
         }
 
         // Use entry API to avoid double lookup (contains_key + entry)
@@ -361,6 +380,12 @@ impl MonteCarloTreeSearch {
             }
             return best_move;
         }
+        if let Some(loss_move) = state.try_enumerate_definitive_loss() {
+            if self.verbose {
+                eprintln!("[MCTS] Definitive loss at root, skipping search");
+            }
+            return loss_move;
+        }
 
         let start = Instant::now();
         let num_threads = if self.single_threaded { 1 } else { rayon::current_num_threads() };
@@ -445,6 +470,7 @@ impl MonteCarloTreeSearch {
             tree_hits: workers.iter().map(|w| w.tree_hits).sum(),
             pruned_moves: workers.iter().map(|w| w.pruned_moves).sum(),
             instant_wins: workers.iter().map(|w| w.instant_wins).sum(),
+            instant_losses: workers.iter().map(|w| w.instant_losses).sum(),
             elapsed,
         };
 
@@ -461,8 +487,8 @@ impl MonteCarloTreeSearch {
                 s.tree_nodes, num_threads, s.tree_hits
             );
             eprintln!(
-                "[MCTS] Pruning stats: {} hopeless branches skipped, {} instant wins",
-                s.pruned_moves, s.instant_wins
+                "[MCTS] Pruning stats: {} hopeless branches skipped, {} instant wins, {} instant losses",
+                s.pruned_moves, s.instant_wins, s.instant_losses
             );
         }
 

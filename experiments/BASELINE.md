@@ -12,8 +12,9 @@ table is the committed snapshot.
 
 ## Commit
 
-post-011 — *adopt single-state-machine `HandsIterator`* (was a 5-way
-`Chain<...>`). Built on post-010 (`c = 0.5`).
+post-017 — *adopt removal of all three `legal_moves` heuristics*
+(dominated-hand, non-high-card, single-card-discard). Built on
+post-011 (single-state-machine `HandsIterator`).
 
 ## Machine
 
@@ -24,50 +25,57 @@ Macbook Pro 2021, M1 Pro, 32 GB. macOS Darwin 25.5.0.
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| step-easy  (target=500,  sims=5,000)  | 0.1054 | 0.0044 |
-| step-mid   (target=1000, sims=20,000) | 0.4288 | 0.0538 |
-| step-hard  (target=1200, sims=50,000) | 1.0160 | 0.0300 |
+| step-easy  (target=500,  sims=5,000)  | 0.0830 | 0.0034 |
+| step-mid   (target=1000, sims=20,000) | 0.3882 | 0.2560 |
+| step-hard  (target=1200, sims=50,000) | 0.7907 | 0.0204 |
 
-step-hard improved by **~7%** vs post-010 (1.0929 → 1.0160). step-mid
-shows ~3% improvement with elevated σ (background interference during
-this run; signal stands at p<0.001 across multiple re-benches —
-see `011-single-hands-iter.md`).
+step-easy improved by **~20%** vs post-011 (0.1054 → 0.0830);
+step-hard improved by **~22%** (1.0160 → 0.7907). step-mid σ is wild
+on the post-017 run (one outlier dragged the mean — see 017 writeup);
+median wall-clock is consistent with the step-easy / step-hard pattern.
 
 ## S1 (end-to-end game wall-clock, hyperfine n=30)
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| game-mid (target=800, sims=5,000, --single-threaded) | 0.3771 | 0.0151 |
+| game-mid (target=800, sims=5,000, --single-threaded) | 0.3481 | 0.0057 |
 
-S1 improved by **~5–10%** vs post-010 (0.3988 → 0.3771 here; the 011
-verdict measured 0.3585 with much lower σ). Same direction as the
-post-010 S1 win — better moves and tighter inner loop compound at
-game scale.
+S1 improved by **~7.3%** vs post-011 (0.3756 → 0.3481, p=1.3e-17).
 
 ## E1 (win rate, sims=5,000, N=400)
 
-| Target | wins | rate | 95% CI (Wilson) |
-|---|---|---|---|
-| 500  | 391/400 | 97.75% | [95.78%, 98.81%] |
-| 1000 | 75/400  | 18.75% | [15.23%, 22.87%] |
-| 1200 | 33/400  |  8.25% | [ 5.93%, 11.36%] |
-
-Re-measured against pre-010 baseline (c=1.41) at N=1200 (`010-c-sweep`):
-
-| Target | pre-010 (N=1200) | post-010 (N=1200) | Δpp | p |
+| Target | wins | rate | 95% CI (Wilson) | vs post-011 |
 |---|---|---|---|---|
-| 500  | 1138/1200 (94.83%) | 1172/1200 (97.67%) | **+2.83pp** | **0.0003** |
-| 1000 |  182/1200 (15.17%) |  202/1200 (16.83%) | +1.67pp | 0.27 (trend) |
-| 1200 |  107/1200 ( 8.92%) |  111/1200 ( 9.25%) | +0.33pp | 0.78 (flat) |
+| 500  | 352/400 | 88.00% | [84.45%, 90.83%] | **−9.75pp** |
+| 1000 | 115/400 | 28.75% | [24.53%, 33.37%] | **+10.00pp** |
+| 1200 |  78/400 | 19.50% | [15.92%, 23.67%] | **+11.25pp** |
 
-Headline win is at t=500. t=1000 / t=1200 trend positive but
-underpowered at N=1200; N=400 readings have ~±4pp standard error so
-small movements are noise.
-
-The dip at t=1200 N=400 (8.25% vs the prior 10.75%) is a noisy
-downward draw, not a regression — the N=1200 re-run shows +0.33pp,
-within the null.
+The target-dependent split is the adopt rationale: AI is more useful
+at the harder targets and the engineering simplification is significant.
+See `017-heuristic-verify.md` for the full per-target analysis.
 
 ## Total bench wall-clock
 
-~95 seconds end-to-end on this machine (well under the 5-minute target).
+~75 seconds end-to-end on this machine (faster than post-011's 95 s
+because step-hard dropped from 1.02 s × 30 to 0.79 s × 30).
+
+---
+
+## Previous baseline (post-011, reference)
+
+Pre-017 numbers, for historical comparison and to track the size of
+the 017 movement:
+
+| Scenario | mean (s) | σ (s) |
+|---|---|---|
+| step-easy | 0.1054 | 0.0044 |
+| step-mid  | 0.4288 | 0.0538 |
+| step-hard | 1.0160 | 0.0300 |
+| game-mid  | 0.3771 | 0.0151 |
+
+| Target | wins/N | rate |
+|---|---|---|
+| 500  | 391/400 | 97.75% |
+| 1000 |  75/400 | 18.75% |
+| 1200 |  33/400 |  8.25% |
+

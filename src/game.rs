@@ -1,4 +1,4 @@
-use crate::hand_lut::{self, HandType};
+use crate::hand_lut;
 use crate::low_level::CardSet;
 use wyrand::WyRand;
 
@@ -59,52 +59,18 @@ impl BalatroState {
     }
 
     pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> {
-        // Fused single-pass: analyze and collect moves simultaneously
+        // Every hand is emittable as a Play and (if discards remain) as a
+        // Discard. The dominated-hand, non-high-card, and single-card-
+        // discard heuristics that previously filtered this set were
+        // removed in experiment 017 — they helped at low target scores
+        // but hurt the AI's multi-hand strategy at higher targets, where
+        // the win-rate gain (+10–11pp at t=1000 / t=1200) clearly
+        // outweighs the t=500 loss.
         let discards_left = self.discards_left;
-        
-        // First pass: collect all hands with their types, track analysis
-        let mut dominated_play: Option<(CardSet, u16)> = None;
-        let mut has_non_high_card = false;
-        let mut hands_with_types: Vec<(CardSet, HandType)> = Vec::with_capacity(220);
-        
-        for hand in self.hand.hands() {
-            let hand_type = hand_lut::lookup_hand_type(hand);
-            hands_with_types.push((hand, hand_type));
-            
-            // Track if any non-high-card exists
-            if hand_type != HandType::HighCard {
-                has_non_high_card = true;
-            }
-            
-            // Track best straight-or-better for domination
-            if hand_type >= HandType::Straight {
-                let score = score_hand(hand);
-                if dominated_play.map_or(true, |(_, best_score)| score > best_score) {
-                    dominated_play = Some((hand, score));
-                }
-            }
-        }
-        
-        // Extract just the dominated hand (if any)
-        let dominated_hand = dominated_play.map(|(h, _)| h);
-        
-        // Second pass: filter and emit moves (no redundant hand_type lookups)
-        hands_with_types.into_iter().flat_map(move |(hand, hand_type)| {
+        self.hand.hands().flat_map(move |hand| {
             [
-                // Heuristic: if straight+ exists, only play that (dominated_hand is Some)
-                // Heuristic: never play high card if better options exist
-                if dominated_hand.is_none() || dominated_hand == Some(hand) {
-                    // Allow high card only if there are no better plays available
-                    if hand_type != HandType::HighCard || !has_non_high_card {
-                        Some(BalatroMove::Play(hand))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                },
-                // Heuristic: never discard one card
-                if discards_left > 0 && hand.len() > 1 {
+                Some(BalatroMove::Play(hand)),
+                if discards_left > 0 {
                     Some(BalatroMove::Discard(hand))
                 } else {
                     None
@@ -712,18 +678,18 @@ mod tests {
     }
 
     #[test]
-    fn test_legal_moves_no_single_card_discard() {
+    fn test_legal_moves_includes_single_card_discard() {
+        // 017: single-card-discard heuristic removed. Single-card discards
+        // are now in the legal-move set whenever discards_left > 0.
         let hand = cs(&[(Spades, Ace), (Hearts, King)]);
         let deck = CardSet::new_deck().remove_all(hand);
-        
+
         let state = BalatroState::new(1000, 0, 3, 4, hand, deck);
-        
-        // Check that no single-card discards are in legal moves
-        for mv in state.legal_moves() {
-            if let BalatroMove::Discard(cards) = mv {
-                assert!(cards.len() > 1, "Single-card discard should not be allowed");
-            }
-        }
+
+        let saw_single_discard = state.legal_moves().any(|mv| {
+            matches!(mv, BalatroMove::Discard(cards) if cards.len() == 1)
+        });
+        assert!(saw_single_discard, "Single-card discards must be present after 017");
     }
 
     #[test]

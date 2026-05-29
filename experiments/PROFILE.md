@@ -8,6 +8,16 @@ this file is the committed table.
 When an experiment changes the per-call cost profile, re-record and
 update this file in the same commit (alongside `BASELINE.md`).
 
+> **STALE post-017.** Experiment 017 gutted `legal_moves` — the
+> per-state Vec allocation, both LUT lookups (`lookup_hand_type` and
+> the conditional `score_hand`), and the dominance / non-high-card
+> trackers are all gone. The 51% self-time row for `legal_moves`
+> here is the pre-017 number; it will drop substantially in the
+> next profile run. `Worker::simulate`'s share will *grow* as a
+> proportion because the move set is ~2× larger and the UCB
+> selection loop now walks more children. Re-record before the
+> next perf experiment.
+
 ## Commit
 
 `30ff2c9` — same source as the `a0e95c6` baseline for the MCTS hot

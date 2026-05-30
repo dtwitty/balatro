@@ -243,64 +243,87 @@ impl Worker {
         }
 
         // Use entry API to avoid double lookup (contains_key + entry)
-        let selected_move = {
+        let (hopeless_count, selected_move) = {
             use std::collections::hash_map::Entry;
             let entry = self.tree.entry(state);
             let is_new_node = matches!(&entry, Entry::Vacant(_));
             if !is_new_node {
                 self.tree_hits += 1;
             }
-            
+
             let node = entry.or_insert_with(TreeNode::new);
             node.visits += 1;
-
-            let total_visits = node.visits as f64;
-            let ln_total = total_visits.ln();
-            let c = self.exploration_constant;
-            let hopeless_cfg = self.hopeless_config;
 
             // Precompute score needed for winning move check
             let score_needed = state.target_score.saturating_sub(state.score);
 
-            // Collect moves with their UCB scores, filtering hopeless ones
-            let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
-            let mut best_non_hopeless: Option<(BalatroMove, OrderedFloat<f64>)> = None;
-            let mut hopeless_count = 0u64;
-            
-            for m in state.legal_moves() {
-                // Check for winning move inline - take it immediately
-                if let BalatroMove::Play(hand) = m {
-                    if crate::game::score_hand(hand) >= score_needed {
-                        self.instant_wins += 1;
-                        return 1.0; // Winning move found, return win reward
+            if is_new_node {
+                // Fast path: `node.children` is empty. Every `ucb_score`
+                // would return +∞; every `is_hopeless` returns false; the
+                // strict-`>` tiebreak picks the FIRST legal move. So we
+                // just iterate to run the instant-win check and grab the
+                // first move along the way. Skips ~50–250 wasted HashMap
+                // probes + UCB math + hopeless math + best-tracking.
+                let mut first_move: Option<BalatroMove> = None;
+                for m in state.legal_moves() {
+                    if let BalatroMove::Play(hand) = m {
+                        if crate::game::score_hand(hand) >= score_needed {
+                            self.instant_wins += 1;
+                            return 1.0;
+                        }
+                    }
+                    if first_move.is_none() {
+                        first_move = Some(m);
+                    }
+                }
+                (0u64, first_move.expect("undecided state has legal moves"))
+            } else {
+                let total_visits = node.visits as f64;
+                let ln_total = total_visits.ln();
+                let c = self.exploration_constant;
+                let hopeless_cfg = self.hopeless_config;
+
+                // Collect moves with their UCB scores, filtering hopeless ones
+                let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
+                let mut best_non_hopeless: Option<(BalatroMove, OrderedFloat<f64>)> = None;
+                let mut hopeless_count = 0u64;
+
+                for m in state.legal_moves() {
+                    // Check for winning move inline - take it immediately
+                    if let BalatroMove::Play(hand) = m {
+                        if crate::game::score_hand(hand) >= score_needed {
+                            self.instant_wins += 1;
+                            return 1.0; // Winning move found, return win reward
+                        }
+                    }
+
+                    let stats = node.children.get(&m);
+                    let score = ucb_score(stats, ln_total, c);
+
+                    // Track best overall move
+                    if best_move.map_or(true, |(_, best_score)| score > best_score) {
+                        best_move = Some((m, score));
+                    }
+
+                    // Track best non-hopeless move
+                    let is_hopeless = stats.map_or(false, |s| {
+                        s.is_hopeless(hopeless_cfg.threshold, hopeless_cfg.z_score, hopeless_cfg.min_visits)
+                    });
+
+                    if is_hopeless {
+                        hopeless_count += 1;
+                    } else if best_non_hopeless.map_or(true, |(_, best_score)| score > best_score) {
+                        best_non_hopeless = Some((m, score));
                     }
                 }
 
-                let stats = node.children.get(&m);
-                let score = ucb_score(stats, ln_total, c);
-                
-                // Track best overall move
-                if best_move.map_or(true, |(_, best_score)| score > best_score) {
-                    best_move = Some((m, score));
-                }
-                
-                // Track best non-hopeless move
-                let is_hopeless = stats.map_or(false, |s| {
-                    s.is_hopeless(hopeless_cfg.threshold, hopeless_cfg.z_score, hopeless_cfg.min_visits)
-                });
-                
-                if is_hopeless {
-                    hopeless_count += 1;
-                } else if best_non_hopeless.map_or(true, |(_, best_score)| score > best_score) {
-                    best_non_hopeless = Some((m, score));
-                }
+                let m = best_non_hopeless
+                    .or(best_move)
+                    .map(|(m, _)| m)
+                    .expect("legal_moves should not be empty for undecided state");
+                (hopeless_count, m)
             }
-            
-            (hopeless_count, best_non_hopeless.or(best_move)
-                .map(|(m, _)| m)
-                .expect("legal_moves should not be empty for undecided state"))
         };
-        let (hopeless_count, selected_move) = selected_move;
 
         self.pruned_moves += hopeless_count;
         let next_state = state.apply_move(selected_move, rng);

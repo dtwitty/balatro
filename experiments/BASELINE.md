@@ -12,8 +12,8 @@ table is the committed snapshot.
 
 ## Commit
 
-post-018 — *adopt per-size specialization of `score_hand`*. Built on
-`c098ec2` (post-017 + diagnostic `inline(never)` hints + machine fix).
+post-020 — *adopt first-visit fast path in `Worker::simulate`*. Built on
+`93e553c` (post-018 score_hand specialization + post-019 dropped record).
 
 ## Machine
 
@@ -27,35 +27,35 @@ post-010 / older numbers in this repo were also recorded on the M4 Pro
 listed above. The post-011 → post-017 deltas below are valid
 same-machine comparisons.)
 
-## S2 (per-call wall-clock, hyperfine n=30)
+## S2 (per-call wall-clock, hyperfine n=30, step-easy n=40)
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| step-easy  (target=500,  sims=5,000)  | 0.0843 | 0.0156 |
-| step-mid   (target=1000, sims=20,000) | 0.3140 | 0.0341 |
-| step-hard  (target=1200, sims=50,000) | 0.7213 | 0.0324 |
+| step-easy  (target=500,  sims=5,000)  | 0.0647 | 0.0031 |
+| step-mid   (target=1000, sims=20,000) | 0.2561 | 0.0073 |
+| step-hard  (target=1200, sims=50,000) | 0.6539 | 0.0116 |
 
-step-easy σ inflated by 3 thermal outliers on the 018 run; median is
-~0.078s and overlaps the post-017 distribution. See 018 writeup.
-
-vs post-017 (post-018 deltas, same-machine):
-- step-mid:  **−6.4%** wall-clock (p = 0.018)
-- step-hard: **−8.4%** (p = 1.4e-07)
+vs post-018 (post-020 deltas, same-machine):
+- step-easy: **−23.3%** wall-clock (p = 5.4e-08) — partly artifact
+  of 018-era σ inflation; 020 σ is back to ~5%, so the bench is
+  also visibly steadier on this scenario.
+- step-mid:  **−18.4%** (p = 2.3e-10)
+- step-hard:  **−9.3%** (p = 7.8e-13)
 
 vs post-011 (cumulative: 014 leaf-shortcut + 017 heuristics removal +
-018 score_hand specialization):
-- step-easy: **−20%** wall-clock
-- step-mid:  **−27%**
-- step-hard: **−29%**
+018 score_hand specialization + 020 first-visit fast path):
+- step-easy: **−39%** wall-clock
+- step-mid:  **−40%**
+- step-hard: **−36%**
 
 ## S1 (end-to-end game wall-clock, hyperfine n=30)
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| game-mid (target=800, sims=5,000, --single-threaded) | 0.2868 | 0.0054 |
+| game-mid (target=800, sims=5,000, --single-threaded) | 0.2669 | 0.0085 |
 
-vs post-017: **−4.2%** (p = 4.2e-12).
-vs post-011: **−24%** cumulative.
+vs post-018: **−6.9%** (p = 1.4e-14).
+vs post-011: **−29%** cumulative.
 
 ## E1 (win rate, sims=5,000, N=400)
 
@@ -65,7 +65,8 @@ vs post-011: **−24%** cumulative.
 | 1000 | 115/400 | 28.75% | [24.53%, 33.37%] | **+10.00pp** |
 | 1200 |  78/400 | 19.50% | [15.92%, 23.67%] | **+11.25pp** |
 
-The target-dependent split is the adopt rationale: AI is more useful
+Byte-identical to post-018; 020 is a pure performance refactor. The
+target-dependent split (vs post-011) is from 017: AI is more useful
 at the harder targets and the engineering simplification is significant.
 See `017-heuristic-verify.md` for the full per-target analysis.
 

@@ -240,8 +240,12 @@ impl Iterator for CombinationIterator {
 /// state instead of a 5-deep `Chain` type. See experiment 011.
 #[derive(Debug, Clone, Copy)]
 pub struct HandsIterator {
-    mask: u64,
-    n: u8,           // popcount of mask, cached
+    /// Precomputed single-bit masks for each set bit of the original input
+    /// (in ascending position order). `bit_masks[i] = 1u64 << pos_i` where
+    /// `pos_i` is the position of the i-th set bit. Sized for hands (≤8
+    /// cards); see `HandsIterator::new` debug_assert.
+    bit_masks: [u64; 8],
+    n: u8,           // popcount of input mask, cached
     k: u8,           // current hand size (1..=5)
     combination: u64,
     done: bool,
@@ -251,12 +255,34 @@ impl HandsIterator {
     #[inline]
     fn new(mask: u64) -> Self {
         let n = mask.count_ones() as u8;
+        debug_assert!(
+            n <= 8,
+            "HandsIterator only supports masks with up to 8 set bits, got {}",
+            n
+        );
         if n == 0 {
-            return Self { mask, n, k: 6, combination: 0, done: true };
+            return Self {
+                bit_masks: [0; 8],
+                n,
+                k: 6,
+                combination: 0,
+                done: true,
+            };
         }
-        // Start at k=1; n >= 1 is guaranteed above so k <= n.
+        // Walk the set bits low-to-high. Each iter peels off the lowest
+        // remaining bit. Done once at construction; amortized across
+        // C(n,1..=5) `to_cardset` calls.
+        let mut bit_masks = [0u64; 8];
+        let mut m = mask;
+        let mut i = 0;
+        while m != 0 {
+            let lowest = m & m.wrapping_neg();
+            bit_masks[i] = lowest;
+            m ^= lowest;
+            i += 1;
+        }
         Self {
-            mask,
+            bit_masks,
             n,
             k: 1,
             combination: 1, // (1 << 1) - 1
@@ -264,22 +290,20 @@ impl HandsIterator {
         }
     }
 
-    /// Map the current `combination` bits onto card positions from
-    /// `mask`. Same algorithm as `CombinationIterator::to_cardset`.
+    /// Map the current `combination` bits onto card positions from the
+    /// original mask using the precomputed `bit_masks`. Iterates exactly k
+    /// times (one per set bit of `combination`); the bit-mask loads are
+    /// independent so LLVM can issue them in parallel — no serial dep
+    /// through a `remaining_mask` chain (the old hot-path bottleneck).
     #[inline(always)]
     fn to_cardset(&self) -> CardSet {
         let mut result = 0u64;
         let mut comb = self.combination;
-        let mut remaining_mask = self.mask;
-
         while comb != 0 {
-            let lowest_bit = remaining_mask & remaining_mask.wrapping_neg();
-            let select_mask = (comb & 1).wrapping_neg();
-            result |= lowest_bit & select_mask;
-            remaining_mask ^= lowest_bit;
-            comb >>= 1;
+            let i = comb.trailing_zeros() as usize;
+            result |= self.bit_masks[i];
+            comb &= comb - 1;
         }
-
         CardSet(result)
     }
 }

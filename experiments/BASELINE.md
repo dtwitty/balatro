@@ -12,8 +12,8 @@ table is the committed snapshot.
 
 ## Commit
 
-post-027 — *adopt fast-path bypass of `legal_moves`*. Built on
-post-021A (`7b0afaf` + re-profile / 026 diagnostic at `f249201`).
+post-028 — *adopt size-gated instant-win check*. Built on
+post-027 (`911e18f`).
 
 ## Machine
 
@@ -27,39 +27,35 @@ post-010 / older numbers in this repo were also recorded on the M4 Pro
 listed above. The post-011 → post-017 deltas below are valid
 same-machine comparisons.)
 
-## S2 (per-call wall-clock, hyperfine n=30, step-easy n=54)
+## S2 (per-call wall-clock, hyperfine n=30, step-easy n=61)
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| step-easy  (target=500,  sims=5,000)  | 0.0493 | 0.0024 |
-| step-mid   (target=1000, sims=20,000) | 0.1795 | 0.0045 |
-| step-hard  (target=1200, sims=50,000) | 0.4382 | 0.0235 |
+| step-easy  (target=500,  sims=5,000)  | 0.0455 | 0.0023 |
+| step-mid   (target=1000, sims=20,000) | 0.1561 | 0.0023 |
+| step-hard  (target=1200, sims=50,000) | 0.3851 | 0.0070 |
 
-vs post-021A (post-027 deltas, same-machine):
-- step-easy: **−7.2%** wall-clock (p = 0.011)
-- step-mid:  −0.8% (p = 0.36, n.s. — flat)
-- step-hard: **−4.7%** (p = 0.0018)
-
-step-mid was unchanged within noise; the other scenarios moved on
-the strength of dropping the Play/Discard match + Discard yields
-on the fast path. See 027 writeup for the post-mortem on why
-step-mid didn't move.
+vs post-027 (post-028 deltas, same-machine):
+- step-easy: **−7.7%** wall-clock (p = 7.0e-14)
+- step-mid:  **−13.1%** (p = 9.9e-28)
+- step-hard: **−12.1%** (p = 1.2e-13)
 
 vs post-011 (cumulative: 014 leaf-shortcut + 017 heuristics removal +
 018 score_hand specialization + 020 first-visit fast path + 021A
-hand-rolled iterator + 027 fast-path legal_moves bypass):
-- step-easy: **−53%** wall-clock
-- step-mid:  **−58%**
-- step-hard: **−57%**
+hand-rolled iterator + 027 fast-path legal_moves bypass + 028 size-
+gated instant-win):
+- step-easy: **−57%** wall-clock
+- step-mid:  **−64%**
+- step-hard: **−62%**
 
 ## S1 (end-to-end game wall-clock, hyperfine n=30)
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| game-mid (target=800, sims=5,000, --single-threaded) | 0.1918 | 0.0116 |
+| game-mid (target=800, sims=5,000, --single-threaded) | 0.1688 | 0.0025 |
 
-vs post-021A: **−4.9%** (p = 0.008).
-vs post-011: **−49%** cumulative.
+vs post-027: **−12.0%** (p = 6.7e-12).
+vs post-011: **−55%** cumulative.
 
 ## E1 (win rate, sims=5,000, N=400)
 
@@ -69,7 +65,7 @@ vs post-011: **−49%** cumulative.
 | 1000 | 115/400 | 28.75% | [24.53%, 33.37%] | **+10.00pp** |
 | 1200 |  78/400 | 19.50% | [15.92%, 23.67%] | **+11.25pp** |
 
-Byte-identical to post-018; 020, 021A, and 027 are all pure performance refactors. The
+Byte-identical to post-018; 020, 021A, 027, and 028 are all pure performance refactors. The
 target-dependent split (vs post-011) is from 017: AI is more useful
 at the harder targets and the engineering simplification is significant.
 See `017-heuristic-verify.md` for the full per-target analysis.

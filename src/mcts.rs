@@ -257,6 +257,8 @@ impl Worker {
 
             // Precompute score needed for winning move check
             let score_needed = state.target_score.saturating_sub(state.score);
+            // 028: skip score_hand calls on hands too small to possibly win.
+            let min_winning_size = crate::hand_lut::min_winning_play_size(score_needed);
 
             if is_new_node {
                 // Fast path (027): bypass legal_moves entirely. The
@@ -268,7 +270,9 @@ impl Worker {
                 // overhead here. Iterate hand.hands() directly.
                 let mut first_hand: Option<CardSet> = None;
                 for hand in state.hand.hands() {
-                    if crate::game::score_hand(hand) >= score_needed {
+                    if hand.0.count_ones() >= min_winning_size
+                        && crate::game::score_hand(hand) >= score_needed
+                    {
                         self.instant_wins += 1;
                         return 1.0;
                     }
@@ -292,7 +296,9 @@ impl Worker {
                 for m in state.legal_moves() {
                     // Check for winning move inline - take it immediately
                     if let BalatroMove::Play(hand) = m {
-                        if crate::game::score_hand(hand) >= score_needed {
+                        if hand.0.count_ones() >= min_winning_size
+                            && crate::game::score_hand(hand) >= score_needed
+                        {
                             self.instant_wins += 1;
                             return 1.0; // Winning move found, return win reward
                         }

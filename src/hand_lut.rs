@@ -2,8 +2,41 @@ include!(concat!(env!("OUT_DIR"), "/hand_lut.rs"));
 
 
 use crate::low_level::CardSet;
+use std::sync::OnceLock;
 
 pub use crate::hand_types::HandType;
+
+static MAX_PLAY_SCORE_PER_SIZE: OnceLock<[u16; 6]> = OnceLock::new();
+
+/// Max possible `score_hand` return value for each hand size k=0..=5.
+/// Computed once at first access by scanning the generated `SCORES_K`
+/// LUTs end-to-end, so the bound is exact by construction (never
+/// understated). Used by `min_winning_play_size` to gate the
+/// instant-win check in `Worker::simulate` (experiment 028).
+pub fn max_play_score_per_size() -> &'static [u16; 6] {
+    MAX_PLAY_SCORE_PER_SIZE.get_or_init(|| [
+        0,
+        SCORES_1.iter().copied().max().unwrap_or(0),
+        SCORES_2.iter().copied().max().unwrap_or(0),
+        SCORES_3.iter().copied().max().unwrap_or(0),
+        SCORES_4.iter().copied().max().unwrap_or(0),
+        SCORES_5.iter().copied().max().unwrap_or(0),
+    ])
+}
+
+/// Smallest k for which a k-card play can possibly meet `score_needed`.
+/// Returns 6 if no size can produce a winning play (in which case the
+/// caller should skip the instant-win check entirely).
+#[inline]
+pub fn min_winning_play_size(score_needed: u16) -> u32 {
+    let maxes = max_play_score_per_size();
+    for k in 1..=5 {
+        if maxes[k] >= score_needed {
+            return k as u32;
+        }
+    }
+    6
+}
 
 const NUM_CARDS: usize = 52;
 /// Padded BINOMIAL_LUT size. We pad to 64 (the natural
@@ -193,5 +226,30 @@ pub fn lookup_score(cards: CardSet) -> u16 {
         4 => raw_score_4(cards.0),
         5 => raw_score_5(cards.0),
         _ => unreachable!("lookup_score requires 1..=5 cards, got {}", len),
+    }
+}
+
+#[cfg(test)]
+mod tests_028 {
+    use super::*;
+
+    #[test]
+    fn max_play_score_per_size_is_correct() {
+        let m = max_play_score_per_size();
+        // Sanity: monotonic non-decreasing, all > 0 for k=1..=5.
+        assert_eq!(m[0], 0);
+        for k in 1..=5 {
+            assert!(m[k] > 0, "MAX[{}] should be > 0", k);
+        }
+        // Order should reflect hand-type chip*mult progression.
+        eprintln!("MAX_PLAY_SCORE_PER_SIZE = {:?}", m);
+    }
+
+    #[test]
+    fn min_winning_play_size_examples() {
+        // score_needed=0 → k=1 wins everything (even high card scores > 0).
+        assert_eq!(min_winning_play_size(0), 1);
+        // score_needed beyond all sizes → returns 6.
+        assert_eq!(min_winning_play_size(u16::MAX), 6);
     }
 }

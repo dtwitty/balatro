@@ -1,4 +1,5 @@
 use crate::game::{BalatroMove, BalatroState, Outcome};
+use crate::low_level::CardSet;
 use ordered_float::OrderedFloat;
 use rand::RngCore;
 use rayon::prelude::*;
@@ -258,25 +259,25 @@ impl Worker {
             let score_needed = state.target_score.saturating_sub(state.score);
 
             if is_new_node {
-                // Fast path: `node.children` is empty. Every `ucb_score`
-                // would return +∞; every `is_hopeless` returns false; the
-                // strict-`>` tiebreak picks the FIRST legal move. So we
-                // just iterate to run the instant-win check and grab the
-                // first move along the way. Skips ~50–250 wasted HashMap
-                // probes + UCB math + hopeless math + best-tracking.
-                let mut first_move: Option<BalatroMove> = None;
-                for m in state.legal_moves() {
-                    if let BalatroMove::Play(hand) = m {
-                        if crate::game::score_hand(hand) >= score_needed {
-                            self.instant_wins += 1;
-                            return 1.0;
-                        }
+                // Fast path (027): bypass legal_moves entirely. The
+                // first-visit always selects Play(first_hand) — the
+                // strict-> UCB tiebreak picks the first yielded move
+                // when all children are unvisited, and that's
+                // Play(first_hand). Discards yield no instant-wins, so
+                // legal_moves' Play/Discard interleaving is pure
+                // overhead here. Iterate hand.hands() directly.
+                let mut first_hand: Option<CardSet> = None;
+                for hand in state.hand.hands() {
+                    if crate::game::score_hand(hand) >= score_needed {
+                        self.instant_wins += 1;
+                        return 1.0;
                     }
-                    if first_move.is_none() {
-                        first_move = Some(m);
+                    if first_hand.is_none() {
+                        first_hand = Some(hand);
                     }
                 }
-                (0u64, first_move.expect("undecided state has legal moves"))
+                let h = first_hand.expect("undecided state has legal moves");
+                (0u64, BalatroMove::Play(h))
             } else {
                 let total_visits = node.visits as f64;
                 let ln_total = total_visits.ln();

@@ -12,8 +12,8 @@ table is the committed snapshot.
 
 ## Commit
 
-post-021A — *adopt hand-rolled card-major `LegalMovesIter`*. Built on
-post-020 (first-visit fast path) + post-020 re-profile (`28edf69`).
+post-027 — *adopt fast-path bypass of `legal_moves`*. Built on
+post-021A (`7b0afaf` + re-profile / 026 diagnostic at `f249201`).
 
 ## Machine
 
@@ -31,35 +31,35 @@ same-machine comparisons.)
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| step-easy  (target=500,  sims=5,000)  | 0.0531 | 0.0104 |
-| step-mid   (target=1000, sims=20,000) | 0.1810 | 0.0070 |
-| step-hard  (target=1200, sims=50,000) | 0.4598 | 0.0274 |
+| step-easy  (target=500,  sims=5,000)  | 0.0493 | 0.0024 |
+| step-mid   (target=1000, sims=20,000) | 0.1795 | 0.0045 |
+| step-hard  (target=1200, sims=50,000) | 0.4382 | 0.0235 |
 
-step-easy σ is again thermally inflated (54 runs needed to
-stabilize; ~75% of runs are in the 45–55 ms band, with a long tail
-to ~108 ms). The mean is still ~18% below post-020 and the
-Welch's t is p = 9e-11.
+vs post-021A (post-027 deltas, same-machine):
+- step-easy: **−7.2%** wall-clock (p = 0.011)
+- step-mid:  −0.8% (p = 0.36, n.s. — flat)
+- step-hard: **−4.7%** (p = 0.0018)
 
-vs post-020 (post-021A deltas, same-machine):
-- step-easy: **−17.9%** wall-clock (p = 8.9e-11)
-- step-mid:  **−29.3%** (p = 3.0e-44)
-- step-hard: **−29.7%** (p = 2.1e-31)
+step-mid was unchanged within noise; the other scenarios moved on
+the strength of dropping the Play/Discard match + Discard yields
+on the fast path. See 027 writeup for the post-mortem on why
+step-mid didn't move.
 
 vs post-011 (cumulative: 014 leaf-shortcut + 017 heuristics removal +
 018 score_hand specialization + 020 first-visit fast path + 021A
-hand-rolled iterator):
-- step-easy: **−50%** wall-clock
+hand-rolled iterator + 027 fast-path legal_moves bypass):
+- step-easy: **−53%** wall-clock
 - step-mid:  **−58%**
-- step-hard: **−55%**
+- step-hard: **−57%**
 
 ## S1 (end-to-end game wall-clock, hyperfine n=30)
 
 | Scenario | mean (s) | σ (s) |
 |---|---|---|
-| game-mid (target=800, sims=5,000, --single-threaded) | 0.2016 | 0.0159 |
+| game-mid (target=800, sims=5,000, --single-threaded) | 0.1918 | 0.0116 |
 
-vs post-020: **−24.5%** (p = 1.0e-23).
-vs post-011: **−47%** cumulative.
+vs post-021A: **−4.9%** (p = 0.008).
+vs post-011: **−49%** cumulative.
 
 ## E1 (win rate, sims=5,000, N=400)
 
@@ -69,7 +69,7 @@ vs post-011: **−47%** cumulative.
 | 1000 | 115/400 | 28.75% | [24.53%, 33.37%] | **+10.00pp** |
 | 1200 |  78/400 | 19.50% | [15.92%, 23.67%] | **+11.25pp** |
 
-Byte-identical to post-018; 020 and 021A are both pure performance refactors. The
+Byte-identical to post-018; 020, 021A, and 027 are all pure performance refactors. The
 target-dependent split (vs post-011) is from 017: AI is more useful
 at the harder targets and the engineering simplification is significant.
 See `017-heuristic-verify.md` for the full per-target analysis.

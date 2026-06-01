@@ -49,7 +49,52 @@ into `Worker::simulate`. The cost that used to live in
 extent) to `score_hand`, whose share grew because the total
 shrank around it.
 
-### Post-020 cross-scenario snapshot (kept for historical reference)
+### Post-021A cross-scenario snapshot (fresh, low-noise run)
+
+| Frame | step-easy | step-mid | step-hard | game-mid |
+| --- | ---: | ---: | ---: | ---: |
+| `Worker::simulate` (body) | 53.0% | 58.4% | 57.3% | 58.9% |
+| `game::score_hand` | **37.7%** | 29.3% | 30.1% | 30.9% |
+| `NodeStats::is_hopeless` | 2.4% | 4.2% | 4.9% | 3.4% |
+| `mcts::ucb_score` | 2.7% | 3.5% | 3.1% | 4.1% |
+| `apply_move` | 0.5% | 0.4% | 0.5% | 0.4% |
+| hashbrown total | ~1.0% | ~1.5% | ~1.5% | ~0.6% |
+| total samples | 1,955 | 7,691 | 20,659 | 8,389 |
+
+step-easy shows the highest `score_hand` share (37.7%) because the
+fast-path fraction is highest there (smaller sim budget = more
+first-visit nodes per state). `is_hopeless` and `ucb_score` rise on
+step-mid/step-hard where the slow path runs more often.
+
+### 026 diagnostic split of `Worker::simulate` (step-mid, 8,792 samples)
+
+Inserted `#[inline(never)]` on three extracted helpers
+(`select_fast_path`, `select_slow_path`, `do_backprop`) — diagnostic
+only, immediately reverted.
+
+| Frame | self time | comments |
+| --- | ---: | --- |
+| `select_fast_path` | **33.8%** | first-visit selection loop (~85% of visits, ~100 iters/visit) |
+| `game::score_hand` | 28.9% | LUT lookup (~50 calls/visit Play moves) |
+| `select_slow_path` | **25.0%** | revisit selection loop (~15% of visits, full UCB + HashMap probes) |
+| `is_hopeless` | 4.1% | per-child on slow path only |
+| `ucb_score` | 2.8% | per-child on slow path only |
+| `apply_move` | 0.6% |  |
+| `Worker::simulate` shell | 0.5% | outcome, leaf shortcut, tree entry, recurse glue |
+| `do_backprop` | 0.3% | children.entry + stats update |
+| hashbrown total | ~1.5% | outer tree entry/get_mut + rehash + drops |
+
+Sum check: 33.8 + 28.9 + 25.0 + 4.1 + 2.8 + 0.6 + 0.5 + 0.3 + 1.5 ≈
+97.5% — the rest is malloc + system glue. Matches the original
+58.4% `Worker::simulate` body (= 33.8 + 25.0 + 0.5 + 0.3 = 59.6%
+post-decomposition).
+
+**Per-call cost ratio**: fast-path uses 33.8% of total over 85% of
+visits → ~0.40 / visit; slow-path uses 25.0% over 15% of visits →
+~1.67 / visit. Slow-path is ~4× more expensive per call but called
+~6× less often, so the two are roughly comparable in total budget.
+
+### Post-020 cross-scenario snapshot (historical reference)
 
 | Frame | step-easy | step-mid | step-hard | game-mid |
 | --- | ---: | ---: | ---: | ---: |
@@ -154,19 +199,34 @@ nearly 2.4× since 011.
 
 ## Where to look next
 
-Priority order, weighted by expected wall-clock win × confidence:
+Updated priority order after the 026 diagnostic. Wall-clock
+estimates are recalibrated against the per-frame breakdown.
 
-1. **`score_hand` instant-win pre-filter.** 29.2% surface (top
-   frame). A cheap rank-sum upper bound (popcount + sum of card
-   values, no chip/mult math) would let us skip the LUT call on
-   plays that *cannot* meet `score_needed`. Tightness of the bound
-   determines the win. Expected: 5–10%.
-2. **Slow-path inlining cleanup.** Remove `#[inline(never)]` from
-   `ucb_score` / `is_hopeless` now that we have a clean post-021A
-   profile to compare against. Expected: 1–2% on step-hard, ~0.5–1%
-   on step-mid.
-3. **Slab-indexed tree nodes** (one HashMap op per visit instead of
-   two). ~1.5% surface — small but structural. Expected: 1–3%.
-4. **Further `Worker::simulate` body refactor.** 58.3% surface but
-   now mostly genuine work (iteration + instant-win + slow-path
-   selection). Hard to attack without changing the algorithm.
+1. **Bypass `legal_moves` in the fast path.** 33.8% surface. The
+   first-visit fast path always selects `Play(first_hand)`. It
+   iterates `legal_moves` only to run the instant-win check on
+   each Play and to pick up `first_move`. If we iterate
+   `state.hand.hands()` directly inside the fast path, we drop
+   the Play/Discard branching, the `BalatroMove` enum wrapping,
+   and the `first_move` Option tracking. The slow path keeps
+   `legal_moves` (it needs Discards for UCB selection). Expected:
+   −10% to −15%. E1 byte-identical. Effort: low (single function).
+2. **`score_hand` instant-win pre-filter.** 28.9% surface, but
+   tight upper bounds are rare (a single 4-of-a-kind or straight
+   flush in the hand defeats most cheap bounds), and weak plays
+   are still useful as pseudo-discards for MCTS exploration.
+   Realistic bound triggers only at very-early game states where
+   `score_needed` is high. Expected: 3–7% (revised down). Effort:
+   medium.
+3. **Specialize for `discards_left == 0`.** Fast/slow paths
+   could lose the Play/Discard branching + Discard backprop arm.
+   Bigger relative effect on game-mid (which spends half its time
+   in no-discard regime). Expected: 2–5% on game-mid, marginal on
+   step-mid. Effort: medium-high.
+4. **Slab-indexed tree nodes** (one HashMap op per visit).
+   ~1.5% surface. Expected: 0.5–1.5% (revised down). Effort:
+   medium.
+5. **Remove `#[inline(never)]` from `ucb_score` / `is_hopeless`.**
+   Combined ~7% surface, but both only run on the slow path
+   (~15% of visits). Per-call overhead is small. Expected:
+   ~0.5–1% (revised down). Effort: trivial.

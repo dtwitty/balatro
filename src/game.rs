@@ -1,5 +1,5 @@
 use crate::hand_lut;
-use crate::low_level::CardSet;
+use crate::low_level::{CardSet, HandsIterator};
 use wyrand::WyRand;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +45,31 @@ pub enum BalatroMove {
     Discard(CardSet),
 }
 
+/// Variant A (card-major): yields `Play(h), Discard(h)` pairs per hand
+/// in `HandsIterator` order. Iteration order matches the pre-021
+/// `flat_map`+`flatten` exactly.
+pub struct LegalMovesIter {
+    hands: HandsIterator,
+    pending_discard: Option<CardSet>,
+    emit_discards: bool,
+}
+
+impl Iterator for LegalMovesIter {
+    type Item = BalatroMove;
+
+    #[inline]
+    fn next(&mut self) -> Option<BalatroMove> {
+        if let Some(hand) = self.pending_discard.take() {
+            return Some(BalatroMove::Discard(hand));
+        }
+        let hand = self.hands.next()?;
+        if self.emit_discards {
+            self.pending_discard = Some(hand);
+        }
+        Some(BalatroMove::Play(hand))
+    }
+}
+
 impl BalatroState {
     /// `#[inline(never)]` for profile clarity — called once at the top of
     /// every `Worker::simulate` invocation; folding it into simulate hides
@@ -68,28 +93,20 @@ impl BalatroState {
     /// `.next()` call site; the never-inline only exposes the iterator
     /// *construction* (cheap) as a frame. Net perf impact is ~zero
     /// because the construction is one or two stack writes.
+    ///
+    /// Yields `Play(h0), Discard(h0), Play(h1), Discard(h1), …` (with
+    /// the Discards omitted when `discards_left == 0`). Hand-rolled
+    /// state machine (experiment 021) — the previous
+    /// `flat_map(|h| [Some(Play), maybe Some(Discard)].into_iter()
+    /// .flatten())` surfaced as `FlattenCompat::next` at 54–60% of
+    /// step-mid self time after 020 exposed it.
     #[inline(never)]
-    pub fn legal_moves(&self) -> impl Iterator<Item = BalatroMove> {
-        // Every hand is emittable as a Play and (if discards remain) as a
-        // Discard. The dominated-hand, non-high-card, and single-card-
-        // discard heuristics that previously filtered this set were
-        // removed in experiment 017 — they helped at low target scores
-        // but hurt the AI's multi-hand strategy at higher targets, where
-        // the win-rate gain (+10–11pp at t=1000 / t=1200) clearly
-        // outweighs the t=500 loss.
-        let discards_left = self.discards_left;
-        self.hand.hands().flat_map(move |hand| {
-            [
-                Some(BalatroMove::Play(hand)),
-                if discards_left > 0 {
-                    Some(BalatroMove::Discard(hand))
-                } else {
-                    None
-                },
-            ]
-            .into_iter()
-            .flatten()
-        })
+    pub fn legal_moves(&self) -> LegalMovesIter {
+        LegalMovesIter {
+            hands: self.hand.hands(),
+            pending_discard: None,
+            emit_discards: self.discards_left > 0,
+        }
     }
 
     pub fn apply_move(&self, mv: BalatroMove, rng: &mut WyRand) -> BalatroState {

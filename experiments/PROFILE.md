@@ -10,13 +10,14 @@ update this file in the same commit (alongside `BASELINE.md`).
 
 ## Commit
 
-`0ad0490` — post-020 (first-visit fast path). Diagnostic
-`#[inline(never)]` hints from post-017 still in place on the four
-hot-path entry points (`outcome`, `legal_moves`,
-`NodeStats::is_hopeless`, the extracted `mcts::ucb_score`). The hints
-cost ≤0.5% wall-clock (within noise across all S2 scenarios) and
-make the profile much more interpretable. Recorded with `cargo build
---profile profiling` (release codegen + line-tables-only DWARF).
+post-021A — hand-rolled card-major `LegalMovesIter`, built on
+`28edf69` (post-020). Diagnostic `#[inline(never)]` hints from
+post-017 still in place on the four hot-path entry points
+(`outcome`, `legal_moves`, `NodeStats::is_hopeless`, the extracted
+`mcts::ucb_score`). The hints cost ≤0.5% wall-clock (within noise
+across all S2 scenarios) and make the profile much more
+interpretable. Recorded with `cargo build --profile profiling`
+(release codegen + line-tables-only DWARF).
 
 ## Machine
 
@@ -26,22 +27,29 @@ scenario.
 
 ## Top self-time frames
 
-All four scenarios recorded at `0ad0490` with the post-020 profile.
+### step-mid (total samples post-021A = 7,915; post-020 = 10,240)
 
-### step-mid (total samples post-020 = 10,240; post-018 = 11,318)
-
-| Frame | post-020 self | post-018 self | post-017 self |
+| Frame | post-021A self | post-020 self | post-018 self |
 | --- | ---: | ---: | ---: |
-| `FlattenCompat::next` (legal_moves' inner iter) | **56.5%** | folded in (≤0.1%) | folded in |
-| `game::score_hand` | 18.0% | 16.5% | 17.8% |
-| `Worker::simulate` (body) | **16.7%** | 69.5% | 67.6% |
-| `NodeStats::is_hopeless` | 3.4% | 2.5% | 2.7% |
-| `mcts::ucb_score` | 2.2% | 8.3% | 9.2% |
-| `hashbrown::*` (all combined) | ~1.5% | ~1% | ~1% |
-| `BalatroState::apply_move` | 0.3% | 0.2% | 0.2% |
-| `BalatroState::legal_moves` (construction only) | 0.0% | 0.1% | 0.1% |
+| `Worker::simulate` (body, w/ legal_moves inlined) | **58.3%** | 16.7% | 69.5% |
+| `game::score_hand` | **29.2%** | 18.0% | 16.5% |
+| `NodeStats::is_hopeless` | 4.5% | 3.4% | 2.5% |
+| `mcts::ucb_score` | 3.7% | 2.2% | 8.3% |
+| `FlattenCompat::next` | **gone** | 56.5% | (folded in) |
+| `hashbrown::*` (all combined) | ~1.5% | ~1.5% | ~1% |
+| `BalatroState::apply_move` | 0.4% | 0.3% | 0.2% |
+| `BalatroState::legal_moves` (construction only) | 0.1% | 0.0% | 0.1% |
 
-### All four scenarios (post-020 self time)
+Total samples shrank 23% (10,240 → 7,915), in agreement with the
+29% step-mid wall-clock improvement. The `FlattenCompat::next`
+frame disappeared entirely: variant A's hand-rolled
+`LegalMovesIter::next` is small enough that LLVM inlined it back
+into `Worker::simulate`. The cost that used to live in
+`FlattenCompat` is now charged to `simulate` and (to a smaller
+extent) to `score_hand`, whose share grew because the total
+shrank around it.
+
+### Post-020 cross-scenario snapshot (kept for historical reference)
 
 | Frame | step-easy | step-mid | step-hard | game-mid |
 | --- | ---: | ---: | ---: | ---: |
@@ -53,13 +61,24 @@ All four scenarios recorded at `0ad0490` with the post-020 profile.
 | `apply_move` | 0.4% | 0.3% | 0.3% | 0.3% |
 | total samples | 2,431 | 10,240 | 25,016 | 10,258 |
 
-`is_hopeless` and `ucb_score` grow relative share at step-mid /
-step-hard vs step-easy as the slow-path fraction climbs with sim
-budget (longer searches → more revisits per state). step-easy is
-mostly fast-path; step-hard has the most slow-path visits in
-absolute terms.
+Post-021A cross-scenario re-record deferred — only step-mid was
+profiled this round. The structural shift (FlattenCompat gone,
+simulate body grew) is expected to be uniform across scenarios
+because variant A changes per-call iteration cost identically
+everywhere.
 
-## What 020 did to the profile
+## What 021A did to the profile
+
+The `FlattenCompat::next` frame vanished entirely. Replacing the
+nested `flat_map(|hand| [Some(Play), maybe Some(Discard)]
+.into_iter().flatten())` with a hand-rolled state machine let LLVM
+inline the whole iterator into `Worker::simulate`, fusing the
+Play / Discard branching with the surrounding selection-loop work.
+What was 56.5% in a separate frame became cost charged to
+`simulate` and (smaller share) `score_hand`. Total samples
+dropped 23%.
+
+## What 020 did to the profile (historical)
 
 Two big shifts, both expected:
 
@@ -67,18 +86,11 @@ Two big shifts, both expected:
    On ~85% of step-mid visits (first-visit nodes), the fast path now
    skips the per-child HashMap probe + `ucb_score` math + `is_hopeless`
    call + best-move tracking. Only ~15% of visits still hit the
-   slow-path selection loop. `ucb_score` and `is_hopeless` shed
-   proportional share (8.3% → 2.2%, 2.5% → 3.4%).
-2. **`FlattenCompat::next` exposed at 56.5% (was folded into
-   simulate at ≤0.1%).** The `legal_moves` iterator's nested
-   `flat_map(|hand| [Some(Play), maybe Some(Discard)].into_iter().flatten())`
-   pattern was previously inlined into the `simulate` selection
-   loop and attributed there. With the slow-path body gone for most
-   visits, the inner iterator's `next()` no longer inlines into a
-   call site that consumes most of the time, and it surfaces as its
-   own frame. Crucially, both fast and slow paths still call it
-   100×/visit — the bytes haven't gone anywhere, they just have a
-   different name.
+   slow-path selection loop.
+2. **`FlattenCompat::next` exposed at 56.5%.** The legal_moves
+   iterator's overhead was previously hidden inside the larger
+   `simulate` body. Once 020 shrank that body, the iterator
+   surfaced as its own frame. 021A then eliminated it entirely.
 
 ## What 017 did to the profile (historical)
 
@@ -96,17 +108,14 @@ check.
 - `hand_lut::lookup_hand_type` / `lookup_score` / `mask_to_index` show
   **zero self time** — all inlined into their callers
   (`legal_moves` — basically gone — and `score_hand`).
-- **`HandsIterator::next` no longer fully inlines into `simulate`.**
-  Post-020, the dominant per-visit consumer of `legal_moves` items is
-  inside the much-shorter fast-path loop body, and LLVM appears to
-  break out the nested-flatten state machine into the standalone
-  `FlattenCompat::next` frame (54–60% of self time). This frame
-  *includes* the Gosper bit-step work plus the inner `[Some, Some|None]
-  .into_iter().flatten()` plumbing.
+- **`LegalMovesIter::next` is inlined into `Worker::simulate`.**
+  Hand-rolled state machine = small enough body that LLVM folds it
+  in. The Gosper bit-step inside `HandsIterator::next` is also
+  inlined. There's no separate legal_moves frame post-021A.
 - `node.children.get(&m)` (the inner-children FxHashMap probe inside
-  the selection loop) is still inlined into the slow path of
-  `simulate`. Slow path is only ~15% of step-mid visits, so its
-  contribution to the 16.7% `simulate` self-time is small.
+  the slow-path selection loop) is still inlined into `simulate`.
+  Slow path is only ~15% of step-mid visits, so its contribution
+  to the 58.3% `simulate` self-time is small.
 - `BalatroState::apply_move`, `BalatroState::outcome`,
   `BalatroState::legal_moves`, `NodeStats::is_hopeless`, and
   `mcts::ucb_score` all carry `#[inline(never)]` for diagnostic
@@ -114,65 +123,50 @@ check.
 
 ## Headline takeaways
 
-1. **`legal_moves` iteration is the new dominant cost (54–60%).**
-   The nested `flat_map(|hand| [Some(Play), maybe Some(Discard)]
-   .into_iter().flatten())` pattern surfaces as `FlattenCompat::next`
-   across every scenario. Roughly twice the share of any other
-   frame. Highest-yield target. Either rewrite as a single hand-
-   rolled state machine, or fuse the iterator inline at consumer
-   sites in `simulate` (both fast and slow paths) so the Play/Discard
-   branching happens in the loop body rather than inside an iterator
-   `next()`.
-2. **`score_hand` is still meaningful (17.5–20.8%).** Body is
-   `mask_to_index` + LUT load. Reducing call rate (cheap upper-bound
-   pre-filter for "could this play win?") goes straight to wall-clock.
-   Per-call cost is already fairly tight after 018's per-size unroll.
-3. **`Worker::simulate` body is no longer dominant (14–18%).** 020
-   collapsed the selection-loop share by ~53pp. Further work on the
-   slow path (e.g., remove `#[inline(never)]` from `ucb_score` /
-   `is_hopeless`, hoist `c*sqrt(ln_total)`) is now sub-1% targets.
-4. **HashMap is still not the bottleneck (~1–1.5%).** The structural
-   slab-tree refactor remains a small win (1-3%), not a big one.
-5. **`is_hopeless` (1.6–3.4%) and `ucb_score` (1.8–2.6%) are small.**
-   Their share rose modestly at step-hard / step-mid because the
-   slow-path fraction grows with sim budget; not tuning targets in
-   isolation.
+1. **`score_hand` is now the highest-yield single frame (29.2%).**
+   Body is `mask_to_index` + LUT load. Most calls come from the
+   per-Play instant-win check in `Worker::simulate`. Reducing call
+   rate via a cheap rank-sum upper-bound pre-filter is the natural
+   next experiment (proposal 022).
+2. **`Worker::simulate` body is back to dominant (58.3%) but for a
+   different reason.** Post-020 it was 16.7% because the slow-path
+   loop was skipped 85% of the time. Post-021A it absorbs the
+   inlined `LegalMovesIter::next` work. The body is now mostly
+   *iteration* (legal_moves yielding) plus the instant-win
+   `score_hand` call site plus the slow-path selection on ~15% of
+   visits.
+3. **HashMap is still not the bottleneck (~1.5%).** Slab-tree
+   refactor remains a small win (1–3%), not a big one.
+4. **`is_hopeless` (4.5%) and `ucb_score` (3.7%) are small.** Their
+   share rose modestly because the total shrank around them, not
+   because their absolute cost moved. Removing `#[inline(never)]`
+   from these is a sub-1% wall-clock target.
 
 ## Tree topology
 
 Step-mid wall-clock progression (M4 Pro, same machine throughout):
-0.429s (post-011) → 0.314s (post-018) → **0.256s (post-020)**. The
-post-020 number is ~40% faster than post-011 and ~18% faster than
-post-018. The 020 wall-clock gain came almost entirely from cutting
-the slow-path selection loop on first-visits — `Worker::simulate`
-body shrank 69.5% → 16.7% of self time. `FlattenCompat::next` did
-not actually slow down in absolute terms; it just stopped being
-masked by the larger body around it.
+0.429s (post-011) → 0.314s (post-018) → 0.256s (post-020) →
+**0.181s (post-021A)**. Post-021A is ~58% faster than post-011 and
+~29% faster than post-020. The 021A win came from eliminating
+adapter overhead in `legal_moves`; 020 from skipping the slow-path
+selection loop on first-visits; cumulative cumulative reduction is
+nearly 2.4× since 011.
 
 ## Where to look next
 
 Priority order, weighted by expected wall-clock win × confidence:
 
-1. **Rewrite `legal_moves` as a hand-rolled state machine.** 54–60%
-   surface across all scenarios. The current nested
-   `flat_map(|hand| [Some(Play), maybe Some(Discard)].into_iter()
-   .flatten())` defeats LLVM's iterator fusion. A single
-   `LegalMovesIterator` struct holding a `HandsIterator` + a u8
-   phase (0 = emit Play, 1 = emit Discard if allowed, advance hand)
-   should drop this frame by 30–60%. Expected wall-clock win: 15-30%.
-2. **Fuse `legal_moves` into the consumers.** Alternative to (1):
-   both fast and slow paths in `simulate` are the only consumers.
-   Drop `legal_moves()` entirely and inline `hand.hands()` + the
-   Play/Discard branching into each path. Higher refactor risk but
-   eliminates the iterator interface overhead entirely.
-3. **`score_hand` instant-win pre-filter.** 17.5–20.8% surface. A
-   cheap rank-sum upper bound (popcount + sum of card values, no
-   chip/mult math) would let us skip the LUT call on plays that
-   *cannot* meet `score_needed`. Tightness of the bound determines
-   the win. Expected: 5-10%.
-4. **Slow-path inlining cleanup.** Remove `#[inline(never)]` from
-   `ucb_score` / `is_hopeless` now that we have a clean post-020
-   profile to compare against. Expected: 1-2% on step-hard (more
-   slow-path visits) and ~0.5-1% on step-mid.
-5. **Slab-indexed tree nodes** (one HashMap op per visit instead of
-   two). ~1.5% surface — small but structural. Expected: 1-3%.
+1. **`score_hand` instant-win pre-filter.** 29.2% surface (top
+   frame). A cheap rank-sum upper bound (popcount + sum of card
+   values, no chip/mult math) would let us skip the LUT call on
+   plays that *cannot* meet `score_needed`. Tightness of the bound
+   determines the win. Expected: 5–10%.
+2. **Slow-path inlining cleanup.** Remove `#[inline(never)]` from
+   `ucb_score` / `is_hopeless` now that we have a clean post-021A
+   profile to compare against. Expected: 1–2% on step-hard, ~0.5–1%
+   on step-mid.
+3. **Slab-indexed tree nodes** (one HashMap op per visit instead of
+   two). ~1.5% surface — small but structural. Expected: 1–3%.
+4. **Further `Worker::simulate` body refactor.** 58.3% surface but
+   now mostly genuine work (iteration + instant-win + slow-path
+   selection). Hard to attack without changing the algorithm.

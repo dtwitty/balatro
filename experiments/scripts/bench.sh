@@ -45,11 +45,10 @@ fi
 
 mkdir -p "$RESULTS"
 
-BIN_MAIN="$TARGET_DIR/balatro"
 BIN_STEP="$TARGET_DIR/bench-step"
 BIN_PLAY="$TARGET_DIR/play-many"
 
-for B in "$BIN_MAIN" "$BIN_STEP" "$BIN_PLAY"; do
+for B in "$BIN_STEP" "$BIN_PLAY"; do
   if [[ ! -x "$B" ]]; then
     echo "missing binary: $B (run \`cargo build --release\` in $TARGET_DIR/..)" >&2
     exit 66
@@ -86,10 +85,13 @@ run_e1() {
   local out="$RESULTS/${TAG}-${tag}.txt"
   : >"$out"
   echo "[bench] $TAG :: $tag (sims=$sims N=$seeds)"
-  for T in "${E1_TARGETS[@]}"; do
-    echo "[bench]   target=$T"
+  for entry in "${E1_CONFIGS[@]}"; do
+    local label="${entry%%:*}"
+    local args="${entry#*:}"
+    echo "[bench]   $label"
+    # shellcheck disable=SC2086
     "$BIN_PLAY" \
-      --target-score "$T" \
+      $args \
       --num-simulations "$sims" \
       --num-seeds "$seeds" \
       | tee -a "$out"
@@ -104,22 +106,15 @@ run_hyperfine() {
     exit 66
   fi
   local args="${!args_var}"
-  local bin
-  case "$scenario" in
-    step-*) bin="$BIN_STEP" ;;
-    game-*) bin="$BIN_MAIN" ;;
-    *) echo "scenario $scenario has no binary mapping" >&2; exit 66 ;;
-  esac
   local out="$RESULTS/${TAG}-${scenario}.json"
-  echo "[bench] $TAG :: $scenario :: $bin $args"
-  hyperfine -w "$WARMUP" -m "$RUNS" --export-json "$out" "$bin $args"
+  echo "[bench] $TAG :: $scenario :: $BIN_STEP $args"
+  hyperfine -w "$WARMUP" -m "$RUNS" --export-json "$out" "$BIN_STEP $args"
 }
 
 for SCENARIO in "${SETS[@]}"; do
   case "$SCENARIO" in
-    e1)      run_e1 e1      "$BUDGET_E1_SIMS"      "$BUDGET_E1_SEEDS" ;;
-    e1-high) run_e1 e1-high "$BUDGET_E1_SIMS_HIGH" "$BUDGET_E1_SEEDS_HIGH" ;;
-    *)       run_hyperfine "$SCENARIO" ;;
+    e1) run_e1 e1 "$BUDGET_E1_SIMS" "$BUDGET_E1_SEEDS" ;;
+    *)  run_hyperfine "$SCENARIO" ;;
   esac
 done
 

@@ -62,11 +62,7 @@ if [[ -z "${!ARGS_VAR:-}" ]]; then
 fi
 ARGS="${!ARGS_VAR}"
 
-case "$SCENARIO" in
-  step-*) BIN="$TARGET_DIR/bench-step" ;;
-  game-*) BIN="$TARGET_DIR/balatro" ;;
-  *) echo "scenario $SCENARIO has no binary mapping" >&2; exit 66 ;;
-esac
+BIN="$TARGET_DIR/bench-step"
 
 if [[ ! -x "$BIN" ]]; then
   echo "missing binary: $BIN (run \`cargo build --profile profiling\` in $TARGET_DIR/..)" >&2

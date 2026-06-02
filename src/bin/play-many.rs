@@ -46,6 +46,14 @@ struct Args {
     /// Override rayon's thread count. Default: rayon's default (all cores).
     #[arg(long)]
     threads: Option<usize>,
+
+    /// When true, each MCTS call runs single-threaded and games run in
+    /// parallel via rayon (deterministic per seed). When false, each MCTS
+    /// call uses all rayon threads and games run sequentially (matches
+    /// production assist-like usage; per-seed determinism is lost but the
+    /// aggregate rate is identical in expectation).
+    #[arg(long, default_value_t = false)]
+    single_threaded_mcts: bool,
 }
 
 /// Play one full game seeded by `seed` and return true iff the AI wins.
@@ -73,9 +81,7 @@ fn play_one_game(args: &Args, seed: u64) -> bool {
         args.exploration_constant,
         HopelessConfig::default(),
     );
-    // Each game runs MCTS single-threaded so we can parallelize at the
-    // game level instead. That keeps win rate deterministic per seed.
-    mcts.set_single_threaded(true);
+    mcts.set_single_threaded(args.single_threaded_mcts);
 
     loop {
         match state.outcome() {
@@ -114,12 +120,19 @@ fn main() {
             .expect("rayon thread pool init");
     }
 
-    // Use rayon::join-style parallelism: each seed is one game. Order
-    // doesn't matter since we just count wins.
-    let wins: u64 = (0..args.num_seeds)
-        .into_par_iter()
-        .map(|seed| if play_one_game(&args, seed) { 1u64 } else { 0u64 })
-        .sum();
+    // When MCTS is single-threaded, parallelize games across rayon. When
+    // MCTS uses all cores per move, games must run sequentially to avoid
+    // oversubscription.
+    let wins: u64 = if args.single_threaded_mcts {
+        (0..args.num_seeds)
+            .into_par_iter()
+            .map(|seed| if play_one_game(&args, seed) { 1u64 } else { 0u64 })
+            .sum()
+    } else {
+        (0..args.num_seeds)
+            .map(|seed| if play_one_game(&args, seed) { 1u64 } else { 0u64 })
+            .sum()
+    };
 
     let n = args.num_seeds;
     let rate = wins as f64 / n as f64;

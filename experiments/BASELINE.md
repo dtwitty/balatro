@@ -1,98 +1,106 @@
 # Current Baseline
 
-Snapshot of S1 / S2 / E1 against `master` at the latest commit where a
-performance experiment landed (or was last re-measured). Each experiment
-references this file as its "Baseline" line.
+Snapshot of S2 and E1 at the canonical 200K-sim production budget,
+multi-threaded MCTS. All three scenarios share `sims = 200 000`; the
+variation is the game configuration. S1 (full-game wall-clock) was
+dropped: at 200K sims per move it's just N × S2 with no extra signal.
 
-When an experiment is **adopted**, re-run the full bench against the new
+When an experiment is **adopted**, re-run `bench.sh` against the new
 master and update this file in the same commit.
 
-The raw `experiments/results/baseline-<sha>-*` files are gitignored; this
-table is the committed snapshot.
+The raw `experiments/results/baseline-<sha>-*` files are gitignored;
+this table is the committed snapshot.
 
 ## Commit
 
-post-030 — *decouple `to_cardset` loop iterations via precomputed
-bit_masks*. Built on post-028 (`ba87ab0`); 029 was dropped (writeup-only
-commit `0dc733c`).
+post-037 — *tree-parallel MCTS with virtual loss adopted as the
+production strategy.* Built on post-030 (`0466d32`); 031, 032, 033,
+036 dropped; 034 (audit) and 035 (sync-at-depth) superseded by 037.
 
 ## Machine
 
-Apple M4 Pro, 48 GB. 10 performance cores + 4 efficiency cores
-(rayon default = 14 threads → 14 root-parallel MCTS trees).
-macOS Darwin 25.5.0. `cargo --version`: 1.85+ (edition 2024).
+Apple M4 Pro, 48 GB. 10 performance cores + 4 efficiency cores (rayon
+default = 14 threads). macOS Darwin 25.5.0. `cargo --version`: 1.85+
+(edition 2024).
 
-(This file's `## Machine` line previously read "M1 Pro, 32 GB" — that
-was a stale template, not a different machine. All historical post-011 /
-post-010 / older numbers in this repo were also recorded on the M4 Pro
-listed above. The post-011 → post-017 deltas below are valid
-same-machine comparisons.)
+## MCTS configuration
 
-## S2 (per-call wall-clock, hyperfine, n=30 unless noted)
+| Param | Value |
+|---|---|
+| Strategy             | tree-parallel (shared `DashMap`-backed tree, atomic stats) |
+| Threads              | rayon default (= 14 on this machine) |
+| Virtual loss         | 1 |
+| Exploration constant | 0.5 (post-010) |
+| Hopeless pruning     | Wilson UB, z=1.96, threshold=0.01, min_visits=10 |
+| Sim budget per call  | 200 000 |
 
-| Scenario | mean (s) | σ (s) |
-|---|---|---|
-| step-easy  (target=500,  sims=5,000,  n=68)  | 0.0414 | 0.0047 |
-| step-mid   (target=1000, sims=20,000)        | 0.1354 | 0.0127 |
-| step-hard  (target=1200, sims=50,000)        | 0.3373 | 0.0189 |
+## Scenarios
 
-vs post-028 (post-030 deltas, same-machine, paired-load comparison —
-see experiment 030 for the bench-environment note):
-- step-easy: **−16.0%** wall-clock (p = 1.4e-12)
-- step-mid:  **−13.3%** (p = 6.3e-10)
-- step-hard: **−17.3%** (p = 1.3e-10)
+| Tag    | Target | Hands left | Discards left | Use case |
+|--------|--------|------------|---------------|----------|
+| t300   | 300    | 1          | 3             | One-play game; mostly a discard-search benchmark |
+| t800   | 800    | 4          | 3             | Standard production-like game |
+| t1200  | 1200   | 4          | 4             | Hard target with the extra discard |
 
-vs post-011 (cumulative: 014 leaf-shortcut + 017 heuristics removal +
-018 score_hand specialization + 020 first-visit fast path + 021A
-hand-rolled iterator + 027 fast-path legal_moves bypass + 028 size-
-gated instant-win + 030 decouple to_cardset):
-- step-easy: **−61%** wall-clock
-- step-mid:  **−68%**
-- step-hard: **−67%**
+## S2 (per-call wall-clock, hyperfine n=30)
 
-## S1 (end-to-end game wall-clock, hyperfine n=30)
+| Scenario | mean (s) | σ (s) | runs |
+|---|---|---|---|
+| t300  | 0.237 | 0.039 | 30 |
+| t800  | 0.976 | 0.041 | 30 |
+| t1200 | 1.033 | 0.092 | 30 |
 
-| Scenario | mean (s) | σ (s) |
-|---|---|---|
-| game-mid (target=800, sims=5,000, --single-threaded) | 0.1449 | 0.0054 |
+Notes on parallelism efficiency (from hyperfine's user-time / wall-time
+ratio):
 
-vs post-028: **−14.2%** (p = 2.6e-24).
-vs post-011: **−62%** cumulative.
+| Scenario | User time | Wall time | Threads used (effective) |
+|---|---|---|---|
+| t300  | 1.27 s | 0.24 s | ~5.4× |
+| t800  | 3.49 s | 0.98 s | ~3.6× |
+| t1200 | 3.32 s | 1.03 s | ~3.2× |
 
-## E1 (win rate, sims=5,000, N=400)
+Multi-threaded MCTS is leaving headroom on this 14-core machine.
+Atomic shard contention on the shared `DashMap` is the suspected
+bottleneck — likely the next optimization target.
 
-| Target | wins | rate | 95% CI (Wilson) | vs post-011 |
-|---|---|---|---|---|
-| 500  | 352/400 | 88.00% | [84.45%, 90.83%] | **−9.75pp** |
-| 1000 | 115/400 | 28.75% | [24.53%, 33.37%] | **+10.00pp** |
-| 1200 |  78/400 | 19.50% | [15.92%, 23.67%] | **+11.25pp** |
+## E1 (win rate, sims=200 000, N=100, multi-threaded MCTS)
 
-Byte-identical to post-018; 020, 021A, 027, 028, and 030 are all pure performance refactors. The
-target-dependent split (vs post-011) is from 017: AI is more useful
-at the harder targets and the engineering simplification is significant.
-See `017-heuristic-verify.md` for the full per-target analysis.
+| Tag    | wins | rate   | 95% CI (Wilson)   |
+|--------|------|--------|-------------------|
+| t300   | 90/100 | 90.00% | [82.56%, 94.48%] |
+| t800   | 49/100 | 49.00% | [39.42%, 58.65%] |
+| t1200  | 52/100 | 52.00% | [42.32%, 61.54%] |
+
+The win rate for t1200 (with the extra discard) is slightly *higher*
+than t800 — adding a 4th discard at the harder target more than
+compensates for the +50% target jump.
+
+E1 is run with **multi-threaded MCTS** (matches production assist-like
+use) — `play-many --num-seeds 100` runs games sequentially, each game
+gets all rayon threads on the inner MCTS. Per-seed determinism is
+lost (atomic interleaving across threads), but the aggregate rate is
+stable at N=100. For a fully deterministic measurement, pass
+`--single-threaded-mcts` and bump N to 400; that mode parallelizes
+across games and is byte-reproducible per seed.
 
 ## Total bench wall-clock
 
-~60 seconds end-to-end on this machine.
+S2 portion: ~80 seconds for all three scenarios (30 runs each).
+E1 portion: ~7 minutes (3 scenarios × 100 games).
+Total: ~8-9 minutes.
 
 ---
 
-## Previous baseline (post-011, reference)
+## Previous baseline (post-030, reference)
 
-Pre-017 numbers, for historical comparison and to track the size of
-the 017 movement:
+The prior baseline measured at the much-lower 5K / 20K / 50K sim
+budget that the old hyperfine scenarios used. Per-call S2 numbers
+aren't comparable to post-037 because (a) the budget changed by 4-40×
+and (b) post-030 used root parallelism while post-037 uses
+tree-parallel.
 
-| Scenario | mean (s) | σ (s) |
-|---|---|---|
-| step-easy | 0.1054 | 0.0044 |
-| step-mid  | 0.4288 | 0.0538 |
-| step-hard | 1.0160 | 0.0300 |
-| game-mid  | 0.3771 | 0.0151 |
-
-| Target | wins/N | rate |
-|---|---|---|
-| 500  | 391/400 | 97.75% |
-| 1000 |  75/400 | 18.75% |
-| 1200 |  33/400 |  8.25% |
-
+The E1 budget at 5K is preserved for cross-checking and as a smoke
+test for low-budget regressions: `play-many --target-score 1000
+--num-simulations 5000 --single-threaded-mcts --num-seeds 400` should
+return ≥ 28% rate (post-030 was 28.75%, post-037 was 29.00% in the
+last single-threaded measurement).

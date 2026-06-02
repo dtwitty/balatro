@@ -1,4 +1,8 @@
-# Benchmark scenarios for balatro MCTS.
+# Benchmark scenarios for balatro MCTS at the 200K-sim production budget.
+#
+# All three scenarios share the same sim budget (200 000). The user-facing
+# variation is the game configuration (target, hands, discards) — this is
+# what changes the search shape and difficulty in practice.
 #
 # Two layers:
 #
@@ -6,57 +10,49 @@
 #       state. Run via the bench-step binary, wrapped by hyperfine. These
 #       isolate the per-call cost from the rest of the game loop.
 #
-#   S1 (end-to-end): time a full game via the main balatro binary, wrapped
-#       by hyperfine. The single S1 scenario is `game-mid`.
+#   E1 (win rate): run play-many with the same game configuration. Both
+#       MCTS calls (S2) and play-many (E1) use MULTI-THREADED MCTS — that
+#       matches production assist-like usage and makes the S2 wall-clock
+#       directly relate to per-move time in real play.
 #
-#   E1 (win rate): run play-many at three target scores. Reported as
-#       wins/N with a 95% Wilson CI. The fixed sim budget (BUDGET_E1) was
-#       chosen by a pilot sweep so the AI's win rate is informative at
-#       every target (not 0%, not 100%) and the whole sweep fits well
-#       inside 5 minutes on a modern laptop.
+# S1 (full-game wall-clock) was dropped: at 200K sims the full game is
+# just N × S2, which adds no signal over the per-call measurement.
+
+# Common: 200K sims per MCTS call.
+BUDGET_SIMS=200000
 
 # --- S2 step-bench scenarios (bench-step binary) -----------------------------
 
-# target=500 / sims=5000 — fastest path; isolates per-step cost when the
-# search is shallow and the game is winnable quickly.
-SCENARIO_step_easy="--target-score 500 --num-simulations 5000 --seed 1"
+# t300 — target=300, hands=1, discards=3. Tiny game (≤ 1 play, ≤ 3 discards),
+# but the per-call search still expands a substantial transposition tree at
+# 200K sims. Stresses the discard-bound search where the play branch is
+# effectively decided.
+SCENARIO_t300="--target-score 300 --hands-left 1 --discards-left 3 --num-simulations $BUDGET_SIMS --seed 1"
 
-# target=1000 / sims=20000 — mid-depth search, exercising the tree more.
-SCENARIO_step_mid="--target-score 1000 --num-simulations 20000 --seed 2"
+# t800 — target=800, hands=4, discards=3. Mid-difficulty production-like
+# game. Standard hand budget; a representative state that exercises both
+# Play and Discard branches.
+SCENARIO_t800="--target-score 800 --hands-left 4 --discards-left 3 --num-simulations $BUDGET_SIMS --seed 2"
 
-# target=1200 / sims=50000 — deepest search; sensitive to per-sim overhead
-# and to anything that affects the transposition cache.
-SCENARIO_step_hard="--target-score 1200 --num-simulations 50000 --seed 3"
+# t1200 — target=1200, hands=4, discards=4. Hard target with the extra
+# discard. Largest search space; the regime where parallel info-sharing
+# strategies show the biggest strength gap.
+SCENARIO_t1200="--target-score 1200 --hands-left 4 --discards-left 4 --num-simulations $BUDGET_SIMS --seed 3"
 
-# --- S1 game scenario (main balatro binary) ----------------------------------
-
-# Single full game at target=800. Captures whole-game costs (rebuild MCTS
-# per turn, deal/discard logic, printing).
-SCENARIO_game_mid="--target-score 800 --num-simulations 5000 --seed 4 --single-threaded"
-
-# --- E1 win-rate scenario (play-many binary) ---------------------------------
+# --- E1 win-rate configurations (play-many binary) ---------------------------
 #
-# Three targets at the same sim budget and seed count. BUDGET_E1 was
-# picked from a pilot sweep at N=100:
-#   sims=5000 → target=500: 95%, target=1000: 14%, target=1200: 12%.
-# Target=500 has headroom (regression signal); the harder targets have
-# headroom in the other direction (improvement signal). At N=400 the
-# Wilson 95% CI half-width is ~5 pp at p=0.5, narrower at the extremes.
+# Each entry is a parallel set of flags matching the S2 scenarios. Used by
+# bench.sh's `e1` action.
 
-BUDGET_E1_SIMS=5000
-BUDGET_E1_SEEDS=400
-E1_TARGETS=(500 1000 1200)
+E1_CONFIGS=(
+  "t300:--target-score 300 --initial-hands 1 --initial-discards 3"
+  "t800:--target-score 800 --initial-hands 4 --initial-discards 3"
+  "t1200:--target-score 1200 --initial-hands 4 --initial-discards 4"
+)
 
-# --- E1 high-budget tier (e1-high) -----------------------------------------
-#
-# Higher sim budget for algorithm experiments that need the AI to be near its
-# converged behavior (e.g., does an exploration strategy still help when each
-# root move gets 200+ visits instead of ~25?). Costs ~6 min on its own —
-# only run when an experiment is explicitly suspected to be sim-budget-bound.
-BUDGET_E1_SIMS_HIGH=50000
-BUDGET_E1_SEEDS_HIGH=200
+BUDGET_E1_SIMS=$BUDGET_SIMS
+BUDGET_E1_SEEDS=100
 
 # --- Defaults consumed by bench.sh -------------------------------------------
 
-# Which S2 / S1 scenarios bench.sh runs when no list is given.
-DEFAULT_SCENARIOS=(step-easy step-mid step-hard game-mid)
+DEFAULT_SCENARIOS=(t300 t800 t1200)

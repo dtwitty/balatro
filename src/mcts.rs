@@ -22,6 +22,11 @@ use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+// 041: triomphe's Arc stores a header + trailing slice in ONE allocation
+// (`from_header_and_iter`) and carries no weak count. Aliased to avoid
+// colliding with `std::sync::Arc` (still used for the tree / counters).
+use triomphe::Arc as NodeRc;
+use triomphe::HeaderSlice;
 use std::time::{Duration, Instant};
 use wyrand::WyRand;
 
@@ -144,43 +149,76 @@ impl AtomicStats {
     }
 }
 
-struct AtomicTreeNode {
-    /// Total visits to this node.
-    visits: AtomicU32,
-    /// Per-legal-move stats, eagerly allocated at node creation. Lookups
-    /// are linear scans over ~200-400 entries; binary search would shave
-    /// ~30ns at the cost of requiring `BalatroMove: Ord`.
-    children: Box<[(BalatroMove, AtomicStats)]>,
+/// 041: a tree node is a single allocation — the `visits` counter (header)
+/// plus the per-legal-move stats slice (`children`), laid out contiguously
+/// by `triomphe::Arc::from_header_and_iter`. Replaces the previous two
+/// allocations (`Arc<{visits, Box<[..]>}>`). `header` = visits,
+/// `slice` = children.
+type AtomicTreeNode = HeaderSlice<AtomicU32, [(BalatroMove, AtomicStats)]>;
+type NodeArc = NodeRc<AtomicTreeNode>;
+
+/// Build a node in one allocation, directly from the legal-move iterator
+/// (no intermediate `Vec`). `from_header_and_iter` needs an exact length, so
+/// `ExactMoves` carries the O(1) move count.
+#[inline]
+fn new_node(state: &BalatroState) -> NodeArc {
+    let moves = ExactMoves {
+        inner: state.legal_moves(),
+        remaining: legal_move_count(state),
+    };
+    NodeRc::from_header_and_iter(AtomicU32::new(0), moves.map(|m| (m, AtomicStats::new())))
 }
 
-impl AtomicTreeNode {
-    fn new(state: &BalatroState) -> Self {
-        let children: Vec<(BalatroMove, AtomicStats)> = state
-            .legal_moves()
-            .map(|m| (m, AtomicStats::new()))
-            .collect();
-        Self {
-            visits: AtomicU32::new(0),
-            children: children.into_boxed_slice(),
-        }
-    }
+#[inline]
+fn find<'a>(node: &'a AtomicTreeNode, mv: &BalatroMove) -> Option<&'a AtomicStats> {
+    node.slice.iter().find(|(m, _)| m == mv).map(|(_, s)| s)
+}
 
+/// Number of legal moves for `state`, in O(1), so the node's single
+/// allocation can be sized up front. Mirrors `LegalMovesIter`: `num_hands`
+/// Plays, plus the same number of Discards when discards remain.
+/// `num_hands = Σ_{k=1..=min(5,n)} C(n, k)` for `n` cards in hand (`n ≤ 8`).
+#[inline]
+fn legal_move_count(state: &BalatroState) -> usize {
+    const NUM_HANDS: [usize; 9] = [0, 1, 3, 7, 15, 31, 62, 119, 218];
+    let n = state.hand.0.count_ones() as usize;
+    let hands = NUM_HANDS[n];
+    if state.discards_left > 0 {
+        hands * 2
+    } else {
+        hands
+    }
+}
+
+/// `LegalMovesIter` wrapped with an exact remaining count so it satisfies
+/// `ExactSizeIterator` (required by `from_header_and_iter`). `Map` preserves
+/// `ExactSizeIterator`, so the `.map(...)` in `new_node` stays exact.
+struct ExactMoves {
+    inner: crate::game::LegalMovesIter,
+    remaining: usize,
+}
+impl Iterator for ExactMoves {
+    type Item = BalatroMove;
     #[inline]
-    fn find(&self, mv: &BalatroMove) -> Option<&AtomicStats> {
-        for (m, s) in self.children.iter() {
-            if m == mv {
-                return Some(s);
-            }
+    fn next(&mut self) -> Option<BalatroMove> {
+        let m = self.inner.next();
+        if m.is_some() {
+            self.remaining -= 1;
         }
-        None
+        m
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
     }
 }
+impl ExactSizeIterator for ExactMoves {}
 
 // 038-B: FxHash instead of the default SipHash. The key is an integer-packed
 // BalatroState; SipHash's DoS resistance buys nothing here and costs ~1% of
 // self-time. Shard placement changes; node identity/results do not. (B only
 // pays off once C's 256 shards are present — see ablation in 038 doc.)
-type SharedTree = DashMap<BalatroState, Arc<AtomicTreeNode>, FxBuildHasher>;
+type SharedTree = DashMap<BalatroState, NodeArc, FxBuildHasher>;
 
 /// Per-search atomic counters that aggregate into `SearchStats`.
 #[derive(Default)]
@@ -267,7 +305,7 @@ fn simulate(
     // the branch.
     let node = if let Some(existing) = tree.get(&state) {
         counters.tree_hits.fetch_add(1, Ordering::Relaxed);
-        Arc::clone(&existing)
+        NodeRc::clone(&existing)
     } else {
         // Miss: `entry()` re-checks under the write lock, so a node inserted
         // by another worker between our `get()` and here is still found
@@ -275,22 +313,22 @@ fn simulate(
         match tree.entry(state.clone()) {
             dashmap::mapref::entry::Entry::Occupied(o) => {
                 counters.tree_hits.fetch_add(1, Ordering::Relaxed);
-                Arc::clone(o.get())
+                NodeRc::clone(o.get())
             }
             dashmap::mapref::entry::Entry::Vacant(v) => {
-                let n = Arc::new(AtomicTreeNode::new(&state));
-                v.insert(Arc::clone(&n));
+                let n = new_node(&state);
+                v.insert(NodeRc::clone(&n));
                 n
             }
         }
     };
 
-    let total_visits = node.visits.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_visits = node.header.fetch_add(1, Ordering::Relaxed) + 1;
     let score_needed = state.target_score.saturating_sub(state.score);
     let min_winning_size = crate::hand_lut::min_winning_play_size(score_needed);
 
     // 028: inline winning-play check before any UCB work.
-    for (m, _) in node.children.iter() {
+    for (m, _) in node.slice.iter() {
         if let BalatroMove::Play(hand) = m {
             if hand.0.count_ones() >= min_winning_size
                 && crate::game::score_hand(*hand) >= score_needed
@@ -306,7 +344,7 @@ fn simulate(
     let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
     let mut best_nh: Option<(BalatroMove, OrderedFloat<f64>)> = None;
     let mut hopeless_count = 0u64;
-    for (m, s) in node.children.iter() {
+    for (m, s) in node.slice.iter() {
         let (v, w) = s.load();
         let score = ucb_score(v, w, ln_total, c);
         if best_move.map_or(true, |(_, b)| score > b) {
@@ -325,7 +363,7 @@ fn simulate(
         .expect("non-empty children");
 
     // Apply virtual loss on the selected child.
-    let sel_stats = node.find(&selected).expect("selected must exist");
+    let sel_stats = find(&node, &selected).expect("selected must exist");
     sel_stats.visits.fetch_add(vloss, Ordering::Relaxed);
 
     let next_state = state.apply_move(selected, rng);
@@ -532,7 +570,7 @@ impl MonteCarloTreeSearch {
         // Aggregate root visit distribution.
         self.last_root_stats.clear();
         if let Some(root_node) = tree.get(state) {
-            for (m, s) in root_node.children.iter() {
+            for (m, s) in root_node.slice.iter() {
                 let (v, w) = s.load();
                 self.last_root_stats.insert(*m, (v, w));
             }

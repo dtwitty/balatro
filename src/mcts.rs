@@ -20,7 +20,7 @@ use ordered_float::OrderedFloat;
 use rand::RngCore;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 // 041: triomphe's Arc stores a header + trailing slice in ONE allocation
 // (`from_header_and_iter`) and carries no weak count. Aliased to avoid
@@ -154,7 +154,17 @@ impl AtomicStats {
 /// by `triomphe::Arc::from_header_and_iter`. Replaces the previous two
 /// allocations (`Arc<{visits, Box<[..]>}>`). `header` = visits,
 /// `slice` = children.
-type AtomicTreeNode = HeaderSlice<AtomicU32, [(BalatroMove, AtomicStats)]>;
+/// 041+043 stacked: the node header carries the visit counter and 043's
+/// precomputed 028 instant-win verdict (a pure function of the state, set
+/// once at creation). `has_instant_win` is an `AtomicBool` only so it can be
+/// stored after `from_header_and_iter` builds the slice — reusing the built
+/// children rather than re-enumerating `legal_moves`. Read with a Relaxed
+/// load (free).
+struct NodeHeader {
+    visits: AtomicU32,
+    has_instant_win: AtomicBool,
+}
+type AtomicTreeNode = HeaderSlice<NodeHeader, [(BalatroMove, AtomicStats)]>;
 type NodeArc = NodeRc<AtomicTreeNode>;
 
 /// Build a node in one allocation, directly from the legal-move iterator
@@ -166,7 +176,24 @@ fn new_node(state: &BalatroState) -> NodeArc {
         inner: state.legal_moves(),
         remaining: legal_move_count(state),
     };
-    NodeRc::from_header_and_iter(AtomicU32::new(0), moves.map(|m| (m, AtomicStats::new())))
+    let node = NodeRc::from_header_and_iter(
+        NodeHeader {
+            visits: AtomicU32::new(0),
+            has_instant_win: AtomicBool::new(false),
+        },
+        moves.map(|m| (m, AtomicStats::new())),
+    );
+    // 043: compute the 028 winning-play verdict once, from the just-built
+    // children (no re-enumeration).
+    let score_needed = state.target_score.saturating_sub(state.score);
+    let min_winning_size = crate::hand_lut::min_winning_play_size(score_needed);
+    let hiw = node.slice.iter().any(|(m, _)| {
+        matches!(m, BalatroMove::Play(hand)
+            if hand.0.count_ones() >= min_winning_size
+                && crate::game::score_hand(*hand) >= score_needed)
+    });
+    node.header.has_instant_win.store(hiw, Ordering::Relaxed);
+    node
 }
 
 #[inline]
@@ -323,20 +350,13 @@ fn simulate(
         }
     };
 
-    let total_visits = node.header.fetch_add(1, Ordering::Relaxed) + 1;
-    let score_needed = state.target_score.saturating_sub(state.score);
-    let min_winning_size = crate::hand_lut::min_winning_play_size(score_needed);
+    let total_visits = node.header.visits.fetch_add(1, Ordering::Relaxed) + 1;
 
-    // 028: inline winning-play check before any UCB work.
-    for (m, _) in node.slice.iter() {
-        if let BalatroMove::Play(hand) = m {
-            if hand.0.count_ones() >= min_winning_size
-                && crate::game::score_hand(*hand) >= score_needed
-            {
-                counters.instant_wins.fetch_add(1, Ordering::Relaxed);
-                return 1.0;
-            }
-        }
+    // 028/043: winning-play check, cached on the node at creation — a single
+    // bool read instead of scanning all children every descent.
+    if node.header.has_instant_win.load(Ordering::Relaxed) {
+        counters.instant_wins.fetch_add(1, Ordering::Relaxed);
+        return 1.0;
     }
 
     // UCB1 selection over atomic-snapshot stats.

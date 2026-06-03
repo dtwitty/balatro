@@ -15,7 +15,6 @@ rustc-hash = "2.1.1"
 clap = { version = "4.5.0", features = ["derive"] }
 dashmap = "6.1.0"
 parking_lot = "0.12.3"
-triomphe = "0.1"
 # 040: thread-safe pool of bump arenas. Each worker grabs one Member; its
 # allocations carry the herd's lifetime, so DashMap<.., &'h Node> is safe
 # with no raw pointers and no unsafe. Whole tree freed in O(1) at search end.

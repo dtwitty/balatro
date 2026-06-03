@@ -19,7 +19,7 @@ use dashmap::DashMap;
 use ordered_float::OrderedFloat;
 use rand::RngCore;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -176,7 +176,11 @@ impl AtomicTreeNode {
     }
 }
 
-type SharedTree = DashMap<BalatroState, Arc<AtomicTreeNode>>;
+// 038-B: FxHash instead of the default SipHash. The key is an integer-packed
+// BalatroState; SipHash's DoS resistance buys nothing here and costs ~1% of
+// self-time. Shard placement changes; node identity/results do not. (B only
+// pays off once C's 256 shards are present — see ablation in 038 doc.)
+type SharedTree = DashMap<BalatroState, Arc<AtomicTreeNode>, FxBuildHasher>;
 
 /// Per-search atomic counters that aggregate into `SearchStats`.
 #[derive(Default)]
@@ -253,7 +257,21 @@ fn simulate(
 
     // Get or create the node. Hold an Arc so we can release the DashMap
     // shard mutex before descending.
-    let node = {
+    //
+    // 038-A: read fast path. The common case is a hit (existing node); take a
+    // shard *read* lock via `get()` first so readers don't block readers, and
+    // fall through to the write-locked `entry()` only on a genuine miss.
+    // The `if let … { … } else { … }` form drops the read guard before the
+    // `else` arm runs — calling `entry()` while the `get()` guard is alive
+    // would self-deadlock on the same shard. Do not hoist the guard out of
+    // the branch.
+    let node = if let Some(existing) = tree.get(&state) {
+        counters.tree_hits.fetch_add(1, Ordering::Relaxed);
+        Arc::clone(&existing)
+    } else {
+        // Miss: `entry()` re-checks under the write lock, so a node inserted
+        // by another worker between our `get()` and here is still found
+        // (Occupied), never double-inserted.
         match tree.entry(state.clone()) {
             dashmap::mapref::entry::Entry::Occupied(o) => {
                 counters.tree_hits.fetch_add(1, Ordering::Relaxed);
@@ -446,7 +464,17 @@ impl MonteCarloTreeSearch {
         let mut seed_rng = WyRand::new(seed);
         let worker_seeds: Vec<u64> = (0..num_threads).map(|_| seed_rng.next_u64()).collect();
 
-        let tree: Arc<SharedTree> = Arc::new(DashMap::with_capacity(4096));
+        // 038-C: 256 shards (power of two, required) spread insert write-locks
+        // across distinct keys, and a presized capacity avoids mid-search
+        // resizes. Measured searches grow to ~135K–699K nodes; 1<<19 (~524K)
+        // covers the insert-heavy t800/t1200 regime with load-factor headroom.
+        let tree: Arc<SharedTree> = Arc::new(
+            DashMap::with_capacity_and_hasher_and_shard_amount(
+                1 << 19,
+                FxBuildHasher::default(),
+                256,
+            ),
+        );
         let counters = Arc::new(SimCounters::default());
         let c = self.exploration_constant;
         let hcfg = self.hopeless_config;

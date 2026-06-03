@@ -1,7 +1,9 @@
 # 040 — Arena-allocate the per-search tree (kill node teardown)
 
-**Status**: proposed — not yet run
-**Branch / worktree**: `exp/040-arena-nodes` at `experiments/wt/040-arena-nodes`
+**Status**: **adopted** — S2 (single-threaded, load-robust) −7.1% / −17.5% /
+−16.8% (t300/t800/t1200); MT 2.4–2.6× under load with −69% System time;
+peak RSS −20%; E1 byte-identical (116/400). No `unsafe`.
+**Branch / worktree**: `exp/040-arena-nodes` at `experiments/wt/040-arena-nodes` (commit `1c879f3`)
 **Baseline**: post-043 master (`9e0b48c`+, = 038+041+043: single-allocation
 `triomphe` node with cached instant-win). Measured against
 `PROFILE-post-041-043.md` and a freshly-benched `baseline-<sha>`.
@@ -207,14 +209,87 @@ the user/wall ratio (post-038 was ~3.7× of 14 cores) and peak RSS.
 
 ## Results
 
-_(to be filled after running)_
+Implemented exactly as designed (`exp/040-arena-nodes`, commit `1c879f3`): a
+`bumpalo-herd::Herd`, one `Member` per worker, `DashMap<.., &'h Node>`,
+node = `{visits, has_instant_win, children: &'h [..]}`. **No `unsafe`,
+compiled first try, no warnings, 119 lib tests pass.**
 
-| Scenario | baseline | arena | Δ% | user/wall (base→arena) | peak RSS |
-|---|---|---|---|---|---|
-| t300  | | | | | |
-| t800  | | | | | |
-| t1200 | | | | | |
+**Machine caveat.** The bench ran on the active workstation (IntelliJ/Teams/
+Chrome holding load ~5); it would not go idle. Under that load **MT timing is
+distorted — MT was *slower* than ST for the baseline** (the 14-thread search
+starves). So the **single-threaded S2 is the load-robust primary**, and MT is
+reported as the *interleaved ratio* (all three binaries measured back-to-back
+in one `hyperfine` call, so the relative comparison is fair even though the
+absolute MT wall is load-inflated). hyperfine n=15, warmup 2.
+
+### S2 single-threaded (load-robust — primary)
+
+| Scenario | baseline | 040 arena | Δ% |
+|---|---:|---:|---:|
+| t300  | 624.5 ± 35.2 ms | 580.1 ± 80.6 ms | **−7.1%** |
+| t800  | 2.412 ± 0.130 s | 1.989 ± 0.042 s | **−17.5%** |
+| t1200 | 2.361 ± 0.076 s | 1.964 ± 0.042 s | **−16.8%** |
+
+Clears the **≥10% at t800 and t1200** adopt bar outright. Note 040's σ is
+~2% vs the baseline's 3–13% — the arena is *also* steadier (no allocator-lock
+jitter). t300 gains least (~7%), as predicted (its teardown was only ~4%).
+
+### S2 multi-threaded (interleaved ratio — load-distorted absolute)
+
+| Scenario | baseline | 040 arena | speedup | Δ% |
+|---|---:|---:|---:|---:|
+| t300  | 171.2 ± 12.6 ms | 120.4 ± 5.0 ms | 1.42× | −29.7% |
+| t800  | 836.5 ± 43.3 ms | 348.3 ± 8.8 ms | 2.40× | −58.4% |
+| t1200 | 877.3 ± 146.5 ms | 338.4 ± 6.2 ms | 2.59× | −61.4% |
+
+The MT win is far larger than ST because the arena also removes **allocator-
+lock contention** — each worker bump-allocates in its own `Member`, so 14
+threads no longer serialize on the global `malloc`/`free`. Part of the 2.4–
+2.6× is load amplification (idle baseline MT would be faster, narrowing the
+gap), but the structural cause is confirmed independently by **System time**:
+
+| MT System time | baseline | 040 arena | Δ |
+|---|---:|---:|---:|
+| t800  | 2748 ms | 840 ms | **−69%** |
+| t1200 | 2793 ms | 854 ms | **−69%** |
+
+Baseline spent as much time in the *kernel* (malloc syscalls, page faults,
+lock waits) as in userspace; the arena collapses that. This is the
+`drop_slow` teardown + per-node `malloc` disappearing, exactly as hypothesized.
+
+### Efficiency — peak RSS (t1200, single call)
+
+| | baseline | 040 arena | Δ |
+|---|---:|---:|---:|
+| Max resident set | 9.26 GB | 7.39 GB | **−20.3%** |
+
+Contiguous bump packing + no per-allocation malloc header/fragmentation.
+
+### Correctness
+
+E1 single-threaded byte-identical smoke (`target=1000 sims=5000 N=400`):
+**116/400 = 29.00%**, matching baseline exactly. The arena changes only
+*where* nodes live and *how* they are freed, never the search.
 
 ## Verdict
 
-_(to be filled after running)_
+**Adopted.** The clean single-threaded S2 (**−17.5% t800, −16.8% t1200**)
+clears the pre-registered ≥10% bar on its own, with E1 byte-identical
+(116/400) and lower variance. The multi-threaded picture is even stronger —
+a **2.4–2.6× wall-clock speedup** and a **−69% System-time** collapse from
+killing allocator-lock contention, plus a **−20% peak-RSS** efficiency win —
+though the exact idle MT multiple is bracketed by the ST −17% (lower) and the
+loaded-MT −58% (upper) and wants a clean idle re-bench to pin down. The
+teardown frame (`drop_slow`, up to 18.6% of ST self-time at t800) and the
+per-node `malloc` are gone, freed wholesale in O(1) when the `Herd` drops.
+Achieved with **zero `unsafe`** via `bumpalo-herd`'s herd-lifetime
+allocations. This is the biggest single per-call win since 037.
+
+Supersedes **044 (allocator swap)**: with the arena removing essentially all
+node `malloc`/`free` traffic, a faster global allocator has almost nothing
+left to accelerate.
+
+Follow-on still open: a clean **idle MT re-bench** to pin the exact MT
+multiple, an **MT re-profile** to confirm `drop_slow` → ~0, and
+**`BalatroMove` → `u64`** compaction (smaller child entry → smaller bump,
+fewer fill writes, less RSS — stacks cleanly).

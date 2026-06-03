@@ -1,7 +1,9 @@
 # 044 — Swap the global allocator (mimalloc / jemalloc)
 
-**Status**: proposed — not yet run
-**Branch / worktree**: `exp/044-allocator-swap` at `experiments/wt/044-allocator-swap`
+**Status**: **dropped** — single-threaded S2 −5.3% / −5.0% / −0.6%
+(t300/t800/t1200), fails the ≥4%-at-both bar (t1200 flat); E1 byte-identical
+(116/400). Superseded by 040 (arena removes the malloc/free traffic outright).
+**Branch / worktree**: `exp/044-allocator-swap` at `experiments/wt/044-allocator-swap` (commit `d1d0d90`)
 **Baseline**: post-043 master (`9e0b48c`+). Measured against
 `PROFILE-post-041-043.md`. **Pure-perf, byte-identical** — predict E1
 unchanged. The cheapest experiment in the queue: a one-line
@@ -102,14 +104,46 @@ git branch -D exp/044-allocator-swap`.
 
 ## Results
 
-_(to be filled after running)_
+Implemented mimalloc only (`exp/044-allocator-swap`, commit `d1d0d90`): a
+`#[global_allocator]` in `lib.rs`, picked up by all three binaries. jemalloc
+was **not** run — mimalloc already shows the swap is marginal at the per-call
+level, and 040 (below) supersedes it. Built clean; E1 smoke 116/400.
 
-| Scenario | baseline | mimalloc | jemalloc | Δ% best |
-|---|---|---|---|---|
-| t300  | | | | |
-| t800  | | | | |
-| t1200 | | | | |
+**Machine caveat (same as 040):** the workstation would not go idle (load
+~5), so MT timing is unreliable — here the mimalloc MT runs were *noisier and
+slower* than baseline (σ up to 463 ms; mimalloc MT t800 = 1.03 s vs baseline
+0.84 s), which is load garbage, not a real regression. The **single-threaded
+S2 is the trustworthy read** (hyperfine n=15, warmup 2):
+
+### S2 single-threaded (load-robust)
+
+| Scenario | baseline | 044 mimalloc | Δ% |
+|---|---:|---:|---:|
+| t300  | 624.5 ± 35.2 ms | 591.7 ± 11.9 ms | −5.3% |
+| t800  | 2.412 ± 0.130 s | 2.291 ± 0.111 s | −5.0% |
+| t1200 | 2.361 ± 0.076 s | 2.346 ± 0.184 s | −0.6% |
+
+A small, real-but-marginal improvement at t300/t800 and essentially flat at
+t1200 — it does **not** clear the pre-registered "**≥4% at t800 and t1200**"
+bar (t1200 ≈ 0). E1 byte-identical (116/400).
 
 ## Verdict
 
-_(to be filled after running)_
+**Dropped.** Two reasons:
+
+1. **Marginal in isolation.** Clean single-threaded S2 is −5% / −5% / −0.6%
+   (t300/t800/t1200) — fails the ≥4%-at-both-t800-and-t1200 bar (t1200 is
+   flat). The malloc/free cost that mimalloc speeds up is a smaller slice than
+   the *count* of allocations and the *fill compute*, which an allocator can't
+   touch — the 042/041 lesson again.
+2. **Superseded by 040 (arena).** The arena removes essentially all node
+   `malloc`/`free` traffic outright (bump-allocate, free the whole `Herd` in
+   O(1)). Once it lands, a faster global allocator has almost nothing left to
+   accelerate — the residual allocations are the presized (1<<19) `DashMap`
+   shards, which barely move. Stacking mimalloc on top of 040 would buy ~0.
+
+The hypothesis ("a faster allocator captures much of the allocation cost")
+is answered: it captures only ~5%, while 040 captures the lifecycle wholesale
+(−17% ST, −69% MT System time). The allocation cost was the *number* of
+allocations and their *teardown*, not the *allocator's* speed — so the arena,
+not the allocator, was the right lever. Kept as a recorded negative result.

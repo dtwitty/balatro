@@ -21,12 +21,13 @@ use rand::RngCore;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
-// 041: triomphe's Arc stores a header + trailing slice in ONE allocation
-// (`from_header_and_iter`) and carries no weak count. Aliased to avoid
-// colliding with `std::sync::Arc` (still used for the tree / counters).
-use triomphe::Arc as NodeRc;
-use triomphe::HeaderSlice;
+// 040: bumpalo-herd is a thread-safe pool of bump arenas. Each worker grabs
+// one `Member` (a private `Bump`); allocations carry the herd's lifetime
+// `'h`, so a `DashMap<.., &'h Node>` is sound with no raw pointers and no
+// `unsafe`. The whole per-search tree is freed in O(1) when the `Herd`
+// drops — replacing 041's per-node `triomphe::Arc` (single-alloc node + the
+// per-descent refcount atomics + ~700K individual frees at search end).
+use bumpalo_herd::{Herd, Member};
 use std::time::{Duration, Instant};
 use wyrand::WyRand;
 
@@ -149,56 +150,52 @@ impl AtomicStats {
     }
 }
 
-/// 041: a tree node is a single allocation — the `visits` counter (header)
-/// plus the per-legal-move stats slice (`children`), laid out contiguously
-/// by `triomphe::Arc::from_header_and_iter`. Replaces the previous two
-/// allocations (`Arc<{visits, Box<[..]>}>`). `header` = visits,
-/// `slice` = children.
-/// 041+043 stacked: the node header carries the visit counter and 043's
-/// precomputed 028 instant-win verdict (a pure function of the state, set
-/// once at creation). `has_instant_win` is an `AtomicBool` only so it can be
-/// stored after `from_header_and_iter` builds the slice — reusing the built
-/// children rather than re-enumerating `legal_moves`. Read with a Relaxed
-/// load (free).
-struct NodeHeader {
+/// 040: a tree node lives in a per-search bump arena (a worker's `Member`),
+/// not a `triomphe::Arc`. `visits` and 043's precomputed 028 instant-win
+/// verdict are inline; `children` is a second bump allocation in the same
+/// arena. The map stores `&'h Node` (a `Copy` pointer, no refcount), and the
+/// whole arena — header blocks and child slices — is freed wholesale when the
+/// `Herd` drops. `has_instant_win` stays an `AtomicBool` purely for layout
+/// uniformity with the atomics; it is written once at creation and read with
+/// a Relaxed load (free).
+struct Node<'h> {
     visits: AtomicU32,
     has_instant_win: AtomicBool,
+    children: &'h [(BalatroMove, AtomicStats)],
 }
-type AtomicTreeNode = HeaderSlice<NodeHeader, [(BalatroMove, AtomicStats)]>;
-type NodeArc = NodeRc<AtomicTreeNode>;
 
-/// Build a node in one allocation, directly from the legal-move iterator
-/// (no intermediate `Vec`). `from_header_and_iter` needs an exact length, so
-/// `ExactMoves` carries the O(1) move count.
+/// Build a node in the worker's arena: one bump allocation for the children
+/// slice (filled directly from the legal-move iterator, no intermediate
+/// `Vec`) and one for the node itself. `alloc_slice_fill_iter` needs an exact
+/// length, so `ExactMoves` carries the O(1) move count. Returns `&'h Node`,
+/// valid for the whole search (the arena only grows until it is dropped).
 #[inline]
-fn new_node(state: &BalatroState) -> NodeArc {
+fn new_node<'h>(member: &Member<'h>, state: &BalatroState) -> &'h Node<'h> {
     let moves = ExactMoves {
         inner: state.legal_moves(),
         remaining: legal_move_count(state),
     };
-    let node = NodeRc::from_header_and_iter(
-        NodeHeader {
-            visits: AtomicU32::new(0),
-            has_instant_win: AtomicBool::new(false),
-        },
-        moves.map(|m| (m, AtomicStats::new())),
-    );
+    let children: &'h [(BalatroMove, AtomicStats)] =
+        member.alloc_slice_fill_iter(moves.map(|m| (m, AtomicStats::new())));
     // 043: compute the 028 winning-play verdict once, from the just-built
     // children (no re-enumeration).
     let score_needed = state.target_score.saturating_sub(state.score);
     let min_winning_size = crate::hand_lut::min_winning_play_size(score_needed);
-    let hiw = node.slice.iter().any(|(m, _)| {
+    let hiw = children.iter().any(|(m, _)| {
         matches!(m, BalatroMove::Play(hand)
             if hand.0.count_ones() >= min_winning_size
                 && crate::game::score_hand(*hand) >= score_needed)
     });
-    node.header.has_instant_win.store(hiw, Ordering::Relaxed);
-    node
+    member.alloc(Node {
+        visits: AtomicU32::new(0),
+        has_instant_win: AtomicBool::new(hiw),
+        children,
+    })
 }
 
 #[inline]
-fn find<'a>(node: &'a AtomicTreeNode, mv: &BalatroMove) -> Option<&'a AtomicStats> {
-    node.slice.iter().find(|(m, _)| m == mv).map(|(_, s)| s)
+fn find<'a>(node: &'a Node, mv: &BalatroMove) -> Option<&'a AtomicStats> {
+    node.children.iter().find(|(m, _)| m == mv).map(|(_, s)| s)
 }
 
 /// Number of legal moves for `state`, in O(1), so the node's single
@@ -245,7 +242,10 @@ impl ExactSizeIterator for ExactMoves {}
 // BalatroState; SipHash's DoS resistance buys nothing here and costs ~1% of
 // self-time. Shard placement changes; node identity/results do not. (B only
 // pays off once C's 256 shards are present — see ablation in 038 doc.)
-type SharedTree = DashMap<BalatroState, NodeArc, FxBuildHasher>;
+// 040: the value is a `&'h Node` borrowed from the per-search arena (the
+// `Herd`), not an owned `Arc`. The map must not outlive the herd; `best_move`
+// guarantees this by declaring the herd first (dropped last).
+type SharedTree<'h> = DashMap<BalatroState, &'h Node<'h>, FxBuildHasher>;
 
 /// Per-search atomic counters that aggregate into `SearchStats`.
 #[derive(Default)]
@@ -292,8 +292,9 @@ fn is_hopeless_atomic(
 // Simulate
 // ---------------------------------------------------------------------------
 
-fn simulate(
-    tree: &SharedTree,
+fn simulate<'h>(
+    tree: &SharedTree<'h>,
+    member: &Member<'h>,
     counters: &SimCounters,
     state: BalatroState,
     c: f64,
@@ -330,9 +331,11 @@ fn simulate(
     // `else` arm runs — calling `entry()` while the `get()` guard is alive
     // would self-deadlock on the same shard. Do not hoist the guard out of
     // the branch.
-    let node = if let Some(existing) = tree.get(&state) {
+    let node: &'h Node = if let Some(existing) = tree.get(&state) {
         counters.tree_hits.fetch_add(1, Ordering::Relaxed);
-        NodeRc::clone(&existing)
+        // `&'h Node` is `Copy` — copy the arena pointer out of the guard so
+        // the shard read lock drops before we descend. No refcount touch.
+        *existing
     } else {
         // Miss: `entry()` re-checks under the write lock, so a node inserted
         // by another worker between our `get()` and here is still found
@@ -340,21 +343,21 @@ fn simulate(
         match tree.entry(state.clone()) {
             dashmap::mapref::entry::Entry::Occupied(o) => {
                 counters.tree_hits.fetch_add(1, Ordering::Relaxed);
-                NodeRc::clone(o.get())
+                *o.get()
             }
             dashmap::mapref::entry::Entry::Vacant(v) => {
-                let n = new_node(&state);
-                v.insert(NodeRc::clone(&n));
+                let n = new_node(member, &state);
+                v.insert(n);
                 n
             }
         }
     };
 
-    let total_visits = node.header.visits.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_visits = node.visits.fetch_add(1, Ordering::Relaxed) + 1;
 
     // 028/043: winning-play check, cached on the node at creation — a single
     // bool read instead of scanning all children every descent.
-    if node.header.has_instant_win.load(Ordering::Relaxed) {
+    if node.has_instant_win.load(Ordering::Relaxed) {
         counters.instant_wins.fetch_add(1, Ordering::Relaxed);
         return 1.0;
     }
@@ -364,7 +367,7 @@ fn simulate(
     let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
     let mut best_nh: Option<(BalatroMove, OrderedFloat<f64>)> = None;
     let mut hopeless_count = 0u64;
-    for (m, s) in node.slice.iter() {
+    for (m, s) in node.children.iter() {
         let (v, w) = s.load();
         let score = ucb_score(v, w, ln_total, c);
         if best_move.map_or(true, |(_, b)| score > b) {
@@ -387,7 +390,7 @@ fn simulate(
     sel_stats.visits.fetch_add(vloss, Ordering::Relaxed);
 
     let next_state = state.apply_move(selected, rng);
-    let reward = simulate(tree, counters, next_state, c, hcfg, vloss, rng);
+    let reward = simulate(tree, member, counters, next_state, c, hcfg, vloss, rng);
 
     // Undo virtual loss and apply the real result.
     sel_stats.visits.fetch_sub(vloss, Ordering::Relaxed);
@@ -522,22 +525,31 @@ impl MonteCarloTreeSearch {
         let mut seed_rng = WyRand::new(seed);
         let worker_seeds: Vec<u64> = (0..num_threads).map(|_| seed_rng.next_u64()).collect();
 
+        // 040: per-search arena pool. Declared BEFORE `tree` so it drops
+        // LAST: every `&'h Node` the map holds stays valid for the whole
+        // search, and the map (dropped first) never outlives the herd. The
+        // whole tree is freed in O(1) when `herd` drops at function end.
+        let herd = Herd::new();
+
         // 038-C: 256 shards (power of two, required) spread insert write-locks
         // across distinct keys, and a presized capacity avoids mid-search
         // resizes. Measured searches grow to ~135K–699K nodes; 1<<19 (~524K)
         // covers the insert-heavy t800/t1200 regime with load-factor headroom.
-        let tree: Arc<SharedTree> = Arc::new(
-            DashMap::with_capacity_and_hasher_and_shard_amount(
-                1 << 19,
-                FxBuildHasher::default(),
-                256,
-            ),
+        let tree: SharedTree<'_> = DashMap::with_capacity_and_hasher_and_shard_amount(
+            1 << 19,
+            FxBuildHasher::default(),
+            256,
         );
-        let counters = Arc::new(SimCounters::default());
+        let counters = SimCounters::default();
         let c = self.exploration_constant;
         let hcfg = self.hopeless_config;
         let vloss = self.virtual_loss;
 
+        // Each worker grabs ONE `Member` (its own bump arena) and reuses it
+        // across all of its simulations — `herd.get()` locks the pool, so it
+        // must be amortized, never called per node. One rayon task per worker
+        // (worker_seeds has `num_threads` entries), so `get()` runs
+        // `num_threads` times total.
         match limit {
             SearchLimit::Simulations(num_simulations) => {
                 let per_thread: Vec<usize> = (0..num_threads)
@@ -546,41 +558,52 @@ impl MonteCarloTreeSearch {
                             + if i < num_simulations % num_threads { 1 } else { 0 }
                     })
                     .collect();
-                let run = |seed: u64, sims: usize| {
-                    let mut rng = WyRand::new(seed);
-                    for _ in 0..sims {
-                        let s = rng.rand();
-                        let mut sim_rng = WyRand::new(s);
-                        simulate(&tree, &counters, state.clone(), c, hcfg, vloss, &mut sim_rng);
-                        counters.sims.fetch_add(1, Ordering::Relaxed);
-                    }
-                };
                 if self.single_threaded {
-                    worker_seeds
-                        .into_iter()
-                        .zip(per_thread)
-                        .for_each(|(s, sims)| run(s, sims));
+                    let member = herd.get();
+                    for (seed, sims) in worker_seeds.into_iter().zip(per_thread) {
+                        let mut rng = WyRand::new(seed);
+                        for _ in 0..sims {
+                            let mut sim_rng = WyRand::new(rng.rand());
+                            simulate(&tree, &member, &counters, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                            counters.sims.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 } else {
                     worker_seeds
                         .into_par_iter()
                         .zip(per_thread.into_par_iter())
-                        .for_each(|(s, sims)| run(s, sims));
+                        .for_each(|(seed, sims)| {
+                            let member = herd.get();
+                            let mut rng = WyRand::new(seed);
+                            for _ in 0..sims {
+                                let mut sim_rng = WyRand::new(rng.rand());
+                                simulate(&tree, &member, &counters, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                                counters.sims.fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
                 }
             }
             SearchLimit::Time(duration) => {
-                let run = |seed: u64| {
-                    let mut rng = WyRand::new(seed);
-                    while start.elapsed() < duration {
-                        let s = rng.rand();
-                        let mut sim_rng = WyRand::new(s);
-                        simulate(&tree, &counters, state.clone(), c, hcfg, vloss, &mut sim_rng);
-                        counters.sims.fetch_add(1, Ordering::Relaxed);
-                    }
-                };
                 if self.single_threaded {
-                    worker_seeds.into_iter().for_each(run);
+                    let member = herd.get();
+                    for seed in worker_seeds {
+                        let mut rng = WyRand::new(seed);
+                        while start.elapsed() < duration {
+                            let mut sim_rng = WyRand::new(rng.rand());
+                            simulate(&tree, &member, &counters, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                            counters.sims.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 } else {
-                    worker_seeds.into_par_iter().for_each(run);
+                    worker_seeds.into_par_iter().for_each(|seed| {
+                        let member = herd.get();
+                        let mut rng = WyRand::new(seed);
+                        while start.elapsed() < duration {
+                            let mut sim_rng = WyRand::new(rng.rand());
+                            simulate(&tree, &member, &counters, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                            counters.sims.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
                 }
             }
         }
@@ -590,7 +613,7 @@ impl MonteCarloTreeSearch {
         // Aggregate root visit distribution.
         self.last_root_stats.clear();
         if let Some(root_node) = tree.get(state) {
-            for (m, s) in root_node.slice.iter() {
+            for (m, s) in root_node.children.iter() {
                 let (v, w) = s.load();
                 self.last_root_stats.insert(*m, (v, w));
             }

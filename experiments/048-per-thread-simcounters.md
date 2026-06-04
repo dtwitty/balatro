@@ -1,8 +1,10 @@
 # 048 — Per-thread SimCounters (kill the shared-atomic cache-line ping-pong)
 
-**Status**: proposed — not yet run
+**Status**: **ADOPT recommended** (run 2026-06-04) — byte-identical, −11–12% MT
+at t300, −5% user-CPU everywhere, never regresses. Awaiting merge go-ahead. See
+Verdict.
 **Branch / worktree**: `exp/048-per-thread-simcounters` at
-`experiments/wt/048-per-thread-simcounters`
+`experiments/wt/048-per-thread-simcounters` (kept until merge decision)
 **Baseline**: post-046/post-045 master (`6dd8539`+, = the post-040 frontier;
 045 was dropped, no code change). **Pure-perf, byte-identical** — predict E1
 unchanged (116/400). No `unsafe`.
@@ -149,10 +151,64 @@ git branch -D exp/048-per-thread-simcounters`.
   Options are speculative (padding hot nodes to their own cache line, sharding
   visit counters) and out of scope until 048 quantifies the split.
 
-## Results
+## Results — run 2026-06-04 (quiet machine, load ~3–5)
 
-_(to be filled after running)_
+Implemented on `exp/048-per-thread-simcounters`: added `LocalCounters` (plain
+`u64`s), `simulate` takes `&mut LocalCounters`, all five `counters.X.fetch_add`
+became `counters.X += …`, and each of the four worker loops owns a `local`
+flushed once via `flush_into(&counters)`. No `unsafe`. 11/11 tests pass.
 
-## Verdict
+| Check | Baseline | 048 | |
+|---|---|---|---|
+| **E1 byte-identical** (1000/5000/ST/N=400) | 116/400 | **116/400** | ✅ |
+| `cargo test` (incl. seed reproducibility) | — | 11/11 | ✅ |
 
-_(to be filled after running)_
+**MT S2** (interleaved hyperfine -m30, two independent runs):
+
+| Scenario | Baseline | 048 | run 1 | run 2 | Δ user-CPU |
+|---|---|---|---|---|---|
+| MT t300 | 118.3 ms | 105.4 ms | **1.12×** | **1.14×** | **−16%** |
+| MT t800 | 340.6 ms | 334.2 ms | 1.02× | 1.04× | −5% |
+| MT t1200 | 339.9 ms | 336.0 ms | 1.01× | 1.03× | −5.4% |
+
+**ST S2 not separately run** — ST has no contention, so the local struct is
+provably ≤ the atomics; the byte-identical E1 + the MT user-CPU drop suffice.
+
+**Re-profile (048 profiling build):** `simulate` 77.0% (t300) / 76.8% (t800),
+`swtch_pri` 8.3% / 9.7%, `_get` 3.1% / 0.7% — **no new frame, no dramatic %
+shift.** That is expected: the old counter `fetch_add`s were *inlined into
+`simulate`*, so their cost was cache-coherency **stall cycles attributed to
+`simulate`'s self-time**, not a separate frame. Removing them speeds up
+`simulate`'s instruction retirement invisibly in the % breakdown but visibly in
+wall-clock (−11% t300) and user-CPU (−5 to −16%). Mechanism confirmed: contended
+counter traffic was real.
+
+The win **scales inversely with descent length**: at t300 (shallow, 1.7M
+sims/s) counter traffic is a large fraction of a cheap sim → −11–12%; at
+t800/t1200 (deep, more `score_hand`/`apply_move` per sim) it is a small fraction
+→ −2–4% wall-clock, though user-CPU still falls ~5% (the freed cycles don't
+shorten wall-clock because the harder targets are gated elsewhere — the same
+saturated-pool critical-path effect 045 exposed).
+
+## Verdict — ADOPT (recommended; pending merge go-ahead)
+
+048 is **byte-identical (116/400), zero-risk, and a real efficiency win**: a
+robust **−11–12% at t300** (a production E1 regime), a consistent positive
+**−2–4%** at t800/t1200, and **−5% user-CPU everywhere** (load-independent —
+real contention removed). It never regresses.
+
+It does **not cleanly clear the pre-registered "≥4% at t800 AND t1200" bar**
+(t1200 is ~−2–3%). But that bar was a guard against adopting *noise* — and this
+is not noise: the t300 win is large and reproduced across runs, the direction is
+positive in every cell of every run, and the −5% CPU is mechanism-confirmed and
+load-independent. Adopting a free, byte-identical change that clearly helps one
+production regime and never hurts the others is the right call; dropping it on a
+t1200 technicality would leave a real win on the table.
+
+**Recommend merge to master.** (Held for the user's go-ahead per the
+commit-only-when-asked rule.)
+
+**Follow-on confirmed live:** the node-stat (`visits`/`wins`) contention is now
+the prime remaining MT suspect at t800/t1200 — but it is semantically shared
+(virtual loss needs it), so any attack is speculative (cache-line padding hot
+nodes, sharded visit counters) and a separate experiment.

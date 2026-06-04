@@ -1,7 +1,8 @@
 # 045 — Hoist the root node out of the per-sim map lookup
 
-**Status**: proposed — not yet run
-**Branch / worktree**: `exp/045-hoist-root-node` at `experiments/wt/045-hoist-root-node`
+**Status**: **DROPPED** (run 2026-06-04) — byte-identical and ST-neutral, but no
+measurable MT speedup; the root was not the contention hotspot. See Verdict.
+**Branch / worktree**: `exp/045-hoist-root-node` (removed after the run)
 **Baseline**: post-040 master (`7048180`+, = 038+041+043+040: arena-allocated
 tree). Measured against `PROFILE-post-040.md`. **Pure-perf, byte-identical** —
 predict E1 unchanged. No `unsafe`.
@@ -188,15 +189,62 @@ confirming the root pointer's *source* changed but nothing about the search did.
 the root `_get`, which ST-profiled at 3.8% t300 / ≤0.5% elsewhere) and flat at
 t1200. No ST regression.
 
-### MT S2 + MT re-profile — PENDING (machine must be quiet)
+### MT S2 — run 2026-06-04 (quiet machine, load ~4, interleaved -m30)
 
-045's entire value is MT contention reduction (predicted −5 to −15% at
-t800/t1200); ST was predicted flat and is. The MT decider and the
-`_get → lock_shared_slow → swtch_pri` re-profile require a quiet machine —
-under the current load ~5–7, MT timing is actively misleading (prior rounds saw
-MT run *slower* than ST under load). Deferred until quiet is attested.
+| Scenario | Baseline | 045 | Δ |
+|---|---|---|---|
+| MT t300 | 118.9 ± 7.7 ms | 120.9 ± 3.0 ms | **+1.7%** (045 slower) |
+| MT t800 | 346.5 ± 11.9 ms | 340.6 ± 15.8 ms | −1.7% |
+| MT t1200 | 347.0 ± 21.0 ms | 342.8 ± 7.9 ms | −1.2% |
 
-## Verdict
+Machine confirmed quiet by the sanity check (MT t800 346 ms vs ST t800 1970 ms =
+5.7× — no load inversion). **All three are within σ (≤2%).** The predicted
+−5 to −15% MT win **did not materialize.**
 
-_(pending MT S2 + re-profile on a quiet machine — correctness and ST
-no-regression confirmed)_
+### MT re-profile (045, profiling build, 12 iters, 4 kHz) vs PROFILE-post-040
+
+| Frame | post-040 t800 | 045 t800 | post-040 t1200 | 045 t1200 |
+|---|---:|---:|---:|---:|
+| `simulate` (+ `new_node`, un-inlined in this build) | 73.5% | 72.7% | 71.3% | 74.5% |
+| **`swtch_pri`** (lock-yield) | **13.0%** | **13.1%** | **17.0%** | **12.5%** |
+| `score_hand` | 6.8% | 6.0% | 6.1% | 6.2% |
+| `_get` (self) | 0.8% | 1.5% | 0.8% | 1.5% |
+| `lock_shared_slow` (self) | 0.2% | 0.1% | 0.1% | 0.1% |
+
+At t800 `swtch_pri` is **unchanged** (13.1 vs 13.0). At t1200 it reads lower
+(12.5 vs 17.0), but `swtch_pri` is the noisiest frame and the two profiles were
+recorded days apart under different conditions — the **interleaved S2 wall-clock
+is the apples-to-apples decider, and it is flat.** Removing the root `_get` did
+not produce a wall-clock win.
+
+## Verdict — DROP
+
+**Pre-registered Drop branch, exactly as written**: "MT S2 flat (≤2%) and the
+contention chain does not move → the contention is spread across near-root
+levels, not the root, and the lever is depth-1 caching, not the root alone."
+That is what we measured. The change is correct (byte-identical 116/400), safe,
+and ST-neutral, but it delivers **no measurable MT speedup**, so it does not
+clear the bar.
+
+**Two findings worth carrying forward:**
+
+1. **The root was not the contention hotspot.** Every sim also does get-or-create
+   on the root's *children* (depth-1 nodes), which concentrate on a handful of
+   shards just as the root did. Hoisting one key out of a hot frontier of ~hundreds
+   doesn't move the aggregate. The real lever, if any, is caching the **near-root
+   prefix** (root's children pointers, filled lazily), not the root alone.
+
+2. **Lock-yield self-time overstates wall-clock cost.** Even where `swtch_pri` is
+   13%, eliminating it barely moves wall-clock: in a saturated 14-thread pool a
+   thread that yields on a contended shard just lets another *pending* sim run on
+   that core — the yield overlaps useful work rather than wasting it. This casts
+   doubt on **DashMap shard contention being the true MT ceiling at all.** MT
+   efficiency is ~5.7×/14 ≈ 41%; the missing ~59% is only ~13% `swtch_pri`. The
+   rest likely hides in **cache-line ping-pong**: the shared `SimCounters` atomics
+   (`sims`/`tree_hits`/… `fetch_add` every sim) and the per-node `visits`/`wins`
+   atomics bounce cache lines across all cores. **A stronger MT candidate than any
+   lock change: make `SimCounters` per-thread (aggregate once at the end)** to kill
+   that false-sharing — a new experiment this round motivates.
+
+Rolled back: worktree and `exp/045-hoist-root-node` branch removed. No master
+change. Profiles kept at `experiments/results/profile-045-mt-{t800,t1200}.json.gz`.

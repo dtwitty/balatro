@@ -1,10 +1,10 @@
 # 048 — Per-thread SimCounters (kill the shared-atomic cache-line ping-pong)
 
-**Status**: **ADOPT recommended** (run 2026-06-04) — byte-identical, −11–12% MT
-at t300, −5% user-CPU everywhere, never regresses. Awaiting merge go-ahead. See
-Verdict.
-**Branch / worktree**: `exp/048-per-thread-simcounters` at
-`experiments/wt/048-per-thread-simcounters` (kept until merge decision)
+**Status**: **ADOPTED** (run + merged 2026-06-04, master `7c74e1c`) —
+byte-identical, −11–12% MT at t300, −5% user-CPU everywhere, never regresses.
+See Verdict.
+**Branch / worktree**: `exp/048-per-thread-simcounters` (merged via cherry-pick,
+worktree removed)
 **Baseline**: post-046/post-045 master (`6dd8539`+, = the post-040 frontier;
 045 was dropped, no code change). **Pure-perf, byte-identical** — predict E1
 unchanged (116/400). No `unsafe`.

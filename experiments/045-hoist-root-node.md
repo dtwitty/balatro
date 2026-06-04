@@ -157,7 +157,7 @@ the full 17% — see follow-on.
 
 ## Follow-on
 
-- **046 — cache the near-root prefix.** If the root hoist leaves residual
+- **Cache the near-root prefix** (a later experiment). If the root hoist leaves residual
   `lock_shared_slow` at depth 1–2 (the top UCB children are also hit by a
   large fraction of sims), cache those node pointers per-search too (e.g. the
   root's children array of `Option<&Node>`, filled lazily on first descent).

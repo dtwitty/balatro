@@ -166,8 +166,37 @@ the full 17% — see follow-on.
 
 ## Results
 
-_(to be filled after running)_
+Implemented on `exp/045-hoist-root-node` (worktree). `simulate` gained
+`node_hint: Option<&'h Node>`; the root is built once via a single `herd.get()`
+in `best_move_impl`, inserted once, and passed as `Some(root_node)` to each
+sim's first `simulate` (recursion passes `None`). The end-of-search root-stats
+read now uses the hoisted `root_node` directly. No `unsafe`.
+
+### Load-robust results (machine NOT quiet, load ~5–7) — run 2026-06-04
+
+| Check | Baseline | 045 | Verdict |
+|---|---|---|---|
+| **E1 byte-identical smoke** (`--target-score 1000 --num-simulations 5000 --single-threaded-mcts -N 400`) | 116/400 = 0.2900 | **116/400 = 0.2900** | ✅ exact match — search preserved per-seed |
+| `cargo test` (incl. `test_mcts_seed_makes_search_reproducible`) | — | 11/11 pass | ✅ |
+| **S2 ST t300** (hyperfine, -m20, interleaved) | 580.1 ± 17.4 ms | 574.8 ± 10.8 ms | 045 **1.01×** (−0.9%) |
+| **S2 ST t800** | 1.970 ± 0.034 s | 1.931 ± 0.023 s | 045 **1.02×** (−2.0%) |
+| **S2 ST t1200** | 1.954 ± 0.023 s | 1.960 ± 0.032 s | flat (1.00×, within σ) |
+
+The **correctness gate passes**: 045 is byte-identical to baseline (116/400),
+confirming the root pointer's *source* changed but nothing about the search did.
+**ST S2 matches the prediction exactly** — a hair faster at t300/t800 (removing
+the root `_get`, which ST-profiled at 3.8% t300 / ≤0.5% elsewhere) and flat at
+t1200. No ST regression.
+
+### MT S2 + MT re-profile — PENDING (machine must be quiet)
+
+045's entire value is MT contention reduction (predicted −5 to −15% at
+t800/t1200); ST was predicted flat and is. The MT decider and the
+`_get → lock_shared_slow → swtch_pri` re-profile require a quiet machine —
+under the current load ~5–7, MT timing is actively misleading (prior rounds saw
+MT run *slower* than ST under load). Deferred until quiet is attested.
 
 ## Verdict
 
-_(to be filled after running)_
+_(pending MT S2 + re-profile on a quiet machine — correctness and ST
+no-regression confirmed)_

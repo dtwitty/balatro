@@ -247,7 +247,9 @@ impl ExactSizeIterator for ExactMoves {}
 // guarantees this by declaring the herd first (dropped last).
 type SharedTree<'h> = DashMap<BalatroState, &'h Node<'h>, FxBuildHasher>;
 
-/// Per-search atomic counters that aggregate into `SearchStats`.
+/// Per-search atomic counters that aggregate into `SearchStats`. Written once
+/// per worker now (048) — each worker accumulates into a thread-local
+/// `LocalCounters` and folds it in here after its sim loop.
 #[derive(Default)]
 struct SimCounters {
     sims: AtomicU64,
@@ -255,6 +257,32 @@ struct SimCounters {
     pruned_moves: AtomicU64,
     instant_wins: AtomicU64,
     instant_losses: AtomicU64,
+}
+
+/// 048: per-thread counter accumulation. These are diagnostics, read only once
+/// at the end of the search, so there is no reason to touch a shared cache line
+/// per node. Each worker threads `&mut LocalCounters` through `simulate`
+/// (plain stack adds, no atomics) and `flush_into` the shared `SimCounters`
+/// exactly once when its loop finishes — turning millions of contended
+/// `fetch_add`s on one shared line into `num_threads` writes.
+#[derive(Default)]
+struct LocalCounters {
+    sims: u64,
+    tree_hits: u64,
+    pruned_moves: u64,
+    instant_wins: u64,
+    instant_losses: u64,
+}
+
+impl LocalCounters {
+    #[inline]
+    fn flush_into(&self, shared: &SimCounters) {
+        shared.sims.fetch_add(self.sims, Ordering::Relaxed);
+        shared.tree_hits.fetch_add(self.tree_hits, Ordering::Relaxed);
+        shared.pruned_moves.fetch_add(self.pruned_moves, Ordering::Relaxed);
+        shared.instant_wins.fetch_add(self.instant_wins, Ordering::Relaxed);
+        shared.instant_losses.fetch_add(self.instant_losses, Ordering::Relaxed);
+    }
 }
 
 #[inline]
@@ -295,7 +323,7 @@ fn is_hopeless_atomic(
 fn simulate<'h>(
     tree: &SharedTree<'h>,
     member: &Member<'h>,
-    counters: &SimCounters,
+    counters: &mut LocalCounters,
     state: BalatroState,
     c: f64,
     hcfg: HopelessConfig,
@@ -313,11 +341,11 @@ fn simulate<'h>(
         let score_needed = state.target_score - state.score;
         for hand in state.hand.hands() {
             if crate::game::score_hand(hand) >= score_needed {
-                counters.instant_wins.fetch_add(1, Ordering::Relaxed);
+                counters.instant_wins += 1;
                 return 1.0;
             }
         }
-        counters.instant_losses.fetch_add(1, Ordering::Relaxed);
+        counters.instant_losses += 1;
         return 0.0;
     }
 
@@ -332,7 +360,7 @@ fn simulate<'h>(
     // would self-deadlock on the same shard. Do not hoist the guard out of
     // the branch.
     let node: &'h Node = if let Some(existing) = tree.get(&state) {
-        counters.tree_hits.fetch_add(1, Ordering::Relaxed);
+        counters.tree_hits += 1;
         // `&'h Node` is `Copy` — copy the arena pointer out of the guard so
         // the shard read lock drops before we descend. No refcount touch.
         *existing
@@ -342,7 +370,7 @@ fn simulate<'h>(
         // (Occupied), never double-inserted.
         match tree.entry(state.clone()) {
             dashmap::mapref::entry::Entry::Occupied(o) => {
-                counters.tree_hits.fetch_add(1, Ordering::Relaxed);
+                counters.tree_hits += 1;
                 *o.get()
             }
             dashmap::mapref::entry::Entry::Vacant(v) => {
@@ -358,7 +386,7 @@ fn simulate<'h>(
     // 028/043: winning-play check, cached on the node at creation — a single
     // bool read instead of scanning all children every descent.
     if node.has_instant_win.load(Ordering::Relaxed) {
-        counters.instant_wins.fetch_add(1, Ordering::Relaxed);
+        counters.instant_wins += 1;
         return 1.0;
     }
 
@@ -379,7 +407,7 @@ fn simulate<'h>(
             best_nh = Some((*m, score));
         }
     }
-    counters.pruned_moves.fetch_add(hopeless_count, Ordering::Relaxed);
+    counters.pruned_moves += hopeless_count;
     let selected = best_nh
         .or(best_move)
         .map(|(m, _)| m)
@@ -390,7 +418,7 @@ fn simulate<'h>(
     sel_stats.visits.fetch_add(vloss, Ordering::Relaxed);
 
     let next_state = state.apply_move(selected, rng);
-    let reward = simulate(tree, member, counters, next_state, c, hcfg, vloss, rng);
+    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, rng);
 
     // Undo virtual loss and apply the real result.
     sel_stats.visits.fetch_sub(vloss, Ordering::Relaxed);
@@ -561,12 +589,14 @@ impl MonteCarloTreeSearch {
                 if self.single_threaded {
                     let member = herd.get();
                     for (seed, sims) in worker_seeds.into_iter().zip(per_thread) {
+                        let mut local = LocalCounters::default();
                         let mut rng = WyRand::new(seed);
                         for _ in 0..sims {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &counters, state.clone(), c, hcfg, vloss, &mut sim_rng);
-                            counters.sims.fetch_add(1, Ordering::Relaxed);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                            local.sims += 1;
                         }
+                        local.flush_into(&counters);
                     }
                 } else {
                     worker_seeds
@@ -574,12 +604,14 @@ impl MonteCarloTreeSearch {
                         .zip(per_thread.into_par_iter())
                         .for_each(|(seed, sims)| {
                             let member = herd.get();
+                            let mut local = LocalCounters::default();
                             let mut rng = WyRand::new(seed);
                             for _ in 0..sims {
                                 let mut sim_rng = WyRand::new(rng.rand());
-                                simulate(&tree, &member, &counters, state.clone(), c, hcfg, vloss, &mut sim_rng);
-                                counters.sims.fetch_add(1, Ordering::Relaxed);
+                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                                local.sims += 1;
                             }
+                            local.flush_into(&counters);
                         });
                 }
             }
@@ -587,22 +619,26 @@ impl MonteCarloTreeSearch {
                 if self.single_threaded {
                     let member = herd.get();
                     for seed in worker_seeds {
+                        let mut local = LocalCounters::default();
                         let mut rng = WyRand::new(seed);
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &counters, state.clone(), c, hcfg, vloss, &mut sim_rng);
-                            counters.sims.fetch_add(1, Ordering::Relaxed);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                            local.sims += 1;
                         }
+                        local.flush_into(&counters);
                     }
                 } else {
                     worker_seeds.into_par_iter().for_each(|seed| {
                         let member = herd.get();
+                        let mut local = LocalCounters::default();
                         let mut rng = WyRand::new(seed);
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &counters, state.clone(), c, hcfg, vloss, &mut sim_rng);
-                            counters.sims.fetch_add(1, Ordering::Relaxed);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                            local.sims += 1;
                         }
+                        local.flush_into(&counters);
                     });
                 }
             }

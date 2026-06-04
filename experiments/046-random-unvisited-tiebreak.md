@@ -1,7 +1,10 @@
 # 046 — Random tie-break among unvisited children (random default policy)
 
-**Status**: proposed — not yet run
-**Branch / worktree**: `exp/046-random-unvisited-tiebreak` at `experiments/wt/046-random-unvisited-tiebreak`
+**Status**: **DROPPED** (run 2026-06-04) — random default policy is a clear E1
+regression (t1200 −12pp, p=0.0004). The enumeration-order "always play lowest
+card" is an implicit decent policy; the lever is a *smarter* default policy
+(047 value head / greedy), not a random one. See Verdict.
+**Branch / worktree**: `exp/046-random-unvisited-tiebreak` (removed after the run)
 **Baseline**: post-040 master (`7048180`+). **Algorithmic — judged by E1,
 NOT byte-identical.** The 116/400 single-threaded smoke *will change* (this is
 a different search); that is expected, not a regression. Per-seed
@@ -140,10 +143,67 @@ E1 is win-rate (counts), so it does **not** need a quiet machine; S2 does.
 - **PUCT prior** — fold the heuristic into a prior term so it shapes selection
   beyond the first visit.
 
-## Results
+## Results — run 2026-06-04
 
-_(to be filled after running)_
+Implemented as the **direct-index** version (not reservoir, per review): on a
+node's first visit (`total_visits == 1`, the common case) every child is
+unvisited and ties at +∞, so the move is `children[rng % len()]` — one rng draw,
+no UCB scan. Re-visits keep the original deterministic UCB loop. All 11 tests
+pass (one statistical test's budget raised 1k→20k for the higher-variance
+policy). No `unsafe`.
 
-## Verdict
+**E1, N=400, 20K sims, `--single-threaded-mcts`** (dropped from 200K to fit a
+<15-min suite; the whole sweep ran in **117 s**. Lower budget weights the
+default policy *more*, so this is a *more* sensitive test of exactly what 046
+changes — and the t300 baseline at 20K = 0.8825 ≈ the 200K value 0.8800, so the
+budget is not starving the signal):
 
-_(to be filled after running)_
+| Target | Baseline | 046 random | Δ | z | p |
+|---|---|---|---|---|---|
+| t300 | 0.8825 | 0.8675 | −1.5pp | −0.64 | 0.52 |
+| t800 | 0.4250 | 0.3700 | −5.5pp | −1.59 | 0.11 |
+| **t1200** | **0.4300** | **0.3100** | **−12.0pp** | **−3.52** | **0.0004** |
+
+046 is **worse at every target**, significantly so at t1200.
+
+## Verdict — DROP
+
+Random default policy is a **clear regression** (t1200 −12pp, p=0.0004; t800
+−5.5pp; t300 −1.5pp). Adopt criterion (E1 up at t800 *and* t1200) failed in the
+opposite direction. The pre-registered risk ("random ≠ good; the enumeration-
+order move may be accidentally decent") is exactly what happened — and the
+mechanism is now understood:
+
+- **The first-enumerated move is `Play(lowest single card)`** (`HandsIterator`
+  starts at k=1, lowest bit), and `LegalMovesIter::next` emits `Play(h)` *before*
+  `Discard(h)`. So the old deterministic default policy **always plays, never
+  discards** during a rollout — a consistent "burn hands scoring something"
+  strategy.
+- **Uniform-random picks a Discard ~half the time**, squandering the scarce
+  hand/discard budget, so random rollouts rarely accumulate score and mostly
+  lose. Every node's value estimate collapses toward 0 → the search loses the
+  signal that discriminates moves. The damage scales with how much budget
+  management matters: worst at **t1200** (4 hands / 4 discards, −12pp), least at
+  **t300** (1 hand, nearly always winnable, −1.5pp).
+
+**This is a valuable negative**: the enumeration order is an *implicit, decent
+default policy*, not arbitrary bias. The lever is therefore a **smarter** default
+policy, not a random one — which is direct evidence for the next experiments:
+
+- **047 (value head)** — replacing the rollout with a calibrated value estimate
+  should beat even the always-play heuristic; 046 confirms the leaf-evaluation
+  quality is what matters, and that *worse* leaf eval (random) clearly hurts.
+- **Greedy/heuristic default policy** — bias the unexplored-node move toward a
+  high-scoring play (and away from wasteful discards). If "always play lowest
+  single card" already beats random, "play the best available hand" should beat
+  both.
+
+Budget caveat: measured at 20K sims, not the 200K production budget. The
+direction is unambiguous (a −12pp, p=0.0004 regression with a clear mechanism),
+and at 200K the default policy matters *less* (the tree policy dominates), so the
+regression would at most shrink, never flip. No 200K re-run warranted to confirm
+a drop.
+
+Rolled back: worktree and `exp/046-random-unvisited-tiebreak` branch removed. The
+`test_mcts_prefers_higher_scoring_hands` budget bump (1k→20k) was a worktree-only
+change, discarded with the branch — master's test is unchanged.

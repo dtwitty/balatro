@@ -161,6 +161,13 @@ impl AtomicStats {
 struct Node<'h> {
     visits: AtomicU32,
     has_instant_win: AtomicBool,
+    /// 052/053: the precomputed greedy rollout move, played on a node's first
+    /// visit instead of the `children[0]` default. 052 made this the max-score
+    /// `Play`; 053 makes it *discard-aware* — `Play(best hand)` when that hand
+    /// makes average-rate progress toward the target, else `Discard(chaff)` to
+    /// build a bigger hand. Computed at creation only when greedy rollout is
+    /// enabled (else a dummy `children[0]` move, never read).
+    rollout_move: BalatroMove,
     children: &'h [(BalatroMove, AtomicStats)],
 }
 
@@ -170,7 +177,7 @@ struct Node<'h> {
 /// length, so `ExactMoves` carries the O(1) move count. Returns `&'h Node`,
 /// valid for the whole search (the arena only grows until it is dropped).
 #[inline]
-fn new_node<'h>(member: &Member<'h>, state: &BalatroState) -> &'h Node<'h> {
+fn new_node<'h>(member: &Member<'h>, state: &BalatroState, greedy: bool) -> &'h Node<'h> {
     let moves = ExactMoves {
         inner: state.legal_moves(),
         remaining: legal_move_count(state),
@@ -181,14 +188,70 @@ fn new_node<'h>(member: &Member<'h>, state: &BalatroState) -> &'h Node<'h> {
     // children (no re-enumeration).
     let score_needed = state.target_score.saturating_sub(state.score);
     let min_winning_size = crate::hand_lut::min_winning_play_size(score_needed);
-    let hiw = children.iter().any(|(m, _)| {
-        matches!(m, BalatroMove::Play(hand)
-            if hand.0.count_ones() >= min_winning_size
-                && crate::game::score_hand(*hand) >= score_needed)
-    });
+    let (hiw, rollout_move) = if greedy {
+        // 052: one pass for both the winning-play verdict and the greedy move
+        // (max-score `Play`). The extra `score_hand` per Play is the cost of
+        // the greedy rollout; only paid when enabled.
+        let mut hiw = false;
+        let mut best = 0u16;
+        // First child is always a `Play` (enumeration emits Play before
+        // Discard), so this is a valid default if no Play improves on it.
+        let mut best_hand = children[0].0;
+        for (m, _) in children.iter() {
+            if let BalatroMove::Play(hand) = m {
+                let sc = crate::game::score_hand(*hand);
+                if hand.0.count_ones() >= min_winning_size && sc >= score_needed {
+                    hiw = true;
+                }
+                if sc > best {
+                    best = sc;
+                    best_hand = *m;
+                }
+            }
+        }
+        // 053: discard-aware rollout. Play the best hand when it makes
+        // average-rate progress toward the target — `best ≥ ceil(needed /
+        // hands_left)`, i.e. clearing the remaining gap if every remaining hand
+        // scores this much. Otherwise, if a discard is available, throw away the
+        // *chaff* — the cards NOT in the best hand, lowest 5 by rank (the bit
+        // layout orders cards by rank, so `iter().take(5)` is the 5 lowest) — to
+        // draw into a bigger hand. This targets 052's t1200 regression: a
+        // play-only greedy never discards, so it under-values the
+        // discard-to-build lines high targets require.
+        let hands_left = (state.hands_left as u16).max(1);
+        let per_hand_need = score_needed.div_ceil(hands_left);
+        let rollout_move = if state.discards_left > 0 && best < per_hand_need {
+            if let BalatroMove::Play(bh) = best_hand {
+                let chaff = state.hand.remove_all(bh);
+                if chaff.len() > 0 {
+                    let target = chaff
+                        .iter()
+                        .take(5)
+                        .fold(crate::low_level::CardSet::empty(), |s, c| s.insert(c));
+                    BalatroMove::Discard(target)
+                } else {
+                    best_hand
+                }
+            } else {
+                best_hand
+            }
+        } else {
+            best_hand
+        };
+        (hiw, rollout_move)
+    } else {
+        // Cheap short-circuit verdict (master behavior), no rollout move.
+        let hiw = children.iter().any(|(m, _)| {
+            matches!(m, BalatroMove::Play(hand)
+                if hand.0.count_ones() >= min_winning_size
+                    && crate::game::score_hand(*hand) >= score_needed)
+        });
+        (hiw, children[0].0)
+    };
     member.alloc(Node {
         visits: AtomicU32::new(0),
         has_instant_win: AtomicBool::new(hiw),
+        rollout_move,
         children,
     })
 }
@@ -328,6 +391,7 @@ fn simulate<'h>(
     c: f64,
     hcfg: HopelessConfig,
     vloss: u32,
+    greedy: bool,
     rng: &mut WyRand,
 ) -> f64 {
     match state.outcome() {
@@ -374,7 +438,7 @@ fn simulate<'h>(
                 *o.get()
             }
             dashmap::mapref::entry::Entry::Vacant(v) => {
-                let n = new_node(member, &state);
+                let n = new_node(member, &state, greedy);
                 v.insert(n);
                 n
             }
@@ -390,35 +454,44 @@ fn simulate<'h>(
         return 1.0;
     }
 
-    // UCB1 selection over atomic-snapshot stats.
-    let ln_total = (total_visits as f64).ln();
-    let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
-    let mut best_nh: Option<(BalatroMove, OrderedFloat<f64>)> = None;
-    let mut hopeless_count = 0u64;
-    for (m, s) in node.children.iter() {
-        let (v, w) = s.load();
-        let score = ucb_score(v, w, ln_total, c);
-        if best_move.map_or(true, |(_, b)| score > b) {
-            best_move = Some((*m, score));
+    // 052/053: greedy rollout. On a node's first visit every child is unvisited
+    // and the baseline UCB tie-break would pick `children[0]` = `Play(lowest
+    // single card)`. Instead play the precomputed discard-aware greedy move, so
+    // every fresh node a sim creates rolls out greedily to terminal. Revisits
+    // use UCB.
+    let selected = if greedy && total_visits == 1 {
+        node.rollout_move
+    } else {
+        // UCB1 selection over atomic-snapshot stats.
+        let ln_total = (total_visits as f64).ln();
+        let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
+        let mut best_nh: Option<(BalatroMove, OrderedFloat<f64>)> = None;
+        let mut hopeless_count = 0u64;
+        for (m, s) in node.children.iter() {
+            let (v, w) = s.load();
+            let score = ucb_score(v, w, ln_total, c);
+            if best_move.map_or(true, |(_, b)| score > b) {
+                best_move = Some((*m, score));
+            }
+            if is_hopeless_atomic(v, w, hcfg.threshold, hcfg.z_score, hcfg.min_visits) {
+                hopeless_count += 1;
+            } else if best_nh.map_or(true, |(_, b)| score > b) {
+                best_nh = Some((*m, score));
+            }
         }
-        if is_hopeless_atomic(v, w, hcfg.threshold, hcfg.z_score, hcfg.min_visits) {
-            hopeless_count += 1;
-        } else if best_nh.map_or(true, |(_, b)| score > b) {
-            best_nh = Some((*m, score));
-        }
-    }
-    counters.pruned_moves += hopeless_count;
-    let selected = best_nh
-        .or(best_move)
-        .map(|(m, _)| m)
-        .expect("non-empty children");
+        counters.pruned_moves += hopeless_count;
+        best_nh
+            .or(best_move)
+            .map(|(m, _)| m)
+            .expect("non-empty children")
+    };
 
     // Apply virtual loss on the selected child.
     let sel_stats = find(&node, &selected).expect("selected must exist");
     sel_stats.visits.fetch_add(vloss, Ordering::Relaxed);
 
     let next_state = state.apply_move(selected, rng);
-    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, rng);
+    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, greedy, rng);
 
     // Undo virtual loss and apply the real result.
     sel_stats.visits.fetch_sub(vloss, Ordering::Relaxed);
@@ -444,6 +517,11 @@ pub struct MonteCarloTreeSearch {
     exploration_constant: f64,
     hopeless_config: HopelessConfig,
     virtual_loss: u32,
+    /// Discard-aware greedy rollout at unexpanded nodes: play the best hand when
+    /// it clears the per-hand share `ceil(need / hands_left)`, else discard the
+    /// chaff to build. Adopted (053) as the default; toggled off only to A/B
+    /// against the old "play first enumerated move" rollout.
+    greedy_rollout: bool,
     verbose: bool,
     /// When true, runs all sims on a single thread (preserves
     /// per-seed determinism for `play-many`).
@@ -464,6 +542,7 @@ impl MonteCarloTreeSearch {
             exploration_constant,
             hopeless_config,
             virtual_loss: 1,
+            greedy_rollout: true,
             verbose: false,
             single_threaded: false,
             last_search_stats: SearchStats::default(),
@@ -488,6 +567,12 @@ impl MonteCarloTreeSearch {
     #[allow(dead_code)]
     pub fn set_virtual_loss(&mut self, vloss: u32) {
         self.virtual_loss = vloss;
+    }
+
+    /// Toggle the discard-aware greedy rollout (default on, adopted 053).
+    /// Set `false` to A/B against the old "play first enumerated move" rollout.
+    pub fn set_greedy_rollout(&mut self, greedy: bool) {
+        self.greedy_rollout = greedy;
     }
 
     pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize, seed: u64) -> BalatroMove {
@@ -572,6 +657,7 @@ impl MonteCarloTreeSearch {
         let c = self.exploration_constant;
         let hcfg = self.hopeless_config;
         let vloss = self.virtual_loss;
+        let greedy = self.greedy_rollout;
 
         // Each worker grabs ONE `Member` (its own bump arena) and reuses it
         // across all of its simulations — `herd.get()` locks the pool, so it
@@ -593,7 +679,7 @@ impl MonteCarloTreeSearch {
                         let mut rng = WyRand::new(seed);
                         for _ in 0..sims {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, &mut sim_rng);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);
@@ -608,7 +694,7 @@ impl MonteCarloTreeSearch {
                             let mut rng = WyRand::new(seed);
                             for _ in 0..sims {
                                 let mut sim_rng = WyRand::new(rng.rand());
-                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, &mut sim_rng);
                                 local.sims += 1;
                             }
                             local.flush_into(&counters);
@@ -623,7 +709,7 @@ impl MonteCarloTreeSearch {
                         let mut rng = WyRand::new(seed);
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, &mut sim_rng);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);
@@ -635,7 +721,7 @@ impl MonteCarloTreeSearch {
                         let mut rng = WyRand::new(seed);
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, &mut sim_rng);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);

@@ -43,6 +43,11 @@ struct Args {
     #[arg(long, default_value_t = 0.5)]
     exploration_constant: f64,
 
+    /// Discard-aware greedy rollout at unexpanded nodes (default on, adopted
+    /// 053). Pass `--greedy-rollout false` to A/B against the old rollout.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    greedy_rollout: bool,
+
     /// Override rayon's thread count. Default: rayon's default (all cores).
     #[arg(long)]
     threads: Option<usize>,
@@ -82,6 +87,7 @@ fn play_one_game(args: &Args, seed: u64) -> bool {
         HopelessConfig::default(),
     );
     mcts.set_single_threaded(args.single_threaded_mcts);
+    mcts.set_greedy_rollout(args.greedy_rollout);
 
     loop {
         match state.outcome() {

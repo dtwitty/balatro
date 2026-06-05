@@ -41,6 +41,9 @@ struct Args {
 
     #[arg(long, default_value_t = false)]
     single_threaded: bool,
+
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    greedy_rollout: bool,
 }
 
 fn main() {
@@ -66,6 +69,7 @@ fn main() {
         HopelessConfig::default(),
     );
     mcts.set_single_threaded(args.single_threaded);
+    mcts.set_greedy_rollout(args.greedy_rollout);
 
     // Use the seed itself (not a fresh draw) so multiple hyperfine runs
     // do exactly the same MCTS work.
@@ -74,4 +78,12 @@ fn main() {
     // Print so the optimizer can't eliminate the call. Cost is negligible
     // compared to MCTS itself.
     println!("{:?}", mv);
+    let s = mcts.last_search_stats();
+    eprintln!(
+        "tree_nodes={} sims={} tree_hits={} nodes_per_sim={:.2}",
+        s.tree_nodes,
+        s.total_simulations,
+        s.tree_hits,
+        s.tree_nodes as f64 / s.total_simulations as f64
+    );
 }

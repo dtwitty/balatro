@@ -1,11 +1,31 @@
 # 052 — Greedy rollout policy ("play your best hand")
 
-**Status**: **PARTIAL / ITERATE** (run 2026-06-05) — **+21.0pp at t800**
-(p=2.7e-9, the session's first big win) but **−7.25pp at t1200** (p=0.036). Reading
-**A (signal compression) is confirmed**: rollout quality is a dominant lever. The
-play-only greedy is target-mismatched (never discards → hurts where building via
-discards is required). Not adopted as-is; iterate toward a discard-aware rollout
-and/or a learned value. See Verdict.
+> ## ⚠️ CORRECTION (2026-06-05) — baseline was wrong; t1200 "regression" was an artifact
+> The Results/Verdict below compare against a **stale, incorrect master baseline**
+> (t300=0.8825, t1200=0.4300) that was carried in memory and never re-validated.
+> The **verified** current-master baseline (run directly from the master binary,
+> and reproduced to the exact win count by every `--greedy-rollout=false` off-arm)
+> is **t300=0.9975, t800=0.4250, t1200=0.2850**. Re-running 052 clean against it:
+>
+> | Target | master (verified) | 052 greedy ON (clean) | Δ |
+> |---|---|---|---|
+> | t300  | 0.9975 | 1.0000 | +0.25pp (ns, ceiling) |
+> | t800  | 0.4250 | 0.6350 | **+21.0pp** (z=5.95, p≈2.7e-9) |
+> | t1200 | 0.2850 | 0.2550 | **−3.0pp, NOT significant** (z≈−0.96, p=0.34) |
+>
+> So the headline t800 win is **real and unchanged** (the t800 baseline was
+> correct), but the **"−7.25pp t1200 regression" was mostly a bad-baseline
+> artifact** — play-only greedy is a non-significant −3pp at t1200, not a
+> hard regression. (The original doc's ON t1200 number 0.3575 was also
+> non-reproducible; the clean value is 0.2550.) **Lesson: always re-derive the
+> baseline from the master binary in the same batch; never trust a memorized
+> constant.** Follow-up 053 (discard-aware) is a clean +33pp t800 win with t1200
+> flat. The original (contaminated) text is preserved below for the record.
+
+**Status**: **SUPERSEDED by 053** (corrected 2026-06-05). Original verdict
+"PARTIAL/ITERATE −7.25pp t1200" was based on a bad baseline; corrected to **+21pp
+t800 (real), t1200 −3pp ns**. Reading **A (signal compression) confirmed**:
+rollout quality is a dominant lever. Iterate → 053 discard-aware (adopted line).
 **Branch / worktree**: `exp/052-greedy-rollout` at `experiments/wt/052-greedy-rollout`
 **Baseline**: `f725a0e` master. **Algorithmic — judged by E1, NOT byte-identical**
 when greedy is on. `--greedy-rollout=false` is the in-binary control (identical

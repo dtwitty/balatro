@@ -1,6 +1,8 @@
 # 053 — Discard-aware greedy rollout
 
-**Status**: **PENDING** (built 2026-06-05) — direct follow-up to 052.
+**Status**: **ADOPTED** (2026-06-05, master `92fb7bc`, default on) — direct
+follow-up to 052. Clean +33.0pp t800 at 20K, +29.5pp confirmed at 200K, no
+regression anywhere.
 **Branch / worktree**: `exp/053-discard-aware-greedy` at
 `experiments/wt/053-discard-aware-greedy` (branched from `exp/052-greedy-rollout`).
 **Baseline**: master (`f725a0e` search behavior). **Algorithmic — judged by E1**;
@@ -113,10 +115,14 @@ already wins, not just at high targets. And it **erased the small play-only t120
 dip** (−3.0pp → −0.25pp), exactly as hypothesized: a discard-aware rollout stops
 under-valuing the discard-to-build lines.
 
-**200K confirmation (t800, t1200):** _(running — confirms +33pp survives 10×
-budget; 052's +21pp compressed to +16.5pp at 200K but stayed highly significant)._
+**200K confirmation (t800):** OFF 0.5075 → ON **0.8025** = **+29.5pp** (z≈8.8,
+p≈2e-18). The +33pp barely compresses at 10× budget (vs 052 play-only, which fell
++21→+16.5pp) and beats play-only head-to-head at 200K (0.8025 vs 0.6725, +13pp).
+An 80% win rate at t800 where master gets 51% at the same budget. The t1200 200K
+pair was **intentionally skipped** (run killed early; the 20K t1200 was flat and
+adoption is justified by the budget-robust t800 win + zero regression).
 
-## Verdict — ADOPT (pending 200K confirmation)
+## Verdict — ADOPTED (merged to master `92fb7bc`, default on)
 
 A clean, **dominant** win and the strongest result of the program: **+33.0pp at
 t800** (p≈2e-21), **no regression at any target** (t1200 flat, ns; t300 ceiling),

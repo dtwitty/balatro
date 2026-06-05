@@ -15,6 +15,7 @@
 //! min_visits=10) and 028's size-gated instant-win check are preserved.
 
 use crate::game::{BalatroMove, BalatroState, Outcome};
+use crate::low_level::CardSet;
 use dashmap::DashMap;
 use ordered_float::OrderedFloat;
 use rand::RngCore;
@@ -150,24 +151,20 @@ impl AtomicStats {
     }
 }
 
-/// 040: a tree node lives in a per-search bump arena (a worker's `Member`),
-/// not a `triomphe::Arc`. `visits` and 043's precomputed 028 instant-win
-/// verdict are inline; `children` is a second bump allocation in the same
-/// arena. The map stores `&'h Node` (a `Copy` pointer, no refcount), and the
-/// whole arena — header blocks and child slices — is freed wholesale when the
-/// `Herd` drops. `has_instant_win` stays an `AtomicBool` purely for layout
-/// uniformity with the atomics; it is written once at creation and read with
-/// a Relaxed load (free).
+/// A tree node lives in a per-search bump arena (a worker's `Member`): `visits`
+/// and the precomputed 028 instant-win verdict are inline, `children` is a
+/// second bump allocation in the same arena. The map stores `&'h Node` (a `Copy`
+/// pointer, no refcount); the whole arena — headers and child slices — is freed
+/// in O(1) when the `Herd` drops at search end. `has_instant_win` is written
+/// once at creation and read with a Relaxed load.
+///
+/// 054: only *tree* nodes (states reached by selection, or the one leaf expanded
+/// per simulation) are allocated. Rollout/playout states are no longer
+/// materialized as nodes — that is what bounds the tree to ~one new node per
+/// simulation instead of one per rollout step.
 struct Node<'h> {
     visits: AtomicU32,
     has_instant_win: AtomicBool,
-    /// 052/053: the precomputed greedy rollout move, played on a node's first
-    /// visit instead of the `children[0]` default. 052 made this the max-score
-    /// `Play`; 053 makes it *discard-aware* — `Play(best hand)` when that hand
-    /// makes average-rate progress toward the target, else `Discard(chaff)` to
-    /// build a bigger hand. Computed at creation only when greedy rollout is
-    /// enabled (else a dummy `children[0]` move, never read).
-    rollout_move: BalatroMove,
     children: &'h [(BalatroMove, AtomicStats)],
 }
 
@@ -177,83 +174,106 @@ struct Node<'h> {
 /// length, so `ExactMoves` carries the O(1) move count. Returns `&'h Node`,
 /// valid for the whole search (the arena only grows until it is dropped).
 #[inline]
-fn new_node<'h>(member: &Member<'h>, state: &BalatroState, greedy: bool) -> &'h Node<'h> {
+fn new_node<'h>(member: &Member<'h>, state: &BalatroState) -> &'h Node<'h> {
     let moves = ExactMoves {
         inner: state.legal_moves(),
         remaining: legal_move_count(state),
     };
     let children: &'h [(BalatroMove, AtomicStats)] =
         member.alloc_slice_fill_iter(moves.map(|m| (m, AtomicStats::new())));
-    // 043: compute the 028 winning-play verdict once, from the just-built
-    // children (no re-enumeration).
+    // 028/043: winning-play verdict, computed once from the just-built children.
     let score_needed = state.target_score.saturating_sub(state.score);
     let min_winning_size = crate::hand_lut::min_winning_play_size(score_needed);
-    let (hiw, rollout_move) = if greedy {
-        // 052: one pass for both the winning-play verdict and the greedy move
-        // (max-score `Play`). The extra `score_hand` per Play is the cost of
-        // the greedy rollout; only paid when enabled.
-        let mut hiw = false;
-        let mut best = 0u16;
-        // First child is always a `Play` (enumeration emits Play before
-        // Discard), so this is a valid default if no Play improves on it.
-        let mut best_hand = children[0].0;
-        for (m, _) in children.iter() {
-            if let BalatroMove::Play(hand) = m {
-                let sc = crate::game::score_hand(*hand);
-                if hand.0.count_ones() >= min_winning_size && sc >= score_needed {
-                    hiw = true;
-                }
-                if sc > best {
-                    best = sc;
-                    best_hand = *m;
-                }
-            }
-        }
-        // 053: discard-aware rollout. Play the best hand when it makes
-        // average-rate progress toward the target — `best ≥ ceil(needed /
-        // hands_left)`, i.e. clearing the remaining gap if every remaining hand
-        // scores this much. Otherwise, if a discard is available, throw away the
-        // *chaff* — the cards NOT in the best hand, lowest 5 by rank (the bit
-        // layout orders cards by rank, so `iter().take(5)` is the 5 lowest) — to
-        // draw into a bigger hand. This targets 052's t1200 regression: a
-        // play-only greedy never discards, so it under-values the
-        // discard-to-build lines high targets require.
-        let hands_left = (state.hands_left as u16).max(1);
-        let per_hand_need = score_needed.div_ceil(hands_left);
-        let rollout_move = if state.discards_left > 0 && best < per_hand_need {
-            if let BalatroMove::Play(bh) = best_hand {
-                let chaff = state.hand.remove_all(bh);
-                if chaff.len() > 0 {
-                    let target = chaff
-                        .iter()
-                        .take(5)
-                        .fold(crate::low_level::CardSet::empty(), |s, c| s.insert(c));
-                    BalatroMove::Discard(target)
-                } else {
-                    best_hand
-                }
-            } else {
-                best_hand
-            }
-        } else {
-            best_hand
-        };
-        (hiw, rollout_move)
-    } else {
-        // Cheap short-circuit verdict (master behavior), no rollout move.
-        let hiw = children.iter().any(|(m, _)| {
-            matches!(m, BalatroMove::Play(hand)
-                if hand.0.count_ones() >= min_winning_size
-                    && crate::game::score_hand(*hand) >= score_needed)
-        });
-        (hiw, children[0].0)
-    };
+    let hiw = children.iter().any(|(m, _)| {
+        matches!(m, BalatroMove::Play(hand)
+            if hand.0.count_ones() >= min_winning_size
+                && crate::game::score_hand(*hand) >= score_needed)
+    });
     member.alloc(Node {
         visits: AtomicU32::new(0),
         has_instant_win: AtomicBool::new(hiw),
-        rollout_move,
         children,
     })
+}
+
+/// The discard-aware greedy rollout move for `state`, computed without
+/// allocating a node (adopted 053; drives the node-free playout in 054). Play
+/// the highest-scoring hand when it clears the per-hand share
+/// `ceil(need / hands_left)`; otherwise, if a discard is available, throw away
+/// the chaff — the cards not in the best hand, lowest 5 by rank — to build.
+#[inline]
+fn discard_aware_greedy_move(state: &BalatroState) -> BalatroMove {
+    let score_needed = state.target_score.saturating_sub(state.score);
+    let mut best = 0u16;
+    let mut best_hand = CardSet::empty();
+    for hand in state.hand.hands() {
+        let sc = crate::game::score_hand(hand);
+        if sc > best {
+            best = sc;
+            best_hand = hand;
+        }
+    }
+    let hands_left = (state.hands_left as u16).max(1);
+    let per_hand_need = score_needed.div_ceil(hands_left);
+    if state.discards_left > 0 && best < per_hand_need {
+        let chaff = state.hand.remove_all(best_hand);
+        if chaff.len() > 0 {
+            let target = chaff
+                .iter()
+                .take(5)
+                .fold(CardSet::empty(), |s, c| s.insert(c));
+            return BalatroMove::Discard(target);
+        }
+    }
+    BalatroMove::Play(best_hand)
+}
+
+/// Node-free playout to terminal from `state` (054), returning the terminal
+/// reward. This is where 053's rollout *return* comes from — playing the
+/// discard-aware greedy policy (or, when `greedy` is off, taking any immediate
+/// win else the first legal move — the pre-052 rollout) all the way down,
+/// without allocating tree nodes. Separating this from tree expansion is the
+/// memory fix: one expanded leaf per simulation instead of a node per step.
+#[inline]
+fn playout(
+    mut state: BalatroState,
+    greedy: bool,
+    counters: &mut LocalCounters,
+    rng: &mut WyRand,
+) -> f64 {
+    loop {
+        match state.outcome() {
+            Outcome::Win => return 1.0,
+            Outcome::Loss => return 0.0,
+            Outcome::Undecided => {}
+        }
+        // Last-hand short-circuit (027): the outcome is deterministic given the
+        // hand, so resolve it exactly instead of playing a final move.
+        if state.hands_left == 1 && state.discards_left == 0 {
+            let score_needed = state.target_score - state.score;
+            for hand in state.hand.hands() {
+                if crate::game::score_hand(hand) >= score_needed {
+                    counters.instant_wins += 1;
+                    return 1.0;
+                }
+            }
+            counters.instant_losses += 1;
+            return 0.0;
+        }
+        let mv = if greedy {
+            // A winning play, if one exists, is the max-score hand and clears
+            // `per_hand_need`, so the greedy move takes it and wins next loop.
+            discard_aware_greedy_move(&state)
+        } else {
+            // Pre-052 rollout: take any immediate win, else the first legal move.
+            if state.try_enumerate_best_move().is_some() {
+                counters.instant_wins += 1;
+                return 1.0;
+            }
+            state.legal_moves().next().expect("undecided state has a move")
+        };
+        state = state.apply_move(mv, rng);
+    }
 }
 
 #[inline]
@@ -413,36 +433,57 @@ fn simulate<'h>(
         return 0.0;
     }
 
-    // Get or create the node. Hold an Arc so we can release the DashMap
-    // shard mutex before descending.
+    // Get or create the node, classifying this visit as either *selection* (the
+    // node already existed — descend it via UCB) or *expansion* (we just created
+    // it — estimate its value with a node-free playout and return). 054: exactly
+    // one node is created per simulation, the expanded leaf; rollout states are
+    // played out by `playout` without touching the tree, which is what bounds
+    // memory to ~one new node per sim instead of one per rollout step.
     //
-    // 038-A: read fast path. The common case is a hit (existing node); take a
-    // shard *read* lock via `get()` first so readers don't block readers, and
-    // fall through to the write-locked `entry()` only on a genuine miss.
-    // The `if let … { … } else { … }` form drops the read guard before the
-    // `else` arm runs — calling `entry()` while the `get()` guard is alive
-    // would self-deadlock on the same shard. Do not hoist the guard out of
-    // the branch.
-    let node: &'h Node = if let Some(existing) = tree.get(&state) {
+    // 038-A: read fast path. The common case is a hit; take a shard *read* lock
+    // via `get()` first so readers don't block readers, and fall through to the
+    // write-locked `entry()` only on a genuine miss. The `if let { } else { }`
+    // form drops the read guard before the `else` arm runs — calling `entry()`
+    // while the `get()` guard is alive would self-deadlock on the same shard.
+    // Both arms copy the `Copy` `&'h Node` out so every guard drops here, before
+    // any playout or recursive descent. Do not hoist a guard out of the branch.
+    enum Visit<'h> {
+        Select(&'h Node<'h>),
+        Expand(&'h Node<'h>),
+    }
+    let visit = if let Some(existing) = tree.get(&state) {
         counters.tree_hits += 1;
-        // `&'h Node` is `Copy` — copy the arena pointer out of the guard so
-        // the shard read lock drops before we descend. No refcount touch.
-        *existing
+        Visit::Select(*existing)
     } else {
-        // Miss: `entry()` re-checks under the write lock, so a node inserted
-        // by another worker between our `get()` and here is still found
-        // (Occupied), never double-inserted.
+        // Miss: `entry()` re-checks under the write lock, so a node inserted by
+        // another worker between our `get()` and here is found (Occupied), never
+        // double-inserted — and only the worker that wins the Vacant slot expands.
         match tree.entry(state.clone()) {
             dashmap::mapref::entry::Entry::Occupied(o) => {
                 counters.tree_hits += 1;
-                *o.get()
+                Visit::Select(*o.get())
             }
             dashmap::mapref::entry::Entry::Vacant(v) => {
-                let n = new_node(member, &state, greedy);
+                let n = new_node(member, &state);
                 v.insert(n);
-                n
+                Visit::Expand(n)
             }
         }
+    };
+
+    let node = match visit {
+        Visit::Expand(n) => {
+            // Newly added leaf: count the visit, honor the 028 instant-win
+            // shortcut, otherwise estimate its value with a node-free playout.
+            // The reward is backed up by the caller onto the edge that led here.
+            n.visits.fetch_add(1, Ordering::Relaxed);
+            if n.has_instant_win.load(Ordering::Relaxed) {
+                counters.instant_wins += 1;
+                return 1.0;
+            }
+            return playout(state, greedy, counters, rng);
+        }
+        Visit::Select(node) => node,
     };
 
     let total_visits = node.visits.fetch_add(1, Ordering::Relaxed) + 1;
@@ -454,37 +495,30 @@ fn simulate<'h>(
         return 1.0;
     }
 
-    // 052/053: greedy rollout. On a node's first visit every child is unvisited
-    // and the baseline UCB tie-break would pick `children[0]` = `Play(lowest
-    // single card)`. Instead play the precomputed discard-aware greedy move, so
-    // every fresh node a sim creates rolls out greedily to terminal. Revisits
-    // use UCB.
-    let selected = if greedy && total_visits == 1 {
-        node.rollout_move
-    } else {
-        // UCB1 selection over atomic-snapshot stats.
-        let ln_total = (total_visits as f64).ln();
-        let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
-        let mut best_nh: Option<(BalatroMove, OrderedFloat<f64>)> = None;
-        let mut hopeless_count = 0u64;
-        for (m, s) in node.children.iter() {
-            let (v, w) = s.load();
-            let score = ucb_score(v, w, ln_total, c);
-            if best_move.map_or(true, |(_, b)| score > b) {
-                best_move = Some((*m, score));
-            }
-            if is_hopeless_atomic(v, w, hcfg.threshold, hcfg.z_score, hcfg.min_visits) {
-                hopeless_count += 1;
-            } else if best_nh.map_or(true, |(_, b)| score > b) {
-                best_nh = Some((*m, score));
-            }
+    // UCB1 selection over atomic-snapshot stats. Unvisited children score
+    // `+∞`, so a node's children are expanded (one per subsequent visit) before
+    // UCB starts to exploit.
+    let ln_total = (total_visits as f64).ln();
+    let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
+    let mut best_nh: Option<(BalatroMove, OrderedFloat<f64>)> = None;
+    let mut hopeless_count = 0u64;
+    for (m, s) in node.children.iter() {
+        let (v, w) = s.load();
+        let score = ucb_score(v, w, ln_total, c);
+        if best_move.map_or(true, |(_, b)| score > b) {
+            best_move = Some((*m, score));
         }
-        counters.pruned_moves += hopeless_count;
-        best_nh
-            .or(best_move)
-            .map(|(m, _)| m)
-            .expect("non-empty children")
-    };
+        if is_hopeless_atomic(v, w, hcfg.threshold, hcfg.z_score, hcfg.min_visits) {
+            hopeless_count += 1;
+        } else if best_nh.map_or(true, |(_, b)| score > b) {
+            best_nh = Some((*m, score));
+        }
+    }
+    counters.pruned_moves += hopeless_count;
+    let selected = best_nh
+        .or(best_move)
+        .map(|(m, _)| m)
+        .expect("non-empty children");
 
     // Apply virtual loss on the selected child.
     let sel_stats = find(&node, &selected).expect("selected must exist");

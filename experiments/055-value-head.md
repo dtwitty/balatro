@@ -280,3 +280,58 @@ Confirm the best λ at fixed-wall-clock. Run the distribution-shift re-calibrati
 - **`gap` sufficiency** assumes nothing in `score_hand`/the LUT depends on the
   absolute score — confirmed by inspection (`terminal_reward`/`outcome` compare to
   `target_score` only), but worth a unit assertion in Phase 0.
+
+---
+
+## 8. Results log
+
+### Phase 0 — DONE (branch `exp/055-value-head`, code `bfa0d6c`)
+Offline foundation, no search-path change (master byte-identical):
+`BalatroState::{gap, exact_value}` + tests; `src/features.rs` (150-dim vector,
+`value_features`/`feature_names`, 5 tests); `mcts::greedy_rollout_value` (gate-1
+baseline, byte-faithful to the leaf rollout); `bin/dump-positions` (reservoir
+self-play dumper → CSV with `game_id`, `rollout_pred`, `exact`, 150 features).
+126 lib tests pass; dump byte-deterministic; `rollout_pred==exact` at every
+last-decision row.
+
+### Phase 1 — Gate 1 PASS at t800 (`experiments/scripts/055_gate1.py`)
+Dataset: t800, 8000 games, 20K sims, 2 pos/game → 15,995 rows (77% win, matches
+master). LightGBM (63 leaves, lr 0.05, early-stop), **game-level** 70/15/15 split.
+
+| predictor | Brier | logloss | AUC |
+|---|---|---|---|
+| **value-net (lgbm)** | **0.1345** | **0.419** | **0.811** |
+| single greedy rollout | 0.3239 | 4.47 | 0.692 |
+| gap-only logistic | 0.1767 | 0.534 | 0.588 |
+| base-rate constant | 0.1808 | 0.548 | 0.500 |
+
+Beats one rollout by ΔBrier +0.189 and gap-only by +0.042 → **GATE 1 PASS**.
+
+**Honest reading (the §0 caveat applies):** the rollout's Brier is inflated
+because `rollout_pred` is a single 0/1 Bernoulli sample (high variance); Brier
+punishes that vs a calibrated probability. The *meaningful* edge is **AUC 0.81 vs
+0.69** — the net discriminates genuinely better than a single rollout, and
+gap-only (0.59) confirms the masks/histograms carry signal beyond `gap`. But gate
+1 only proves the net is a better **single-sample** leaf estimate. In-search,
+edges that are visited many times average many rollouts; the net's variance edge
+shrinks there (the 050 null). The net's thesis therefore rests on the **millions
+of single-visit nodes** (low transposition rate) that get exactly one rollout —
+which is exactly where option D applies it. Gate 3 is the real test.
+
+### Phase 2 preview (free, same model) — encouraging, with one real finding
+- **Calibration: ECE = 0.021**, reliability deciles track closely (conf≈acc
+  across all 10 bins). Well-calibrated out of the box → no isotonic/Platt needed yet.
+- **Exact-row check (158 test last-decision rows):** Brier(net vs exact) 0.128,
+  but **mean |net−exact| = 0.315** — the net is *fuzzy exactly where the value is
+  deterministic*. Expected: those states are decided by whether some 5-card subset
+  clears the gap, which needs `hand.hands()` — the enumeration we deliberately
+  excluded. **Implication for Phase 3:** keep the exact last-hand short-circuit
+  (027) and do *not* apply the net at the terminal frontier; the net is for the
+  interior single-visit nodes, not the resolvable leaves.
+- **Data integrity:** `label == exact` on 158/158 exact rows → no last-decision
+  blunders, dumper labels are sound.
+
+**Next:** t1200 dataset generating; then full Phase 2 (calibration sliced by
+target, invariant probes) and Phase 3 (wire option D, λ-sweep E1). Decision: the
+trainer is Python LightGBM (offline only; Phase 3 exports the tree to a small
+pure-Rust evaluator — production stays pure Rust).

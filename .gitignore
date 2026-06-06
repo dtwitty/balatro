@@ -1,6 +1,7 @@
 /target
 .DS_Store
 /data
+/.venv
 experiments/wt/*/
 !experiments/wt/.gitkeep
 experiments/results/*

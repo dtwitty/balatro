@@ -59,7 +59,7 @@ fn sigmoid(x: f64) -> f64 {
 
 impl ValueModel {
     /// Parse the compact tree dump (`*.trees.txt`).
-    pub fn from_str(s: &str) -> Result<Self, String> {
+    pub fn parse(s: &str) -> Result<Self, String> {
         let mut trees = Vec::new();
         let mut lines = s.lines().filter(|l| !l.trim().is_empty());
         let header = lines.next().ok_or("empty model")?;
@@ -107,7 +107,7 @@ impl ValueModel {
     /// Load from a file path.
     pub fn from_file(path: &str) -> Result<Self, String> {
         let s = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-        Self::from_str(&s)
+        Self::parse(&s)
     }
 
     /// Raw score (logit): Σ over trees of the selected leaf value.

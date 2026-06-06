@@ -199,6 +199,37 @@ impl BalatroState {
         }
         best.map(|(h, _)| BalatroMove::Play(h))
     }
+
+    /// The score gap to the target: `target_score - score`, saturating at 0
+    /// once the target is met. `score`/`target_score` enter every decision
+    /// only through this difference (scoring is independent of the running
+    /// total), so it is the sufficient statistic the value head sees (055 §2).
+    #[inline]
+    pub fn gap(&self) -> u16 {
+        self.target_score.saturating_sub(self.score)
+    }
+
+    /// Exact terminal value (probability of winning), available *only* at the
+    /// last decision (`hands_left == 1 && discards_left == 0`): no draw remains,
+    /// every legal move is a `Play` from the fixed hand, so the outcome is a
+    /// deterministic `1.0` (some 5-card subset clears the gap) or `0.0`. This is
+    /// the exact ground truth for the 055 gate-2 calibration check and the base
+    /// case for backward-induction fitted value iteration (option B). Returns
+    /// `None` whenever a future draw could still change the outcome.
+    pub fn exact_value(&self) -> Option<f64> {
+        match self.outcome() {
+            Outcome::Win => return Some(1.0),
+            Outcome::Loss => return Some(0.0),
+            Outcome::Undecided => {}
+        }
+        if self.hands_left == 1 && self.discards_left == 0 {
+            let needed = self.gap();
+            let win = self.hand.hands().any(|h| score_hand(h) >= needed);
+            Some(if win { 1.0 } else { 0.0 })
+        } else {
+            None
+        }
+    }
 }
 
 pub fn score_hand(hand: CardSet) -> u16 {
@@ -223,6 +254,44 @@ mod tests {
         let hand = cs(&[(Spades, Two)]);
         let score = score_hand(hand);
         assert_eq!(score, 7);
+    }
+
+    /// 055 §7 guard: `score`/`target_score` affect a state only through their
+    /// difference (`gap`). Shifting both by the same offset must leave `gap`,
+    /// `outcome`, and `exact_value` unchanged — the sufficient-statistic
+    /// assumption the value head's feature vector relies on.
+    #[test]
+    fn test_gap_is_sufficient_statistic() {
+        let hand = cs(&[(Spades, Two), (Clubs, Five), (Hearts, Nine)]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        for &(score, target) in &[(0u16, 800u16), (300, 1100), (799, 1599)] {
+            let base = BalatroState::new(target, score, 0, 1, hand, deck);
+            // Same gap, shifted absolute totals.
+            let shifted = BalatroState::new(target + 50, score + 50, 0, 1, hand, deck);
+            assert_eq!(base.gap(), shifted.gap());
+            assert_eq!(base.outcome(), shifted.outcome());
+            assert_eq!(base.exact_value(), shifted.exact_value());
+        }
+    }
+
+    /// `exact_value` is `Some(0/1)` exactly at the last decision and whenever the
+    /// state is already terminal; `None` while a future draw could still matter.
+    #[test]
+    fn test_exact_value_only_at_terminal_decision() {
+        let hand = cs(&[(Spades, Ace), (Clubs, Ace), (Hearts, Ace), (Diamonds, Ace)]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        // Last decision, hand makes four-of-a-kind: exact win.
+        let win = BalatroState::new(50, 0, 0, 1, hand, deck);
+        assert_eq!(win.exact_value(), Some(1.0));
+        // Last decision, target unreachable from this hand: exact loss.
+        let loss = BalatroState::new(5000, 0, 0, 1, hand, deck);
+        assert_eq!(loss.exact_value(), Some(0.0));
+        // A discard remains, so a draw could still change things: not exact.
+        let undecided = BalatroState::new(5000, 0, 1, 1, hand, deck);
+        assert_eq!(undecided.exact_value(), None);
+        // Already won: exact regardless of budget.
+        let already = BalatroState::new(50, 100, 3, 4, hand, deck);
+        assert_eq!(already.exact_value(), Some(1.0));
     }
 
     #[test]

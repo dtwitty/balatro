@@ -276,6 +276,16 @@ fn playout(
     }
 }
 
+/// Run the discard-aware greedy playout (053/054) from `state` to terminal and
+/// return its reward (1.0 win / 0.0 loss). This is *exactly* the rollout the
+/// value head replaces at a leaf, exposed so offline tooling (055 gate 1) can
+/// compute the single-greedy-rollout baseline byte-faithfully rather than
+/// re-deriving it. Per-call counters are discarded.
+pub fn greedy_rollout_value(state: &BalatroState, rng: &mut WyRand) -> f64 {
+    let mut counters = LocalCounters::default();
+    playout(*state, true, &mut counters, rng)
+}
+
 #[inline]
 fn find<'a>(node: &'a Node, mv: &BalatroMove) -> Option<&'a AtomicStats> {
     node.children.iter().find(|(m, _)| m == mv).map(|(_, s)| s)

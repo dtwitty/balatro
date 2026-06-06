@@ -228,7 +228,7 @@ fn main() {
 
         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
         let w = wins.fetch_add(label as u64, Ordering::Relaxed) + label as u64;
-        if n % args.progress_every == 0 || n == total {
+        if n.is_multiple_of(args.progress_every) || n == total {
             let elapsed = start.elapsed().as_secs_f64();
             let rate = w as f64 / n as f64;
             let (lo, hi) = wilson_95(w, n);

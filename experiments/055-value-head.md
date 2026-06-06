@@ -423,3 +423,31 @@ well below ~1.1× — at which point the compute-neutral λ=.25 blend could edge
 positive. That is a *speed* project, not a *learning* one, which is the whole
 point. The deployable artifacts (`combined.model.*`, `value_model.rs`,
 `value-sweep`) and the off-arm-exact option-D plumbing remain for that follow-up.
+
+### Phase 4 — "stronger / faster for the same speed?" (`055_auc_sweep.py`)
+Re-opening the DROP: Gate-3 sat *exactly* at break-even (λ=.5 was −.013 t800 /
+±.000 t1200), so a small move on EITHER side of `b > cost(τ× fewer sims)` could
+flip it. Studied both knobs on the existing 28K-row data (game-level split).
+
+- **Knee (AUC vs n_trees):** test AUC peaks at **176 trees (0.834) then DECLINES**
+  (.833→.831→.829 at 250/350/500) — 176 is already optimal, more trees overfit.
+  AUC@130 = .8325 ≈ AUC@176: we can run **~130 trees for −.001 AUC**, a ~1.35×
+  cut on the tree-walk portion of the 1.71× tax (the *faster-same-strength* lever).
+- **Stronger @ fixed speed (tuning):** holding num_leaves=63 AND n_trees=176 (so
+  inference cost is pinned), a 54-config grid's best is lr.05 / **min_data=50** /
+  l2=0 / **feat_frac=1.0** → AUC **0.834 → 0.838** (+.004; t1200 .727→.734). Real
+  but small — confirms we are NOT tuning-limited.
+- **Learning curve (the real lever):** test AUC at 25/50/75/100 % of train games
+  = .803 / .814 / .826 / **.833**, *still rising +.007 over the last 2450 games,
+  no plateau*. We are **data-limited, not at a label-noise ceiling.** More
+  self-play raises AUC at **zero inference cost** (same trees ⇒ same speed) — the
+  strongest "stronger-for-the-same-speed" path, ~10× the tuning gain per doubling.
+
+**Synthesis / revised stance:** 055 is at break-even, not dead. Two free-at-
+inference levers stack and attack *both* sides of the inequality: (1) **more data**
+→ higher AUC → bigger leaf-ranking benefit `b`; (2) **run at the ~130-tree knee**
+→ lower tax `τ`. Tuning adopts min_data=50/feat_frac=1.0 for a small extra `b`.
+Plan: generate 2–4× more self-play, retrain at the tuned config, export at the
+knee, re-run Gate-3 fixed-wall-clock. If the paired delta moves off zero, the
+learning approach is alive; if more data + lower tax still can't clear break-even,
+that is decisive evidence the headwind is structural and we stop.

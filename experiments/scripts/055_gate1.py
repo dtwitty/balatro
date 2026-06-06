@@ -80,14 +80,17 @@ def main():
           f"win_rate={y_all.mean():.4f}  games={df.game_id.nunique()}")
 
     # ---- GAME-LEVEL split (positions in a game share the label -> leak) ----
+    # Group on (target, game_id) so concatenated multi-target dumps (which reuse
+    # seeds 0..N per target) never collide across targets.
     rng = np.random.default_rng(a.seed)
-    games = df["game_id"].unique()
+    key = df["target"].astype(str) + ":" + df["game_id"].astype(str)
+    games = key.unique()
     rng.shuffle(games)
     n = len(games)
     tr_g = set(games[: int(0.70 * n)])
     va_g = set(games[int(0.70 * n): int(0.85 * n)])
     te_g = set(games[int(0.85 * n):])
-    part = df["game_id"].map(lambda g: 0 if g in tr_g else (1 if g in va_g else 2)).to_numpy()
+    part = key.map(lambda g: 0 if g in tr_g else (1 if g in va_g else 2)).to_numpy()
     tr, va, te = part == 0, part == 1, part == 2
     print(f"split games  train={len(tr_g)} val={len(va_g)} test={len(te_g)}  "
           f"rows train={tr.sum()} val={va.sum()} test={te.sum()}")

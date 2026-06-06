@@ -31,6 +31,10 @@ use clap::Parser;
 use rand::RngCore;
 use rayon::prelude::*;
 use std::fmt::Write as _;
+use std::io::{self, BufWriter, Write as _W};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 use wyrand::WyRand;
 
 #[derive(Parser, Debug)]
@@ -69,6 +73,27 @@ struct Args {
     /// Override rayon's thread count.
     #[arg(long)]
     threads: Option<usize>,
+
+    /// Emit a stderr progress line (games done, ETA, running win-rate + 95% CI,
+    /// rows) every this many completed games. Lets a long run be watched and
+    /// killed early with a usable partial dump.
+    #[arg(long, default_value_t = 100)]
+    progress_every: u64,
+}
+
+/// Wilson score interval for a binomial proportion at 95% confidence.
+fn wilson_95(wins: u64, n: u64) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let z: f64 = 1.959963984540054;
+    let n_f = n as f64;
+    let p = wins as f64 / n_f;
+    let z2 = z * z;
+    let denom = 1.0 + z2 / n_f;
+    let center = p + z2 / (2.0 * n_f);
+    let spread = z * (p * (1.0 - p) / n_f + z2 / (4.0 * n_f * n_f)).sqrt();
+    ((center - spread) / denom, (center + spread) / denom)
 }
 
 /// A decision point captured during play, labeled after the game resolves.
@@ -153,53 +178,69 @@ fn main() {
         header.push(',');
         header.push_str(&name);
     }
-    println!("{header}");
 
-    // Games are independent and deterministic per seed -> parallelize, collect
-    // each game's CSV block, print in seed order for a stable dump.
-    let blocks: Vec<String> = (0..args.num_seeds)
-        .into_par_iter()
-        .map(|seed| {
-            let (won, samples) = play_and_sample(&args, seed, args.positions_per_game);
-            let label = if won { 1 } else { 0 };
-            let mut block = String::new();
-            for s in &samples {
-                let st = &s.state;
-                // One greedy rollout from this position = the gate-1 baseline.
-                // Deterministic per (seed, turn) so the dump is reproducible.
-                let mut roll_rng = WyRand::new(seed ^ ((s.turn as u64) << 32) ^ 0xD1B5_4A32_D192_ED03);
-                let rollout_pred = greedy_rollout_value(st, &mut roll_rng) as u8;
-                let exact = match st.exact_value() {
-                    Some(v) => format!("{}", v as u8),
-                    None => String::new(),
-                };
-                let _ = write!(
-                    block,
-                    "{},{},{},{},{},{},{},{},{},{},{}",
-                    seed,
-                    s.turn,
-                    label,
-                    st.target_score,
-                    st.score,
-                    st.discards_left,
-                    st.hands_left,
-                    st.hand.0,
-                    st.deck.0,
-                    rollout_pred,
-                    exact,
-                );
-                for v in value_features(st) {
-                    let _ = write!(block, ",{v}");
-                }
-                block.push('\n');
-            }
-            block
-        })
-        .collect();
-
-    let mut out = String::new();
-    for b in &blocks {
-        out.push_str(b);
+    // Streaming output: each game writes its CSV block to stdout as soon as it
+    // finishes (unordered — order is irrelevant for training, and streaming
+    // keeps a killed run's partial dump usable). Progress + running win-rate CI
+    // go to stderr every `progress_every` games, with an ETA. (055 feedback:
+    // long runs must be observable and interruptible-with-value.)
+    let out = Mutex::new(BufWriter::new(io::stdout()));
+    {
+        let mut g = out.lock().unwrap();
+        let _ = writeln!(g, "{header}");
     }
-    print!("{out}");
+    let done = AtomicU64::new(0);
+    let wins = AtomicU64::new(0);
+    let rows = AtomicU64::new(0);
+    let start = Instant::now();
+    let total = args.num_seeds;
+
+    (0..args.num_seeds).into_par_iter().for_each(|seed| {
+        let (won, samples) = play_and_sample(&args, seed, args.positions_per_game);
+        let label = if won { 1 } else { 0 };
+        let mut block = String::new();
+        for s in &samples {
+            let st = &s.state;
+            // One greedy rollout from this position = the gate-1 baseline.
+            // Deterministic per (seed, turn) so the dump is reproducible.
+            let mut roll_rng = WyRand::new(seed ^ ((s.turn as u64) << 32) ^ 0xD1B5_4A32_D192_ED03);
+            let rollout_pred = greedy_rollout_value(st, &mut roll_rng) as u8;
+            let exact = match st.exact_value() {
+                Some(v) => format!("{}", v as u8),
+                None => String::new(),
+            };
+            let _ = write!(
+                block,
+                "{},{},{},{},{},{},{},{},{},{},{}",
+                seed, s.turn, label, st.target_score, st.score, st.discards_left,
+                st.hands_left, st.hand.0, st.deck.0, rollout_pred, exact,
+            );
+            for v in value_features(st) {
+                let _ = write!(block, ",{v}");
+            }
+            block.push('\n');
+        }
+        rows.fetch_add(samples.len() as u64, Ordering::Relaxed);
+        {
+            let mut g = out.lock().unwrap();
+            let _ = g.write_all(block.as_bytes());
+        }
+
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        let w = wins.fetch_add(label as u64, Ordering::Relaxed) + label as u64;
+        if n % args.progress_every == 0 || n == total {
+            let elapsed = start.elapsed().as_secs_f64();
+            let rate = w as f64 / n as f64;
+            let (lo, hi) = wilson_95(w, n);
+            let eta = elapsed / n as f64 * (total - n) as f64;
+            let nrows = rows.load(Ordering::Relaxed);
+            let gps = n as f64 / elapsed.max(1e-9);
+            eprintln!(
+                "[{n}/{total}] {elapsed:.0}s elapsed, ETA {eta:.0}s | win_rate={rate:.4} ci95=[{lo:.4},{hi:.4}] | rows={nrows} ({gps:.1} games/s)"
+            );
+        }
+    });
+
+    let mut g = out.lock().unwrap();
+    let _ = g.flush();
 }

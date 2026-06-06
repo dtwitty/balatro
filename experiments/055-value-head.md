@@ -331,7 +331,28 @@ which is exactly where option D applies it. Gate 3 is the real test.
 - **Data integrity:** `label == exact` on 158/158 exact rows → no last-decision
   blunders, dumper labels are sound.
 
-**Next:** t1200 dataset generating; then full Phase 2 (calibration sliced by
-target, invariant probes) and Phase 3 (wire option D, λ-sweep E1). Decision: the
-trainer is Python LightGBM (offline only; Phase 3 exports the tree to a small
-pure-Rust evaluator — production stays pure Rust).
+### Phase 1 — Gate 1 also PASS at t1200, and the COMBINED (deployable) model
+t1200 (12K rows, 28% win): net Brier 0.1748 / AUC 0.733 vs rollout 0.2183 / 0.660
+vs gap-only 0.2009 → **PASS**, but a *smaller* edge (ΔBrier +0.0435 vs +0.189 at
+t800). Honest note: at t1200 a single rollout's Brier (0.218) is barely better
+than base-rate (0.205) — the single-sample leaf signal is weak there, the §0
+headwind's home turf. The net still extracts AUC 0.733. ECE 0.027 (good).
+
+**Combined model (t800+t1200, 28K rows — the artifact Phase 3 deploys):** one
+LightGBM over both targets. Gate 1 **PASS**: Brier **0.1645** / AUC **0.834** vs
+rollout 0.297 / 0.720 vs gap-only 0.223 / 0.632. **ECE 0.0103** — excellent
+calibration across the full target range (all 10 deciles track). Exact rows
+clean, label==exact 373/373. Trains in 4.5 s. Saved `data/055/combined.model.txt`.
+So a single deployable model generalizes across targets and is well-calibrated.
+
+### Infra (055 feedback): streaming, observable, killable-with-value
+`dump-positions` now streams CSV rows to stdout as games finish and prints a
+stderr progress line every `--progress-every` games: `[n/total] elapsed, ETA |
+win_rate + Wilson CI | rows (games/s)`. A killed run keeps a usable partial dump.
+This pattern is required for all long-running 055 binaries (esp. the Phase-3 E1).
+
+**Next:** Phase 2 finish (invariant/monotonicity probes) then **Phase 3** — the
+real test: wire option D (λ-mixed leaf at single-visit interior nodes, keeping the
+027 exact short-circuit), export `combined.model.txt` to a small pure-Rust
+evaluator, and a **streaming** λ-sweep E1 (running CI per arm). Decision: trainer
+is Python LightGBM (offline only; production stays pure Rust).

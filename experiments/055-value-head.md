@@ -1,0 +1,282 @@
+# 055 — Learned value head as leaf evaluator
+
+**Status**: **PLANNED** (2026-06-05). Design + experiment plan only; no code yet.
+**Branch / worktree**: TBD `exp/055-value-head` (from master `3e6a6cc`).
+**Baseline**: master `3e6a6cc` (053 discard-aware greedy + 054 rollout/tree split,
+greedy-on). **Algorithmic — judged by E1 (greedy-on) at fixed sims AND fixed
+wall-clock**; `--greedy-rollout`-style in-binary control to be added for the A/B.
+
+This doc is the consolidated plan for the value-head line (the old 047 idea),
+grounded in the literature pass (`RESEARCH-value-learning.md`) and the three
+cheap experiments that already probed leaf-estimate quality (046, 050, 051).
+
+---
+
+## 0. The bar this has to clear (read first)
+
+Three cheap interventions now point the same way: **move ranking at t800/t1200 is
+not bottlenecked by leaf-estimate quality.**
+
+- **046** — a *worse* rollout policy (uniform random) hurt a lot (−12pp t1200).
+- **050** — *lower-variance* leaf estimates (average c exact draws at the
+  terminal frontier) gave no gain at all 9 cells, monotonically worse with c.
+- **051** — *bias-corrected toward max* (power-mean backup) was significantly
+  harmful (−14.75pp t1200); the mean (expectation) is the right chance-node value.
+
+So full greedy rollout + mean backup is already close to the right operator. A
+value head wins **only** via a mechanism none of those touched. There are three:
+
+1. **Speed** — a net cheaper than a rollout buys more sims in the *time-based*
+   production budget. Weak here: rollouts are ≤8 cheap plies, so a net may not be
+   cheaper. (And the net must NOT use features that require `hand.hands()` — see §2.)
+2. **Policy improvement** — estimate value under a *better-than-greedy* policy.
+   The greedy rollout's terminal outcome is a *biased* estimate of value under
+   optimal play; a value learned from search-improved play changes the *signal*,
+   not its noise. This is the ExIt mechanism (option C).
+3. **Exact-terminal exploitation** — backward induction from the closed-form last
+   ply, a structural asset 050/051 never used (option B).
+
+Every option below is built around one of these, and the gates in §4 are set high
+enough that a model winning only on variance reduction *fails*.
+
+---
+
+## 1. The four shapes
+
+| | How it learns | Where applied | Win mechanism |
+|---|---|---|---|
+| **A. Outcome regression** | Supervised, MSE vs raw 0/1 terminal `z`, current-bot self-play (few positions/game) | Replaces greedy playout at every expanded leaf | calibrated mean vs *biased greedy* — weakest |
+| **B. Backward-induction FVI** | Fitted value iteration *outward from the exact last ply* | Truncated rollout: greedy a few plies, then bootstrap V; deepest plies need no net | exact-terminal (#3) |
+| **C. Value-only ExIt** | Iterated: train on the *search's* root value, fold net back in, repeat | Leaf evaluator co-improving with search | policy improvement (#2) — highest ceiling |
+| **D. λ-mixed leaf (GATE)** | Same supervised target as A | `(1−λ)·net + λ·rollout`, **only at single-visit frontier** | cheapest falsification of the whole premise |
+
+**Plan: D gates everything, then B is the real bet, C is the heavy fallback.**
+A is just D at λ=0 — kept only as the implementation baseline.
+
+- **A — Outcome regression.** Textbook AlphaGo-value baseline. Target is the raw
+  0/1 outcome `z` (the research correction: value target is `z`, NOT bootstrapped
+  root-Q — the "train on Q" advice from 033 was about the *policy* head). Inherits
+  the greedy rollout's policy bias, so it's mostly a variance/cost play — exactly
+  the lever 050 said isn't binding. Likeliest to come back neutral; build it only
+  as λ=0 inside D.
+- **B — Backward-induction fitted value iteration.** Best theoretical fit to *our*
+  game. Targets built outward from the exact last ply (§3 confirms it's genuinely
+  closed-form at `hands_left==1 && discards_left==0`). Horizon ≤8 makes FVI
+  tractable. Applied as a *truncated* rollout. Targets are under *optimal-given-V*
+  play, so unlike A it sheds the greedy bias. Most engineering; best answer to
+  "why would this beat a full rollout."
+- **C — Value-only ExIt.** Train on the search's improved root value, fold the net
+  back in, iterate. The ONLY option whose mechanism is policy improvement. But
+  ExIt's canonical gains come from the *policy* head (branching reduction at our
+  ~436); going value-only keeps the expensive part and drops the effective one —
+  justified only by 033's local failure. Highest ceiling, slowest to falsify.
+- **D — λ-mixed single-visit leaf (the gate).** `V_leaf = (1−λ)·net + λ·rollout`,
+  applied **only at the single-visit frontier** — the millions of nodes the low
+  transposition rate leaves with zero leaf averaging, the one place a
+  deterministic estimate adds information. λ is the knob: sweep it in E1; if the
+  optimum is λ=1 (pure rollout), the value head is dead and we've spent the least
+  to learn it. If any λ<1 wins, *that* justifies building B or C.
+
+---
+
+## 2. Features (confirmed against `src/game.rs`)
+
+State is exactly six fields: `{target_score, score, discards_left, hands_left,
+hand, deck}`. `hand`/`deck` are 52-bit `CardSet` masks with cheap
+`rank_histogram() -> [u8;13]` / `suit_histogram() -> [u8;4]` helpers.
+
+**Two lossless reductions** (symmetry, not heuristics):
+- `score`/`target_score` matter only as `gap = target.saturating_sub(score)` —
+  scoring is independent of the absolute total.
+- `hand`/`deck` masks are the sufficient statistic for both current playable hands
+  and the future-draw distribution; histograms alone lose the suit↔rank joint that
+  flushes/straight-flushes need.
+
+**Starting feature vector (~151 dims):**
+
+| feature | dim | encoding |
+|---|---|---|
+| `gap` | 1 | normalized (`gap/target`) |
+| `hands_left` | 6 | one-hot (0..=5) |
+| `discards_left` | 5 | one-hot (0..=4) |
+| `hand` mask | 52 | binary |
+| `deck` mask | 52 | binary |
+| `hand` rank/suit histograms | 17 | counts (lossless aggregations) |
+| `deck` rank/suit histograms | 17 | counts (lossless aggregations) |
+
+Output squashed to [0,1] (logistic) so it plugs into the Hoeffding pruning bound.
+
+**Deliberately EXCLUDED from the first cut: `best_hand_score`** (= `max over
+hand.hands() of score_hand`) and the greedy trigger `best_hand_score >=
+gap.div_ceil(hands_left)`. Three converging reasons:
+1. **Clean experiment** — the question is whether *learning* beats the greedy
+   rollout. Feed it the greedy heuristic as a feature and a "win" tells us nothing.
+2. **No injected priors** — baking the greedy trigger in is the rejected
+   hand-coded-heuristic injection in a different hat.
+3. **Hot-loop cost (the big one)** — `best_hand_score` requires `hand.hands()`,
+   *the expensive part of the rollout the net was meant to replace*. The unbiased
+   feature set (masks + histograms, pure bit/popcount work) is also the *cheap*
+   one. Happy alignment.
+
+Keep `best_hand_score` as a **single named ablation arm**: if the
+sufficient-statistic model can't beat greedy rollout but adding that one feature
+suddenly does, the model is memorizing the heuristic, not finding structure — a
+precise, informative result.
+
+**Model class:** start with a **GBT** over the ~151-dim vector — discovers
+suit↔rank combos via splits without encoding them, inference is a few hundred
+comparisons (cheap), tolerates raw masks. Logistic/linear over histograms-only is
+cheaper but blind to flushes/straights (likely too weak vs the §0 bar). Tiny MLP
+only if the GBT plateaus.
+
+---
+
+## 3. Exact ground truth — the asset that makes validation unusually strong
+
+Verified in `src/game.rs`:
+- At the **terminal decision** (`hands_left == 1 && discards_left == 0`) there is
+  no draw left; every legal move is a `Play` from the fixed hand, so
+  `V ∈ {0,1}` *exactly*: `1` iff `try_enumerate_best_move().is_some()`, else `0`
+  (and `try_enumerate_definitive_loss` already encodes this). **This whole ply is
+  exact ground truth — no integration, no sampling.**
+- One level up (`hands_left == 1 && discards_left > 0`, or `hands_left == 2 &&
+  discards_left == 0`) is *one* draw-integral over the exact base case: enumerate
+  or heavily sample the draw, then the play is exact. Call this the
+  **one-draw-integrated reference** (near-exact, cheap).
+- Deeper states: high-sample Monte Carlo of greedy play (≫10k draws) as a
+  high-accuracy reference only.
+
+This is precisely the B (backward-induction) base case, and it lets gate 2 check
+the model against *truth*, not noisy labels, for an entire ply — most value-head
+projects can't do this at all.
+
+---
+
+## 4. Validation — three gated questions (cheap → expensive)
+
+A model must pass each gate before earning the next. Never spend search time on a
+model that failed gate 1; never trust an E1 number from a model that failed gate 2.
+
+### Gate 1 — Is the learning helping? (offline, no MCTS)
+
+Held-out self-play positions with realized 0/1 outcomes.
+- **Primary baseline = the thing it replaces: a single greedy rollout.** For each
+  held-out position the current leaf estimate *is* one greedy playout's outcome.
+  Compare, against the true outcome, **Brier + log-loss** of net vs
+  single-greedy-rollout. The net helps **only if** Brier(net) beats
+  Brier(1 rollout) by a margin — the offline analogue of the 050 null.
+- **Floor baselines:** base-rate constant (Brier floor) and a `gap`-only logistic.
+  Can't beat `gap`-only ⇒ features unused.
+- **Split by GAME, not position** (positions in a game share the outcome; a
+  position split leaks — AlphaGo's few-positions-per-game discipline at the split).
+- **PASS:** `Brier(net) < Brier(1 greedy rollout) − margin` AND `< Brier(gap-only)`.
+  Fail ⇒ stop, don't wire it in.
+
+### Gate 2 — Does it accurately learn P(win)? (calibration vs ground truth)
+
+It claims a probability; for UCB + Hoeffding it must be *calibrated*, and the
+diagnostics suite already flagged leaf Q as "deflated/compressed."
+- **Exact depth-1 check (the killer asset, §3):** for every terminal-decision
+  state, compare the net to the exact `{0,1}` value. Real bias/variance
+  decomposition; also validates the B base case.
+- **Reliability diagram + ECE** across prediction deciles (predicted vs empirical
+  win freq). Discriminative-but-miscalibrated mis-ranks under UCB.
+- **Invariant probes** on a grid: V rises as `gap` shrinks; never decreases with
+  more `hands_left`/`discards_left`; →1 when `gap` trivially reachable, →0 when
+  unreachable. Violations = learned-wrong even if Brier looks fine.
+- **Slice by target (t300/t800/t1200) and gap bucket.** The headwind lives at
+  t800/t1200 (rare wins, class imbalance); calibrated at t300 but garbage at
+  t1200 localizes the failure before E1.
+- **PASS:** low overall ECE, matches exact depth-1 truth within tolerance, no
+  invariant violations, calibrated *specifically at t800/t1200*.
+
+### Gate 3 — Does it actually improve win rate? (E1 — the only verdict)
+
+- **Fast E1 recipe, in-batch control:** N=400, 20K sims, `--single-threaded-mcts`,
+  3-target suite. Value-OFF arm runs in the **same batch** and must reproduce the
+  verified baseline to the win count — never compare to a memorized constant
+  (the `verified-master-baseline` rule). Two-proportion z-test per cell.
+- **λ-mix is the gate:** sweep λ in `(1−λ)·net + λ·rollout`. Optimum at λ=1 ⇒ dead.
+- **Fixed-sims AND fixed-wall-clock — both.** Production is time-based and the net
+  is likely *slower per leaf*. A fixed-sims win that becomes a fixed-wall-clock
+  loss (fewer sims in 5 s) is not a real win — the 054 lesson applied to strength.
+  Report both; the time-based number is the production verdict.
+- **Distribution-shift check (the ExIt tell):** the first model trains on
+  greedy-rollout self-play but, once inserted, the search visits different states.
+  Collect a second position set **with the net active** and re-run gate-2
+  calibration. Holds off-distribution ⇒ one-shot supervised (A/B) suffices;
+  collapses ⇒ empirical signal that we need to iterate (C / ExIt), not a guess.
+- **ADOPT criterion:** non-regressing at all three targets AND significant gain at
+  ≥1 of t800/t1200 (t300 is ceiling), at fixed-sims, confirmed at fixed-wall-clock.
+
+---
+
+## 5. Shared plumbing (one-time, gates all options)
+
+Folds in the deferred `mcts.rs` de-crust (`SearchParams`, comment cleanup) per
+`defer-refactor-to-value-head`.
+- **Fractional leaf values in [0,1].** Current stats are integer win/visit; the
+  net returns fractions. Swap **Wilson → Hoeffding** for the hopeless-pruning
+  bound (in UCT's proven regime, `Cp=1/√2`).
+- **Keep mean backup** (051: the expectation is the right chance-node value).
+- **Evaluate the net at POST-draw states** (the expanded leaf) so the parent
+  chance edge averages over draws via the existing backup — expectation semantics
+  preserved.
+- **In-binary A/B toggle** (`--value-head off|<path>`) so the OFF arm stays
+  byte-identical to master for the in-batch control.
+
+---
+
+## 6. Experiment plan (phased, each phase gates the next)
+
+**Phase 0 — plumbing + data (no model).**
+Add fractional-value support (Wilson→Hoeffding, `SearchParams`), the
+`--value-head` toggle, and a self-play position dumper (few positions/game,
+game-level split, with realized outcomes). Also build the **exact depth-1 value
+oracle** (§3) and the MC reference for deeper states. Deliverable: a dataset +
+oracle, master still byte-identical with the head off.
+
+**Phase 1 — Gate 1 (offline, option A model).**
+Train the GBT on outcome `z`, sufficient-statistic features (§2). Report
+Brier/log-loss vs single-greedy-rollout, vs gap-only, vs base rate.
+*Gate: beat one rollout offline, or stop.*
+
+**Phase 2 — Gate 2 (calibration).**
+Reliability/ECE, exact depth-1 check, invariant probes, t800/t1200 slices on the
+*same* model. *Gate: calibrated, matches exact truth, no invariant violations.*
+(If gate 1 passes but gate 2 fails on calibration, recalibrate — isotonic/Platt —
+before E1.)
+
+**Phase 3 — Gate 3 (D, the λ sweep).**
+Wire the model in as the λ-mixed single-visit leaf. E1 λ-sweep
+`λ ∈ {1.0, 0.75, 0.5, 0.25, 0.0}`, 3 targets, in-batch off-arm, fixed-sims.
+Confirm the best λ at fixed-wall-clock. Run the distribution-shift re-calibration.
+*Gate: some λ<1 non-regressing everywhere AND significant at t800/t1200.*
+
+**Phase 4 — escalate per the gate-3 evidence.**
+- Distribution shift held + λ<1 won ⇒ promote to **B** (backward-induction FVI
+  with truncated rollout) for a cleaner-bias model and re-run gate 3.
+- Distribution shift collapsed ⇒ build **C** (ExIt iteration).
+- λ=1 won everywhere ⇒ **DROP**; record that the value head failed its cheapest
+  honest test, consistent with 046/050/051, and update
+  `mt-ceiling-structural-chance-nodes`.
+
+---
+
+## 7. Risks / open questions
+
+- **The §0 headwind is real and adversarial.** Three experiments say leaf-estimate
+  quality isn't binding. Gate 1 (beat one rollout offline) and gate 3 (λ<1 must
+  win) are deliberately set to kill a marginal model cheaply.
+- **Feature cost vs rollout cost.** If the net (incl. feature extraction) isn't
+  cheaper than a ≤8-ply rollout, the speed mechanism (#1) is gone and only #2/#3
+  remain — hence excluding `hands()`-dependent features and measuring
+  fixed-wall-clock.
+- **Class imbalance at t1200** (few wins) may starve the value target exactly
+  where we need it; the t-slice in gate 2 surfaces this early.
+- **Distribution shift** between training (greedy self-play) and deployment
+  (net-guided search) — handled as an explicit gate-3 measurement that routes to
+  one-shot (A/B) vs iterated (C), rather than assumed.
+- **`gap` sufficiency** assumes nothing in `score_hand`/the LUT depends on the
+  absolute score — confirmed by inspection (`terminal_reward`/`outcome` compare to
+  `target_score` only), but worth a unit assertion in Phase 0.

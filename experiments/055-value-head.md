@@ -356,3 +356,70 @@ real test: wire option D (λ-mixed leaf at single-visit interior nodes, keeping 
 027 exact short-circuit), export `combined.model.txt` to a small pure-Rust
 evaluator, and a **streaming** λ-sweep E1 (running CI per arm). Decision: trainer
 is Python LightGBM (offline only; production stays pure Rust).
+
+### Phase 3a — pure-Rust evaluator, EXACT lightgbm parity (`0c4209a`)
+`src/value_model.rs` loads the exported flat-tree dump and computes
+`sigmoid(Σ leaf)`; unit test `parity_with_lightgbm` matches `bst.predict` to
+max_raw_err = max_prob_err = **0.0** over 64 rows. Production carries no Python.
+
+### Phase 3b — option D wired into `mcts.rs` (off-arm byte-identical to master)
+- `LeafEval{model, λ}` at the expanded leaf: `V = (1-λ)·net + λ·rollout`. Applied
+  **only** at interior single-visit nodes — the 027 last-hand exact `{0,1}`
+  short-circuit runs *before* expansion, so the (Gate-2-fuzzy) net never touches
+  a resolvable terminal. λ=1 or no model ⇒ no net query, no extra rng ⇒ the exact
+  master path.
+- Fractional leaf values need a fractional reward sum: `wins` is now a fixed-point
+  `AtomicU64` (`Σ round(reward·2²⁰)`); power-of-two scale makes the 0/1 off-arm
+  bit-exact (`k·2²⁰ / 2²⁰ == k`). Wilson pruning kept: for a `[0,1]` reward the
+  Bernoulli variance `p(1-p)` is the max, so Wilson stays a *conservative* (valid)
+  upper bound — no Hoeffding reparameterization needed.
+- **Off-arm verification (055 rule):** `value-sweep` λ=1 at t800/sims=5000/N=24
+  → wins=9 = `play-many --single-threaded-mcts` wins=9, **exact**. The fixed-point
+  change perturbs nothing. 127 lib tests pass.
+
+### Phase 3c — λ-sweep E1: Gate 3 **FAIL** (the net's cost is not repaid)
+`src/bin/value-sweep.rs` (streaming, killable): every seed plays all arms on the
+SAME deck (paired), running per-arm Wilson CI + **McNemar** paired delta vs the
+λ=1 off-arm. Combined model, λ ∈ {1,.75,.5,.25,0}, t800+t1200, N=300, 8 threads.
+
+**Fixed-sims (5000/move) — looks like a win:** a moderate blend lifts win rate,
+significant at *both* targets, with the AlphaGo shape (mix beats either extreme):
+
+| target | off (λ=1) | λ=.75 | λ=.5 | λ=.25 | λ=0 |
+|---|---|---|---|---|---|
+| t800 | 0.607 | +.073 (z1.96) | **+.087 (z2.48\*)** | +.047 | −.117 (z−3.18\*) |
+| t1200 | 0.167 | **+.070 (z2.25\*)** | **+.067 (z2.16\*)** | −.007 | −.050 |
+
+**But fixed-sims hands the net free compute.** Measured: the net leaf is **~1.71×
+slower per sim** (off 60 games 1.22 s → +2.09 s for the λ=.5 arm). At equal sims
+the net arm is doing ~1.7× more wall-clock work than the off-arm.
+
+**Fixed-wall-clock (30 ms/move, off-arm ≈ its 5000-sim strength) — the fair test,
+and the blend advantage collapses:**
+
+| target | off (λ=1) | λ=.75 | λ=.5 | λ=.25 | λ=0 |
+|---|---|---|---|---|---|
+| t800 | 0.650 | −.090 (z−2.42\*) | −.013 | −.017 | −.140 (z−3.50\*) |
+| t1200 | 0.177 | −.060 (z−2.22\*) | ±.000 | −.017 | −.040 |
+
+**No λ<1 arm beats the pure-rollout off-arm at either target.** The light blends
+(λ=.25–.5) are statistically *compute-neutral*; heavier net weighting (λ≥.75,
+pure net) significantly *regresses*. The entire fixed-sims "+7–9pp" was the net
+spending ~1.7× more compute per sim — give that compute back to plain rollouts
+and the edge is gone.
+
+**Verdict — 055 DROPPED.** This is the cleanest confirmation yet of the §0
+headwind. Every *offline* gate passed: the net genuinely learns `P(win|state)`
+(combined AUC 0.834, ECE 0.010, exact-parity Rust inference). Yet move ranking is
+**not bottlenecked by leaf-estimate quality** — a strictly better leaf, paid for
+honestly, does not improve play. The binding constraint remains **compute/speed**,
+echoing 046 (random policy worse), 050 (variance reduction null), 051 (power-mean
+harmful). The value-head premise (the old 047 line) is now empirically closed for
+this engine at this operating point.
+
+**What would change the verdict (not pursued now):** make the net effectively
+free — a far smaller/quantized tree or SIMD batch-eval so the per-sim tax drops
+well below ~1.1× — at which point the compute-neutral λ=.25 blend could edge
+positive. That is a *speed* project, not a *learning* one, which is the whole
+point. The deployable artifacts (`combined.model.*`, `value_model.rs`,
+`value-sweep`) and the off-arm-exact option-D plumbing remain for that follow-up.

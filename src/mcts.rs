@@ -16,6 +16,7 @@
 
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::low_level::CardSet;
+use crate::value_model::ValueModel;
 use dashmap::DashMap;
 use ordered_float::OrderedFloat;
 use rand::RngCore;
@@ -29,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 // drops — replacing 041's per-node `triomphe::Arc` (single-alloc node + the
 // per-descent refcount atomics + ~700K individual frees at search end).
 use bumpalo_herd::{Herd, Member};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wyrand::WyRand;
 
@@ -125,28 +127,43 @@ impl SearchStats {
 // Shared atomic tree
 // ---------------------------------------------------------------------------
 
+/// Fixed-point scale for the reward sum (055 option D). Rewards live in `[0, 1]`;
+/// a leaf value can be fractional (a value-net / rollout blend), but `wins` must
+/// stay an integer atomic to avoid a CAS-on-f64 loop in the hot backprop. We
+/// accumulate `round(reward * REWARD_SCALE)` and divide on read. A power of two
+/// makes the off-arm exact: a `0.0`/`1.0` reward maps to `0`/`REWARD_SCALE`, and
+/// `(k * REWARD_SCALE) as f64 / REWARD_SCALE == k` bit-for-bit, so with no value
+/// model the win-rate every UCB/pruning decision sees is byte-identical to the
+/// pre-055 integer-count tree. `1<<20 ≈ 1e6` keeps `visits * REWARD_SCALE` far
+/// under `2^53` (and `u64`) even at millions of visits.
+const REWARD_SCALE: u64 = 1 << 20;
+const REWARD_SCALE_F: f64 = REWARD_SCALE as f64;
+
 struct AtomicStats {
     /// Includes virtual-loss "pending" visits. UCB reads this directly so
     /// concurrent descenders naturally see each other's in-flight work.
     visits: AtomicU32,
-    /// Sum of rewards. Rewards are exactly `0.0` or `1.0`, so wins is an
-    /// integer count — no CAS-on-f64 loop required.
-    wins: AtomicU32,
+    /// Fixed-point sum of rewards: `Σ round(reward * REWARD_SCALE)`. For the
+    /// integer 0/1 rewards of the off-arm this is exactly `wins * REWARD_SCALE`.
+    wins: AtomicU64,
 }
 
 impl AtomicStats {
     fn new() -> Self {
         Self {
             visits: AtomicU32::new(0),
-            wins: AtomicU32::new(0),
+            wins: AtomicU64::new(0),
         }
     }
 
+    /// Returns `(visits, win_sum)` where `win_sum` is the real reward sum in
+    /// `[0, visits]` (fixed point decoded). For 0/1 rewards `win_sum` is the
+    /// exact integer win count as an `f64`.
     #[inline]
-    fn load(&self) -> (u32, u32) {
+    fn load(&self) -> (u32, f64) {
         (
             self.visits.load(Ordering::Relaxed),
-            self.wins.load(Ordering::Relaxed),
+            self.wins.load(Ordering::Relaxed) as f64 / REWARD_SCALE_F,
         )
     }
 }
@@ -286,6 +303,58 @@ pub fn greedy_rollout_value(state: &BalatroState, rng: &mut WyRand) -> f64 {
     playout(*state, true, &mut counters, rng)
 }
 
+/// Leaf evaluator for newly expanded nodes (055 option D). `lambda` is the
+/// rollout weight: `V_leaf = (1-λ)·net(state) + λ·rollout(state)`.
+/// - `λ = 1` or `model = None` ⇒ pure rollout — the exact pre-055 master path
+///   (no net call, identical rng consumption).
+/// - `λ = 0` ⇒ pure net — no rollout, so no rng is drawn.
+/// - `0 < λ < 1` ⇒ both are computed and blended.
+///
+/// The net is applied **only here**, at the single-visit expanded frontier
+/// (where rollout variance is highest and averaging has not yet kicked in), and
+/// never at the 027 last-hand terminal frontier — that exact-`{0,1}`
+/// short-circuit in `simulate` runs *before* expansion, so a leaf reaching this
+/// function always has `hands_left ≥ 2` or a discard left, exactly where gate 2
+/// showed the net is trustworthy (and where it cannot be circular with the
+/// exact value it never sees).
+#[derive(Clone, Copy)]
+struct LeafEval<'m> {
+    model: Option<&'m ValueModel>,
+    lambda: f64,
+}
+
+impl LeafEval<'_> {
+    /// Pure-rollout evaluator (the off-arm / master leaf): byte-identical to a
+    /// bare `playout`.
+    #[inline]
+    fn rollout_only() -> Self {
+        Self { model: None, lambda: 1.0 }
+    }
+
+    #[inline]
+    fn eval(
+        &self,
+        state: BalatroState,
+        greedy: bool,
+        counters: &mut LocalCounters,
+        rng: &mut WyRand,
+    ) -> f64 {
+        match self.model {
+            Some(m) if self.lambda < 1.0 => {
+                let net = m.value(&state);
+                if self.lambda <= 0.0 {
+                    net
+                } else {
+                    let roll = playout(state, greedy, counters, rng);
+                    (1.0 - self.lambda) * net + self.lambda * roll
+                }
+            }
+            // No model, or λ = 1: the exact master rollout path.
+            _ => playout(state, greedy, counters, rng),
+        }
+    }
+}
+
 #[inline]
 fn find<'a>(node: &'a Node, mv: &BalatroMove) -> Option<&'a AtomicStats> {
     node.children.iter().find(|(m, _)| m == mv).map(|(_, s)| s)
@@ -379,20 +448,27 @@ impl LocalCounters {
 }
 
 #[inline]
-fn ucb_score(visits: u32, wins: u32, ln_total: f64, c: f64) -> OrderedFloat<f64> {
+fn ucb_score(visits: u32, wins: f64, ln_total: f64, c: f64) -> OrderedFloat<f64> {
     if visits == 0 {
         return OrderedFloat(f64::INFINITY);
     }
     let v = visits as f64;
-    let avg = wins as f64 / v;
+    let avg = wins / v;
     let bonus = c * (ln_total / v).sqrt();
     OrderedFloat(avg + bonus)
 }
 
+/// Wilson upper-bound "hopeless" test. `wins` is the reward sum (fractional once
+/// a value net is in play). Note Wilson assumes Bernoulli counts; for a bounded
+/// `[0,1]` reward with mean `p` the variance is at most `p(1-p)` (Bernoulli is
+/// the maximizer), so the Wilson spread is an *over*-estimate and the upper
+/// bound is conservative — it prunes no branch a tighter bound would have kept.
+/// That keeps the off-arm exact (0/1 ⇒ true Bernoulli) and the value-arm safe
+/// without a separate Hoeffding parameterization.
 #[inline]
 fn is_hopeless_atomic(
     visits: u32,
-    wins: u32,
+    wins: f64,
     threshold: f64,
     z: f64,
     min_visits: u32,
@@ -401,7 +477,7 @@ fn is_hopeless_atomic(
         return false;
     }
     let n = visits as f64;
-    let p = wins as f64 / n;
+    let p = wins / n;
     let z2 = z * z;
     let denom = 1.0 + z2 / n;
     let center = p + z2 / (2.0 * n);
@@ -413,6 +489,7 @@ fn is_hopeless_atomic(
 // Simulate
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn simulate<'h>(
     tree: &SharedTree<'h>,
     member: &Member<'h>,
@@ -422,6 +499,7 @@ fn simulate<'h>(
     hcfg: HopelessConfig,
     vloss: u32,
     greedy: bool,
+    leaf: LeafEval<'_>,
     rng: &mut WyRand,
 ) -> f64 {
     match state.outcome() {
@@ -491,7 +569,7 @@ fn simulate<'h>(
                 counters.instant_wins += 1;
                 return 1.0;
             }
-            return playout(state, greedy, counters, rng);
+            return leaf.eval(state, greedy, counters, rng);
         }
         Visit::Select(node) => node,
     };
@@ -535,13 +613,16 @@ fn simulate<'h>(
     sel_stats.visits.fetch_add(vloss, Ordering::Relaxed);
 
     let next_state = state.apply_move(selected, rng);
-    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, greedy, rng);
+    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, greedy, leaf, rng);
 
-    // Undo virtual loss and apply the real result.
+    // Undo virtual loss and apply the real result. The reward is accumulated as
+    // fixed point (`round(reward * REWARD_SCALE)`); for the 0/1 off-arm this is
+    // `0` or `REWARD_SCALE`, i.e. exactly the old integer win increment.
     sel_stats.visits.fetch_sub(vloss, Ordering::Relaxed);
     sel_stats.visits.fetch_add(1, Ordering::Relaxed);
-    if reward >= 0.5 {
-        sel_stats.wins.fetch_add(1, Ordering::Relaxed);
+    let inc = (reward * REWARD_SCALE_F).round() as u64;
+    if inc > 0 {
+        sel_stats.wins.fetch_add(inc, Ordering::Relaxed);
     }
 
     reward
@@ -566,14 +647,25 @@ pub struct MonteCarloTreeSearch {
     /// chaff to build. Adopted (053) as the default; toggled off only to A/B
     /// against the old "play first enumerated move" rollout.
     greedy_rollout: bool,
+    /// Optional learned value head (055 option D). When set with `lambda < 1`,
+    /// expanded leaves are scored `(1-λ)·net + λ·rollout` instead of a pure
+    /// rollout. `None` ⇒ the master pure-rollout leaf. `Arc` so one model is
+    /// shared across the many short-lived per-game searches without re-parsing
+    /// or deep-cloning the trees.
+    value_model: Option<Arc<ValueModel>>,
+    /// Rollout weight λ for the leaf blend (055 option D). `1.0` (default) is the
+    /// master path; `0.0` is pure-net; in between blends. Ignored when
+    /// `value_model` is `None`.
+    lambda: f64,
     verbose: bool,
     /// When true, runs all sims on a single thread (preserves
     /// per-seed determinism for `play-many`).
     single_threaded: bool,
     last_search_stats: SearchStats,
     /// Root visit distribution from the last search, exposed via
-    /// `top_moves`, `estimated_value`, and `total_visits`.
-    last_root_stats: FxHashMap<BalatroMove, (u32, u32)>,
+    /// `top_moves`, `estimated_value`, and `total_visits`. The second field is
+    /// the reward sum (fractional once a value net is in play), not an int count.
+    last_root_stats: FxHashMap<BalatroMove, (u32, f64)>,
 }
 
 impl MonteCarloTreeSearch {
@@ -587,6 +679,8 @@ impl MonteCarloTreeSearch {
             hopeless_config,
             virtual_loss: 1,
             greedy_rollout: true,
+            value_model: None,
+            lambda: 1.0,
             verbose: false,
             single_threaded: false,
             last_search_stats: SearchStats::default(),
@@ -619,6 +713,19 @@ impl MonteCarloTreeSearch {
         self.greedy_rollout = greedy;
     }
 
+    /// Install (or clear) the learned value head used at expanded leaves
+    /// (055 option D). With a model set and `lambda < 1`, leaves are scored
+    /// `(1-λ)·net + λ·rollout`; `None` restores the pure-rollout master leaf.
+    pub fn set_value_model(&mut self, model: Option<Arc<ValueModel>>) {
+        self.value_model = model;
+    }
+
+    /// Set the rollout weight λ ∈ [0, 1] for the leaf blend (055 option D).
+    /// `1.0` = pure rollout (master), `0.0` = pure net. Clamped to [0, 1].
+    pub fn set_lambda(&mut self, lambda: f64) {
+        self.lambda = lambda.clamp(0.0, 1.0);
+    }
+
     pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize, seed: u64) -> BalatroMove {
         self.best_move_impl(state, SearchLimit::Simulations(num_simulations), seed)
     }
@@ -638,7 +745,7 @@ impl MonteCarloTreeSearch {
             if *v == 0 {
                 None
             } else {
-                Some(*w as f64 / *v as f64)
+                Some(*w / *v as f64)
             }
         })
     }
@@ -653,7 +760,7 @@ impl MonteCarloTreeSearch {
             .last_root_stats
             .iter()
             .filter(|(_, (v, _))| *v > 0)
-            .map(|(mv, (v, w))| (*mv, *w as f64 / *v as f64, *v))
+            .map(|(mv, (v, w))| (*mv, *w / *v as f64, *v))
             .collect();
         moves.sort_by(|a, b| {
             b.2.cmp(&a.2)
@@ -702,6 +809,13 @@ impl MonteCarloTreeSearch {
         let hcfg = self.hopeless_config;
         let vloss = self.virtual_loss;
         let greedy = self.greedy_rollout;
+        // 055 option D leaf evaluator. With no model (or λ=1) this is the master
+        // pure-rollout leaf and the search is byte-identical to pre-055. `Copy`,
+        // so every worker shares the borrow of the (immutable) value model.
+        let leaf = match &self.value_model {
+            Some(m) => LeafEval { model: Some(m.as_ref()), lambda: self.lambda },
+            None => LeafEval::rollout_only(),
+        };
 
         // Each worker grabs ONE `Member` (its own bump arena) and reuses it
         // across all of its simulations — `herd.get()` locks the pool, so it
@@ -723,7 +837,7 @@ impl MonteCarloTreeSearch {
                         let mut rng = WyRand::new(seed);
                         for _ in 0..sims {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, &mut sim_rng);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, &mut sim_rng);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);
@@ -738,7 +852,7 @@ impl MonteCarloTreeSearch {
                             let mut rng = WyRand::new(seed);
                             for _ in 0..sims {
                                 let mut sim_rng = WyRand::new(rng.rand());
-                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, &mut sim_rng);
+                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, &mut sim_rng);
                                 local.sims += 1;
                             }
                             local.flush_into(&counters);
@@ -753,7 +867,7 @@ impl MonteCarloTreeSearch {
                         let mut rng = WyRand::new(seed);
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, &mut sim_rng);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, &mut sim_rng);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);
@@ -765,7 +879,7 @@ impl MonteCarloTreeSearch {
                         let mut rng = WyRand::new(seed);
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, &mut sim_rng);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, &mut sim_rng);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);
@@ -829,7 +943,7 @@ impl MonteCarloTreeSearch {
 
         if self.verbose {
             if let Some((v, w)) = self.last_root_stats.get(&best) {
-                let avg = if *v > 0 { *w as f64 / *v as f64 } else { 0.0 };
+                let avg = if *v > 0 { *w / *v as f64 } else { 0.0 };
                 eprintln!(
                     "[MCTS] Best move has {} visits, {:.2}% win rate",
                     v,
@@ -997,17 +1111,17 @@ mod tests {
         assert_eq!(disabled.threshold, 0.0);
         assert_eq!(disabled.min_visits, u32::MAX);
         // 1000 visits / 0 wins should NOT be hopeless under disabled cfg.
-        assert!(!is_hopeless_atomic(1000, 0, disabled.threshold, disabled.z_score, disabled.min_visits));
+        assert!(!is_hopeless_atomic(1000, 0.0, disabled.threshold, disabled.z_score, disabled.min_visits));
     }
 
     #[test]
     fn test_hopeless_detection_atomic() {
         // 0 wins out of 100 visits should be hopeless under default cfg.
-        assert!(is_hopeless_atomic(100, 0, 0.05, 1.96, 10));
+        assert!(is_hopeless_atomic(100, 0.0, 0.05, 1.96, 10));
         // Not enough visits → not hopeless yet.
-        assert!(!is_hopeless_atomic(100, 0, 0.05, 1.96, 200));
+        assert!(!is_hopeless_atomic(100, 0.0, 0.05, 1.96, 200));
         // 50% win rate → never hopeless at 5% threshold.
-        assert!(!is_hopeless_atomic(100, 50, 0.05, 1.96, 10));
+        assert!(!is_hopeless_atomic(100, 50.0, 0.05, 1.96, 10));
     }
 
     #[test]

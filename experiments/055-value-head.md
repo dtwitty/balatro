@@ -451,3 +451,33 @@ Plan: generate 2–4× more self-play, retrain at the tuned config, export at th
 knee, re-run Gate-3 fixed-wall-clock. If the paired delta moves off zero, the
 learning approach is alive; if more data + lower tax still can't clear break-even,
 that is decisive evidence the headwind is structural and we stop.
+
+### Phase 4b — cheap retest: tax-reduction lever ALONE (`055_train_deploy.py`)
+Tested the *speed* lever in isolation before committing to data-gen. Trained the
+tuned config (lr.05/leaves63/**min_data50**/**ff1.0**) at the **130-tree knee** on
+all 28K rows (held-out AUC **0.8338** = the 176-tree deployable — the tuning gain
+needs the full 176 trees, so at the knee AUC is held ≈constant and only τ moves).
+Measured tax **1.71× → 1.38×**. Re-ran Gate-3 fixed-wall-clock (same 30 ms off-arm,
+N=300, t800+t1200):
+
+| target | 176-tree τ1.71 | **130-tree τ1.38** |
+|---|---|---|
+| t800 λ=.75 | −.090 (z−2.42\*) | **−.003** |
+| t800 λ=.5  | −.013 | **+.003** |
+| t800 λ=0   | −.140 (z−3.50\*) | **−.050** |
+| t1200 λ=.75| −.060 (z−2.22\*) | **+.037** (z1.15) |
+| t1200 λ=.5 | ±.000 | −.020 |
+
+**The break-even model is confirmed and responsive:** lowering τ lifted every
+delta — the previously *significant-negative* arms (λ≥.75, pure-net) became
+**statistically neutral**. But with AUC held constant `b` did not grow, so **no arm
+crossed into significant-positive** — we moved *to* break-even, not *past* it.
+(The N=150 t1200 λ=.75 z=3.02 was small-sample/seed-subset noise; it settled to
+z1.15 by N=300. Timed runs aren't bit-reproducible, so only the *within-run paired*
+McNemar delta is read, not cross-run off-arm rates.)
+
+**Conclusion:** the *speed* lever alone (constant AUC) lands at neutral; clearing
+break-even requires the *AUC/data* lever. This both validates the mechanism and
+isolates the deciding variable → the deferred **more-data** path is now the
+well-justified next move (learning curve still climbing at 100 % data). Artifacts:
+`data/055/tuned130.model.*`.

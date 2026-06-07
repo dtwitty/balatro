@@ -1,9 +1,14 @@
 # 056 — Policy prior (PUCT): does focusing the search help at fixed sims?
 
-**Status**: **OPEN / diagnostic** — branch `exp/056-policy-prior` (from master,
-which contains all of 055). Pure instrumentation + a PUCT selection path gated
-behind `set_prior` / `set_root_prior`; the default UCB1 path is byte-identical to
-master (11 `mcts` lib tests pass; α=0 reproduces the D1 baseline).
+**Status**: **DIAGNOSTIC COMPLETE — H2 confirmed** (2026-06-06). Branch
+`exp/056-policy-prior` (from master, which contains all of 055). Pure
+instrumentation + a PUCT selection path gated behind `set_prior` /
+`set_root_prior`; the default UCB1 path is byte-identical to master (11 `mcts` lib
+tests pass; α=0 reproduces the D1 baseline). D4 (teacher-visit oracle) answers the
+question: a good policy prior **does** move strength (+9.8pp t1200, p<2e-4) —
+split into a free PUCT+FPU selection win (+5.4pp) and a learned-prior ceiling
+(+4.4pp). No code adopted to master yet; productionization gated on cross-target
+validation.
 
 ## Motivation
 
@@ -96,13 +101,90 @@ own visit distribution as the prior for a weak search at fixed sims. If even *th
 and policy priors are dead for this game (H1). If it transfers the strong search's
 strength to the cheap search, ExIt is viable and a learned policy is justified (H2).
 
+## D4 — the teacher-visit oracle (the H1-vs-H2 answer: **H2**)
+
+Three full-game arms over identical seeds (paired on the deck deal), t1200,
+weak=20K, teacher=80K, half power. `B` = weak search whose **root** PUCT prior is
+the 80K teacher's visit distribution (FPU = parent-Q; deeper nodes stay UCB1).
+
+**Headline (N=500, c_puct=8, prior_temp=2):**
+
+| arm | selection | prior | rate | vs A | McNemar |
+|---|---|---|---|---|---|
+| A `weak` | UCB1 c=0.5 | none | **0.268** | — | — |
+| B `weak+teacher` | PUCT c=8, FPU=pQ | 80K teacher visits | **0.366** | **+9.8pp** | χ²=13.96 (p<2e-4) |
+| C `teacher` | UCB1 c=0.5, 80K sims | none | 0.338 | +7.0pp | — |
+
+A *good* root prior lifts the cheap 20K search by **+9.8pp — past the 80K teacher
+itself** (B−C=+2.8pp): the prior focuses the breadth, and 20K of fresh Q then
+refines the focused set better than the teacher's raw argmax. This is the exact
+opposite of D3 (myopic prior, monotone *hurt*). **Prior quality flips the sign →
+H2: a good, non-myopic policy prior converts to strength at fixed sims.**
+
+**Dose-response (N=160 sweep) — both knobs monotone:**
+
+| c_puct (temp=1) | B−A | | prior_temp (c=4) | B−A |
+|---|---|---|---|---|
+| 1.0 | +2.5pp | | 0.5 | +3.75pp |
+| 2.0 | +3.75pp | | 1.0 | +6.25pp |
+| 4.0 | +6.25pp | | 2.0 | +10.0pp |
+| 8.0 | +9.4pp | | | |
+
+Leaning harder on the teacher's preferences (higher c_puct OR sharper prior) helps
+monotonically — the move *preferences* carry real signal. Peak at c_puct≈8;
+**c_puct=16 over-commits** (N=300: B−A=+6.0pp, B−C=−0.3pp — B collapses back to C,
+the pure-replay limit where PUCT just plays the prior's argmax).
+
+**Decomposition — two independent controls split the +9.8pp:**
+
+1. **Selection rule (+5.4pp, structural).** Uniform-prior control (PUCT c=8,
+   FPU=pQ, `prior_temp=0` ⇒ flat prior, *no* teacher info), N=500: **0.322 vs A
+   0.268, +5.4pp, χ²=4.00 (p<0.05).** And it is **not** UCB1 mis-tuning: a plain
+   UCB1 exploration-constant sweep tops out at A's level for every c —
+   {0.5:0.268, 1.0:0.242, 2.0:0.268, 4.0:0.218, 8.0:0.232}. UCB1's "+∞ ⇒ every one
+   of ~400 moves must be visited once" forces breadth at this branching factor;
+   PUCT with FPU=parent-Q treats an unvisited move as *average* and lets Q drive,
+   so the budget concentrates without a learned prior at all. **Free, no learning.**
+2. **Teacher information (+4.4pp, the ExIt headroom).** Matched-seed increment
+   B_teacher − B_uniform = 0.366 − 0.322. This is the part only a *learned policy*
+   could supply.
+
+**Deployment caveat (critical).** Arm B's prior is an **80K teacher search per
+decision** (cost = 80K + 20K = 100K sims). So +4.4pp is the **ceiling** a *perfect*
+learned net — one that reproduces the 80K-search root visit distribution — would
+add with a cheap 20K search. A real ExIt net captures some fraction; 033's earlier
+policy-*target* attempt struggled, so target learnability is the open risk. The
++5.4pp selection-rule win, by contrast, needs no model and is available now.
+
+### What moves the needle on strength (revised)
+
+1. **PUCT + FPU=parent-Q selection (no learning, ~+5pp at t1200, structural).** The
+   immediate lever. *Must validate it does not regress t300/t800 (where the search
+   is ceiling-bound, not breadth-bound) and check sims/sec, before productionizing.*
+2. **Learned policy prior / ExIt (~+4pp ceiling on top).** The value-leaf avenue
+   (§0, 055) stays dead, but the **policy-prior avenue is revived** — the mechanism
+   demonstrably pays off here. Train a net on strong-search root visit
+   distributions; serve as the PUCT prior (c_puct≈8, sharp temp, FPU=pQ).
+3. **Compute/sims (D1).** Still the highest-confidence lever; composes with both.
+
+## Verdict
+
+H2 confirmed: a good (non-myopic) policy prior converts to strength at fixed sims
+(+9.8pp at t1200, p<2e-4), unlike D3's myopic prior. The lift splits into a **free
+structural selection win** (PUCT+FPU=parent-Q vs UCB1, +5.4pp) and a **learned-prior
+ceiling** (+4.4pp, ExIt headroom). The value-leaf avenue (055) stays dead; the
+**policy-prior avenue is revived**. Next: (1) validate PUCT+FPU at t300/t800 + timing
+before productionizing; (2) ExIt — learn a net for the root visit distribution.
+
 ## Tooling (this branch)
 
 - `mcts.rs`: PUCT selection path. `Node.priors: Option<&[f32]>` (None ⇒ UCB1,
-  byte-identical to master). `set_prior(c_puct, alpha)` = D3 greedy oracle (all
-  nodes). Selection: `node.priors.zip(prior)` → PUCT, else UCB1.
-- `search-stats.rs`: D2 visit-concentration probe (perplexity, visit shares,
-  bucketed by hands_left).
+  byte-identical to master). `PriorMode` (Off/Greedy/Teacher) + `is_root` thread
+  through `simulate`; FPU = parent-Q. `set_prior(c_puct, alpha)` = D3 greedy oracle
+  (all nodes); `set_root_prior(Some((c_puct, dist)))` = D4 explicit root prior.
+- `teacher-oracle.rs`: D4 three-arm (A/B/C) paired runner, streaming McNemar.
+  `056_teacher_sweep.sh` / `_confirm.sh` / `_control.sh` / `056_ucb_c_sweep.sh`.
+- `search-stats.rs`: D2 visit-concentration probe (perplexity, visit shares).
 - `play-many.rs`: `--prior-alpha` / `--c-puct` flags for D3.
 </content>
 </invoke>

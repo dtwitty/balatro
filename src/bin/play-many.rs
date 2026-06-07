@@ -59,6 +59,16 @@ struct Args {
     /// aggregate rate is identical in expectation).
     #[arg(long, default_value_t = false)]
     single_threaded_mcts: bool,
+
+    /// PUCT policy-prior diagnostic (056). 0 = off (plain UCB1). When >0,
+    /// selection uses PUCT with this much prior mass on the discard-aware greedy
+    /// move (the rest uniform), to test whether a prior helps at fixed sims.
+    #[arg(long, default_value_t = 0.0)]
+    prior_alpha: f64,
+
+    /// PUCT exploration constant (only used when --prior-alpha > 0).
+    #[arg(long, default_value_t = 2.0)]
+    c_puct: f64,
 }
 
 /// Play one full game seeded by `seed` and return true iff the AI wins.
@@ -88,6 +98,7 @@ fn play_one_game(args: &Args, seed: u64) -> bool {
     );
     mcts.set_single_threaded(args.single_threaded_mcts);
     mcts.set_greedy_rollout(args.greedy_rollout);
+    mcts.set_prior(args.c_puct, args.prior_alpha);
 
     loop {
         match state.outcome() {

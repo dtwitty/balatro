@@ -201,6 +201,55 @@ struct PriorCfg {
     alpha: f64,
 }
 
+/// Where a single node's PUCT prior comes from (056). `None` ⇒ no prior on this
+/// node ⇒ plain UCB1 (`Node.priors = None`).
+enum NodePrior<'a> {
+    None,
+    /// D3 oracle: mass `alpha` on the discard-aware greedy move, rest uniform.
+    Greedy { alpha: f64 },
+    /// Teacher-visit oracle: an explicit per-move distribution (a strong search's
+    /// root visit shares). Missing/zero moves get a tiny floor; renormalized.
+    Explicit(&'a FxHashMap<BalatroMove, f32>),
+}
+
+/// Search-wide prior mode (056), threaded through `simulate`. Picks each node's
+/// prior: `Greedy` applies to ALL nodes (D3); `Teacher` applies ONLY at the root
+/// decision node (via the `is_root` flag), deeper nodes fall back to UCB1 — a
+/// stand-in for "we have a strong policy signal at the decision point."
+#[derive(Clone, Copy)]
+enum PriorMode<'a> {
+    Off,
+    Greedy { c_puct: f64, alpha: f64 },
+    Teacher { c_puct: f64, dist: &'a FxHashMap<BalatroMove, f32> },
+}
+
+impl PriorMode<'_> {
+    /// The c_puct used at selection wherever a node carries priors.
+    #[inline]
+    fn c_puct(&self) -> Option<f64> {
+        match self {
+            PriorMode::Off => None,
+            PriorMode::Greedy { c_puct, .. } | PriorMode::Teacher { c_puct, .. } => Some(*c_puct),
+        }
+    }
+
+    /// The prior to build into a node at this position in the tree.
+    #[inline]
+    fn node_prior(&self, is_root: bool) -> NodePrior<'_> {
+        match self {
+            PriorMode::Off => NodePrior::None,
+            PriorMode::Greedy { alpha, .. } => NodePrior::Greedy { alpha: *alpha },
+            PriorMode::Teacher { dist, .. } => {
+                if is_root {
+                    NodePrior::Explicit(dist)
+                } else {
+                    NodePrior::None
+                }
+            }
+        }
+    }
+}
+
 /// Build a node in the worker's arena: one bump allocation for the children
 /// slice (filled directly from the legal-move iterator, no intermediate
 /// `Vec`) and one for the node itself. `alloc_slice_fill_iter` needs an exact
@@ -210,7 +259,7 @@ struct PriorCfg {
 fn new_node<'h>(
     member: &Member<'h>,
     state: &BalatroState,
-    prior: Option<PriorCfg>,
+    node_prior: NodePrior<'_>,
 ) -> &'h Node<'h> {
     let moves = ExactMoves {
         inner: state.legal_moves(),
@@ -226,22 +275,37 @@ fn new_node<'h>(
             if hand.0.count_ones() >= min_winning_size
                 && crate::game::score_hand(*hand) >= score_needed)
     });
-    // 056: oracle prior — `alpha` on the discard-aware greedy move, the rest
-    // uniform. Computed once per node, only when the prior is enabled.
-    let priors: Option<&'h [f32]> = prior.map(|cfg| {
-        let greedy = discard_aware_greedy_move(state);
-        let n = children.len();
-        let off = if n > 1 {
-            ((1.0 - cfg.alpha) / (n as f64 - 1.0)) as f32
-        } else {
-            1.0
-        };
-        let on = cfg.alpha as f32;
-        let it = children
-            .iter()
-            .map(|(m, _)| if m == &greedy { on } else { off });
-        &*member.alloc_slice_fill_iter(it)
-    });
+    // 056: per-child PUCT prior. Computed once per node, only when a prior is
+    // enabled on this node (greedy oracle = all nodes; explicit teacher = root).
+    let priors: Option<&'h [f32]> = match node_prior {
+        NodePrior::None => None,
+        NodePrior::Greedy { alpha } => {
+            let greedy = discard_aware_greedy_move(state);
+            let n = children.len();
+            let off = if n > 1 {
+                ((1.0 - alpha) / (n as f64 - 1.0)) as f32
+            } else {
+                1.0
+            };
+            let on = alpha as f32;
+            let it = children
+                .iter()
+                .map(|(m, _)| if m == &greedy { on } else { off });
+            Some(&*member.alloc_slice_fill_iter(it))
+        }
+        NodePrior::Explicit(dist) => {
+            // Strong-search visit shares as the prior; floor missing moves so a
+            // genuinely-good move the teacher never visited can still be found,
+            // then renormalize so Σ P = 1 (consistent c_puct scaling).
+            let raws: Vec<f32> = children
+                .iter()
+                .map(|(m, _)| dist.get(m).copied().unwrap_or(0.0).max(1e-6))
+                .collect();
+            let sum: f32 = raws.iter().sum();
+            let it = raws.into_iter().map(move |w| w / sum);
+            Some(&*member.alloc_slice_fill_iter(it))
+        }
+    };
     member.alloc(Node {
         visits: AtomicU32::new(0),
         has_instant_win: AtomicBool::new(hiw),
@@ -537,7 +601,8 @@ fn simulate<'h>(
     vloss: u32,
     greedy: bool,
     leaf: LeafEval<'_>,
-    prior: Option<PriorCfg>,
+    mode: PriorMode<'_>,
+    is_root: bool,
     rng: &mut WyRand,
 ) -> f64 {
     match state.outcome() {
@@ -590,7 +655,7 @@ fn simulate<'h>(
                 Visit::Select(*o.get())
             }
             dashmap::mapref::entry::Entry::Vacant(v) => {
-                let n = new_node(member, &state, prior);
+                let n = new_node(member, &state, mode.node_prior(is_root));
                 v.insert(n);
                 Visit::Expand(n)
             }
@@ -624,20 +689,40 @@ fn simulate<'h>(
     // Selection over atomic-snapshot stats. Default: UCB1, where unvisited
     // children score `+∞` so each is expanded once before exploitation begins.
     // 056: when this node carries priors, use PUCT instead —
-    // `Q + c_puct·P(a)·√N_parent/(1+N_a)`, FPU(unvisited Q)=0 — so low-prior
-    // moves are NOT force-visited and the sim budget concentrates on the prior.
+    // `Q + c_puct·P(a)·√N_parent/(1+N_a)`. First-play urgency (the Q assigned to
+    // an unvisited child) is the parent's visit-weighted child mean (`fpu`), NOT
+    // 0 — with FPU=0 a near-flat prior pathologically under-explores (unvisited
+    // children look strictly worse than any move with a positive estimate, and
+    // the small `U` from a flat prior never overcomes that). FPU=parent-Q treats
+    // an unexplored move as "about as good as here", the standard Leela choice,
+    // so the prior — not an FPU artifact — drives the allocation.
     let ln_total = (total_visits as f64).ln();
     let sqrt_total = (total_visits as f64).sqrt();
-    let puct = node.priors.zip(prior);
+    let puct = node.priors.zip(mode.c_puct());
+    let fpu = if puct.is_some() {
+        let (mut sw, mut sv) = (0.0f64, 0u64);
+        for (_, s) in node.children.iter() {
+            let (cv, cw) = s.load();
+            sv += cv as u64;
+            sw += cw;
+        }
+        if sv > 0 {
+            sw / sv as f64
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
     let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
     let mut best_nh: Option<(BalatroMove, OrderedFloat<f64>)> = None;
     let mut hopeless_count = 0u64;
     for (i, (m, s)) in node.children.iter().enumerate() {
         let (v, w) = s.load();
         let score = match puct {
-            Some((priors, cfg)) => {
-                let q = if v > 0 { w / v as f64 } else { 0.0 };
-                let u = cfg.c_puct * priors[i] as f64 * sqrt_total / (1.0 + v as f64);
+            Some((priors, c_puct)) => {
+                let q = if v > 0 { w / v as f64 } else { fpu };
+                let u = c_puct * priors[i] as f64 * sqrt_total / (1.0 + v as f64);
                 OrderedFloat(q + u)
             }
             None => ucb_score(v, w, ln_total, c),
@@ -662,7 +747,7 @@ fn simulate<'h>(
     sel_stats.visits.fetch_add(vloss, Ordering::Relaxed);
 
     let next_state = state.apply_move(selected, rng);
-    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, greedy, leaf, prior, rng);
+    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, greedy, leaf, mode, false, rng);
 
     // Undo virtual loss and apply the real result. The reward is accumulated as
     // fixed point (`round(reward * REWARD_SCALE)`); for the 0/1 off-arm this is
@@ -707,7 +792,12 @@ pub struct MonteCarloTreeSearch {
     /// `value_model` is `None`.
     lambda: f64,
     /// PUCT policy-prior config (056 diagnostic). `None` (default) ⇒ plain UCB1.
+    /// The D3 greedy oracle (all nodes).
     prior_cfg: Option<PriorCfg>,
+    /// Teacher-visit oracle (056): an explicit `(c_puct, dist)` prior applied at
+    /// the ROOT node only, set per decision from a strong search's visit shares.
+    /// Takes precedence over `prior_cfg` when set. `None` (default) ⇒ unused.
+    root_teacher: Option<(f64, FxHashMap<BalatroMove, f32>)>,
     verbose: bool,
     /// When true, runs all sims on a single thread (preserves
     /// per-seed determinism for `play-many`).
@@ -733,6 +823,7 @@ impl MonteCarloTreeSearch {
             value_model: None,
             lambda: 1.0,
             prior_cfg: None,
+            root_teacher: None,
             verbose: false,
             single_threaded: false,
             last_search_stats: SearchStats::default(),
@@ -787,6 +878,14 @@ impl MonteCarloTreeSearch {
         } else {
             None
         };
+    }
+
+    /// Install (or clear) the teacher-visit oracle prior (056 H1/H2 test): an
+    /// explicit per-move distribution applied at the ROOT node only, set fresh
+    /// each decision from a strong search's visit shares. `Some` takes precedence
+    /// over `set_prior`; `None` clears it (back to UCB1 or the greedy oracle).
+    pub fn set_root_prior(&mut self, prior: Option<(f64, FxHashMap<BalatroMove, f32>)>) {
+        self.root_teacher = prior;
     }
 
     pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize, seed: u64) -> BalatroMove {
@@ -879,7 +978,18 @@ impl MonteCarloTreeSearch {
             Some(m) => LeafEval { model: Some(m.as_ref()), lambda: self.lambda },
             None => LeafEval::rollout_only(),
         };
-        let prior = self.prior_cfg;
+        // 056 prior mode. Teacher (root-only explicit dist) takes precedence over
+        // the D3 greedy oracle. Cloned into a local so the parallel closures
+        // borrow it (not `self`, which is mutated when stats are written below).
+        let root_teacher = self.root_teacher.clone();
+        let prior_cfg = self.prior_cfg;
+        let mode = match &root_teacher {
+            Some((c_puct, dist)) => PriorMode::Teacher { c_puct: *c_puct, dist },
+            None => match prior_cfg {
+                Some(cfg) => PriorMode::Greedy { c_puct: cfg.c_puct, alpha: cfg.alpha },
+                None => PriorMode::Off,
+            },
+        };
 
         // Each worker grabs ONE `Member` (its own bump arena) and reuses it
         // across all of its simulations — `herd.get()` locks the pool, so it
@@ -901,7 +1011,7 @@ impl MonteCarloTreeSearch {
                         let mut rng = WyRand::new(seed);
                         for _ in 0..sims {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, prior, &mut sim_rng);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);
@@ -916,7 +1026,7 @@ impl MonteCarloTreeSearch {
                             let mut rng = WyRand::new(seed);
                             for _ in 0..sims {
                                 let mut sim_rng = WyRand::new(rng.rand());
-                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, prior, &mut sim_rng);
+                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng);
                                 local.sims += 1;
                             }
                             local.flush_into(&counters);
@@ -931,7 +1041,7 @@ impl MonteCarloTreeSearch {
                         let mut rng = WyRand::new(seed);
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, prior, &mut sim_rng);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);
@@ -943,7 +1053,7 @@ impl MonteCarloTreeSearch {
                         let mut rng = WyRand::new(seed);
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, prior, &mut sim_rng);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);

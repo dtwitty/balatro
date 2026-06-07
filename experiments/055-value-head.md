@@ -481,3 +481,152 @@ break-even requires the *AUC/data* lever. This both validates the mechanism and
 isolates the deciding variable → the deferred **more-data** path is now the
 well-justified next move (learning curve still climbing at 100 % data). Artifacts:
 `data/055/tuned130.model.*`.
+
+---
+
+## Phase 5 — broad-coverage retrain, absolute-gap ablation, τ-decomposition (2026-06-06)
+
+Two levers from Phase 4 (`b` via data, `τ` via speed) attacked with fresh tooling.
+
+### Broad data generation (`dump-positions` extended)
+Added `--seed-offset`, `--target-min/--target-max`, `--hands-set`, `--discards-set`.
+Per-game `(target, hands, discards)` sampled from a separate per-seed config RNG
+(reproducible, never perturbs play/label streams). Run: target ~ U[300,1500],
+hands ∈ {1..5}, discards ∈ {0..4}, 40 000 games, 20 000 sims, **half power (7/14
+cores)** → `data/055/broad.csv`, 77 395 rows, 36 % win. Coverage: all 1201
+targets; **the previously-dead one-hot slots hands_left=5 (3 559 rows) and
+discards_left=4 (5 388 rows) are now populated**; 18 739 rows in the new >1200
+region.
+
+### Absolute-gap ablation (`055_broad_retrain.py`)
+The model's only score signal is `gap/target` (scale-blind). `gap_abs = target−score`
+and `gap_per_hand = gap_abs/hands_left` are derivable from existing CSV columns, so
+the fix was tested with **no re-dump**. Corpus = broad + t800 + t1200 + t800_ext
+(137 381 rows, game_ids offset per source so the game-level split can't leak).
+Tuned GBT @130 trees.
+
+**(A) Interpolation (random game split, full corpus, WITH abs-gap):** overall test
+AUC **0.938**, ECE **0.012**; per-target-bucket AUC 0.84–0.97, every bucket
+ECE < 0.024 incl. t[1350-1500] AUC 0.947 / ECE 0.015. *Caveat: 0.938 ≫ old 0.834
+is NOT an improvement — the broad distribution is easier on average (trivially
+won/lost tails inflate AUC). Apples-to-apples is per-bucket: t[1200-1350]=0.834
+matches the old regime.* Takeaway: **trained on broad data, one model handles the
+full target range incl. 1500, well-calibrated.**
+
+**(B) Extrapolation (train target≤1200, test target≥1400) — the t1500 question:**
+
+| arm | AUC (t≥1400) | ECE |
+|---|---|---|
+| WITHOUT abs-gap (gap/target only — current design) | 0.928 | **0.217** |
+| WITH abs-gap (gap_abs + gap_per_hand) | 0.956 | **0.052** |
+
+**Confirms the scale-blindness hypothesis exactly:** extrapolating up, *ranking
+survives* (AUC fine) but *calibration collapses* (ECE 0.217 = ~22 pp optimism).
+The absolute-gap feature is the fix — **ECE 4.2× better (0.217→0.052)**, AUC also
+up. Conclusion: deploy on broad data (covers the range) AND add abs-gap (handles
+residual extrapolation + makes the model scale-aware). The feature is cheap and is
+NOT a scoring heuristic (raw state arithmetic, unlike the excluded `best_hand_score`).
+
+### τ-decomposition (`tau-profile` microbench, tuned130 model)
+Splits the net-leaf tax into feature-extraction vs tree-traversal vs the rollout
+it replaces (best-of-25, single-thread, warm cache):
+
+| | feat-extract | model eval (130 trees) | rollout (base) | τ=net/rollout |
+|---|---|---|---|---|
+| target 800 | 148 ns (**3%**) | 4 143 ns (**97%**) | 3 244 ns | 1.27× |
+| target 1400 | 146 ns (3%) | 4 242 ns (97%) | 3 703 ns | 1.15× |
+
+**Feature extraction is essentially free; the entire tax is tree traversal.** So
+(a) the "incremental features" idea is dead (nothing to save there), and (b) a
+cheaper *model* cuts the tax ~proportionally. A linear/FM eval (~10–30× cheaper
+than 130 trees) would make the net leaf **cheaper than a rollout (τ<1)** — flipping
+break-even: a pure-net leaf would then afford *more* sims at fixed wall-clock.
+This is the decisive motivation for the distilled cheap-model arm.
+
+### Next
+- Add `gap_abs` (+ `gap_per_hand`) to `features.rs`; retrain deployable on the full
+  corpus; re-run **Gate-3 fixed-wall-clock** with the stronger, scale-aware model
+  (does more data + better model now clear break-even?).
+- **Architecture arm** (sklearn available; no torch needed — `MLPClassifier`
+  covers MLP): distill linear / FM / tiny-MLP students from the GBT's probabilities,
+  measure offline AUC **and eval-ns**. Goal: τ<1 at usable `b`.
+
+### Architecture sweep (`055_arch_sweep.py`) — cheap students vs GBT teacher
+Motivated by τ-decomposition (tax = model, not features). Corpus + abs-gap feats
+as above (152 feats). Students trained on hard labels AND distilled from the GBT
+logit; dense models StandardScaler'd. AUC on broad corpus (tail-inflated — read
+per-bucket).
+
+| model | AUC | ECE | eval cost | t[1200-1500] AUC |
+|---|---|---|---|---|
+| GBT-130 (teacher) | 0.9382 | 0.0120 | ~4143 ns (measured) | 0.8736 |
+| MLP-32 distilled | 0.9270 | 0.0100 | ~4900 MACs | 0.8579 |
+| FM-k8 distilled | 0.9230 | 0.0119 | ~2584 MACs | 0.8572 |
+| linear (hard) | 0.9095 | 0.0186 | 152 MACs | 0.8188 |
+| linear (distilled) | 0.9081 | 0.0275 | 152 MACs | 0.8155 |
+
+Findings: (1) **distillation helps the NONLINEAR students** (MLP +.010 AUC / ECE
+.022→.010; FM +.001 / better ECE) but NOT linear (no capacity to absorb the
+nonlinear surface). (2) FM/MLP keep ~98-99% of the teacher's per-bucket AUC; linear
+loses ~5.5pp in the hard t1500 regime. (3) **Cost flips break-even:** projecting
+MACs→ns vs rollout(3244ns)/feat(148ns): linear leaf ~200ns τ≈0.06×, FM ~450ns
+τ≈0.14×, MLP ~750ns τ≈0.23× — all **tax-NEGATIVE** (cheaper than the rollout they
+replace), so a pure-net leaf affords **4-16× MORE sims** at fixed wall-clock vs the
+GBT's τ>1 (fewer sims). DECISIVE next test: implement linear+FM leaf in Rust (linear
+= dot product; FM = +low-rank), microbench REAL τ, run Gate-3 fixed-wall-clock. If a
+near-free leaf with ~98% of the signal still can't beat rollouts, the §0 headwind is
+structural even at τ<1.
+
+### Cheap leaves implemented in Rust + real-τ microbench (2026-06-06)
+Built the deployable path for the decisive test:
+- `features.rs`: appended `gap_abs`, `gap_per_hand` (NUM_FEATURES 150→**152**, at the
+  end so all existing GBT tree indices stay valid; GBT parity test still passes).
+- `value_model.rs`: `trait LeafValue { fn leaf_value(&state)->f64 }`, impl for the GBT.
+- `cheap_model.rs` (NEW): pure-Rust `LinearModel` + `FmModel` (folded StandardScaler
+  μ/σ) behind `enum CheapModel`, impl `LeafValue`. Text format + parser.
+- `mcts.rs`: option-D leaf now holds `Arc<dyn LeafValue>` (GBT | linear | FM), one
+  vtable hop per leaf (negligible). `value-sweep`/`tau-profile` auto-detect model kind.
+- `055_export_cheap.py`: distils linear (ridge-on-logit) + FM-k8 from the GBT logit on
+  the full 152-feat corpus → `data/055/{linear,fm}.cheap.txt` (+ parity refs).
+- **Rust↔Python parity verified** (`cheap_model::tests`): linear/FM raw err <1e-4.
+
+**Real τ (tau-profile microbench, target 800), confirming the Phase-5 projection:**
+
+| leaf | model-eval ns | net-leaf ns | rollout ns | τ=net/rollout | fixed-clock effect |
+|---|---|---|---|---|---|
+| linear | 62 | 176 | 3256 | **0.054×** | ~18× MORE sims |
+| FM-k8 | 650 | 742 | 3186 | **0.233×** | ~4.3× MORE sims |
+| GBT-130 | 4031 | 4764 | 3420 | 1.393× | ~1.4× fewer sims |
+
+Both cheap leaves are strongly **tax-negative** (cheaper than the rollout they
+replace) — the regime flip is real. CHECKPOINT before the CPU-heavy decisive test:
+Gate-3 fixed-wall-clock with linear & FM as λ=0 arms across targets incl t1500.
+
+### Gate-3 at τ<1 — the decisive test (2026-06-06): cheap-net leaf vs rollout
+Linear & FM as **λ=0 (pure-net, the only tax-negative config — any λ>0 also pays the
+rollout so τ≳1)** vs the rollout off-arm. Fixed 30ms/move, N=300, half power (7/14),
+t800/1200/1500. Within-run paired McNemar Δ (timed ⇒ trust only within-run deltas):
+
+| target | linear (τ≈0.05, ~18× sims) | FM-k8 (τ≈0.23, ~4× sims) |
+|---|---|---|
+| t800  | +0.007 (z+0.19) | −0.023 (z−0.63) |
+| t1200 | **−0.073 (z−2.52\*)** | +0.017 (z+0.49) |
+| t1500 | −0.017 (z−1.04) | +0.030 (z+1.57) |
+
+**No arm clears the bar. Even tax-negative (4–18× MORE sims), the learned leaf does
+not beat plain rollouts.** Linear regresses at t1200 (its weakest AUC regime — more
+sims on a mis-ranked leaf = confidently wrong); FM is neutral everywhere with one
+non-significant flicker at t1500, but slightly negative at t800 ⇒ fails the
+all-targets ADOPT bar.
+
+**VERDICT — 055 line CLOSED.** Across the whole reachable (AUC × τ) space —
+high-AUC/τ>1 (GBT, Phase 4b: neutral), low-AUC/τ<1 (linear: regresses),
+mid-AUC/τ<1 (FM: neutral) — NO (accuracy, speed) combination yields a clear win.
+Move ranking is structurally NOT bottlenecked by leaf-estimate quality OR sim count.
+The §0 headwind (046/050/051/055) is confirmed structural. Retire the
+value-leaf-for-STRENGTH approach.
+
+**Salvage:** the broad-trained, abs-gap, well-calibrated value model (GBT ECE 0.012;
+FM exact-explainable) is dead for strength but ALIVE for EXPLAINABILITY — a truthful
+"P(win)≈X" readout and per-feature attribution. The infra (LeafValue trait,
+cheap_model.rs, broad-coverage dump, 152-feat set) is reusable. Pivot: strength→legibility.

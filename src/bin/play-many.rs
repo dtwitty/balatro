@@ -69,6 +69,12 @@ struct Args {
     /// PUCT exploration constant (only used when --prior-alpha > 0).
     #[arg(long, default_value_t = 2.0)]
     c_puct: f64,
+
+    /// 056 D4 "free win": uniform-root PUCT + FPU=parent-Q at this c_puct (0 =
+    /// off). Replaces UCB1 root selection only; no learned signal. Mutually
+    /// exclusive with --prior-alpha (teacher/greedy take precedence).
+    #[arg(long, default_value_t = 0.0)]
+    uniform_root: f64,
 }
 
 /// Play one full game seeded by `seed` and return true iff the AI wins.
@@ -99,6 +105,9 @@ fn play_one_game(args: &Args, seed: u64) -> bool {
     mcts.set_single_threaded(args.single_threaded_mcts);
     mcts.set_greedy_rollout(args.greedy_rollout);
     mcts.set_prior(args.c_puct, args.prior_alpha);
+    if args.uniform_root > 0.0 {
+        mcts.set_uniform_root(Some(args.uniform_root));
+    }
 
     loop {
         match state.outcome() {

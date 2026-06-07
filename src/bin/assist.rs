@@ -51,6 +51,14 @@ struct Args {
     #[arg(long, default_value_t = 0.5, help = "MCTS exploration constant")]
     exploration_constant: f64,
 
+    /// 056 D4: uniform-root PUCT + FPU=parent-Q at this c_puct (0 = off, the
+    /// default). Helps only at LOW sim budgets (~+5pp at 20K t1200; neutral by
+    /// 60K and at production time budgets where the root gets millions of
+    /// visits). Off by default because production runs long; exposed for
+    /// low-budget/fast modes. See experiments/056-policy-prior.md.
+    #[arg(long, default_value_t = 0.0, help = "Uniform-root PUCT c_puct (0=off, low-budget only)")]
+    uniform_root_cpuct: f64,
+
     #[arg(long, default_value_t = 0.01, help = "Hopeless pruning threshold (0 to disable)")]
     hopeless_threshold: f64,
 
@@ -337,6 +345,9 @@ fn main() -> io::Result<()> {
         );
         mcts.set_verbose(args.verbose);
         mcts.set_single_threaded(args.single_threaded);
+        if args.uniform_root_cpuct > 0.0 {
+            mcts.set_uniform_root(Some(args.uniform_root_cpuct));
+        }
 
         println!("\nThinking for {:.1}s...", args.thinking_time);
         let chosen = mcts.best_move_timed(

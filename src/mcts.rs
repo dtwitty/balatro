@@ -210,6 +210,11 @@ enum NodePrior<'a> {
     /// Teacher-visit oracle: an explicit per-move distribution (a strong search's
     /// root visit shares). Missing/zero moves get a tiny floor; renormalized.
     Explicit(&'a FxHashMap<BalatroMove, f32>),
+    /// Uniform `1/M` over all `M` legal moves — no information, just the PUCT+FPU
+    /// selection structure. The teacher-less, production form of D4's `B_uniform`
+    /// control (which got its support from an 80K teacher pass, but visits ~all
+    /// moves at t1200 so it reduces to this).
+    Uniform,
 }
 
 /// Search-wide prior mode (056), threaded through `simulate`. Picks each node's
@@ -221,6 +226,10 @@ enum PriorMode<'a> {
     Off,
     Greedy { c_puct: f64, alpha: f64 },
     Teacher { c_puct: f64, dist: &'a FxHashMap<BalatroMove, f32> },
+    /// Production "free win" (056 D4): uniform PUCT + FPU=parent-Q at the ROOT
+    /// only, UCB1 below. No learned signal — just replaces UCB1's "+∞ forces all
+    /// ~436 moves visited once" root pathology with Q-driven allocation.
+    UniformRoot { c_puct: f64 },
 }
 
 impl PriorMode<'_> {
@@ -229,7 +238,9 @@ impl PriorMode<'_> {
     fn c_puct(&self) -> Option<f64> {
         match self {
             PriorMode::Off => None,
-            PriorMode::Greedy { c_puct, .. } | PriorMode::Teacher { c_puct, .. } => Some(*c_puct),
+            PriorMode::Greedy { c_puct, .. }
+            | PriorMode::Teacher { c_puct, .. }
+            | PriorMode::UniformRoot { c_puct } => Some(*c_puct),
         }
     }
 
@@ -242,6 +253,13 @@ impl PriorMode<'_> {
             PriorMode::Teacher { dist, .. } => {
                 if is_root {
                     NodePrior::Explicit(dist)
+                } else {
+                    NodePrior::None
+                }
+            }
+            PriorMode::UniformRoot { .. } => {
+                if is_root {
+                    NodePrior::Uniform
                 } else {
                     NodePrior::None
                 }
@@ -303,6 +321,11 @@ fn new_node<'h>(
                 .collect();
             let sum: f32 = raws.iter().sum();
             let it = raws.into_iter().map(move |w| w / sum);
+            Some(&*member.alloc_slice_fill_iter(it))
+        }
+        NodePrior::Uniform => {
+            let p = 1.0f32 / children.len() as f32;
+            let it = children.iter().map(|_| p);
             Some(&*member.alloc_slice_fill_iter(it))
         }
     };
@@ -798,6 +821,10 @@ pub struct MonteCarloTreeSearch {
     /// the ROOT node only, set per decision from a strong search's visit shares.
     /// Takes precedence over `prior_cfg` when set. `None` (default) ⇒ unused.
     root_teacher: Option<(f64, FxHashMap<BalatroMove, f32>)>,
+    /// Uniform-root PUCT (056 D4 "free win"): when `Some(c_puct)`, the root uses
+    /// PUCT + FPU=parent-Q with a uniform `1/M` prior (UCB1 below). No learned
+    /// signal; lowest precedence (overridden by `root_teacher`/`prior_cfg`).
+    uniform_root: Option<f64>,
     verbose: bool,
     /// When true, runs all sims on a single thread (preserves
     /// per-seed determinism for `play-many`).
@@ -824,6 +851,7 @@ impl MonteCarloTreeSearch {
             lambda: 1.0,
             prior_cfg: None,
             root_teacher: None,
+            uniform_root: None,
             verbose: false,
             single_threaded: false,
             last_search_stats: SearchStats::default(),
@@ -886,6 +914,13 @@ impl MonteCarloTreeSearch {
     /// over `set_prior`; `None` clears it (back to UCB1 or the greedy oracle).
     pub fn set_root_prior(&mut self, prior: Option<(f64, FxHashMap<BalatroMove, f32>)>) {
         self.root_teacher = prior;
+    }
+
+    /// Enable/disable uniform-root PUCT (056 D4 "free win"): `Some(c_puct)` makes
+    /// the root use PUCT + FPU=parent-Q over a uniform `1/M` prior (UCB1 below),
+    /// no learned signal. `None` (default) ⇒ plain UCB1 root. Lowest precedence.
+    pub fn set_uniform_root(&mut self, c_puct: Option<f64>) {
+        self.uniform_root = c_puct;
     }
 
     pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize, seed: u64) -> BalatroMove {
@@ -983,11 +1018,15 @@ impl MonteCarloTreeSearch {
         // borrow it (not `self`, which is mutated when stats are written below).
         let root_teacher = self.root_teacher.clone();
         let prior_cfg = self.prior_cfg;
+        let uniform_root = self.uniform_root;
         let mode = match &root_teacher {
             Some((c_puct, dist)) => PriorMode::Teacher { c_puct: *c_puct, dist },
             None => match prior_cfg {
                 Some(cfg) => PriorMode::Greedy { c_puct: cfg.c_puct, alpha: cfg.alpha },
-                None => PriorMode::Off,
+                None => match uniform_root {
+                    Some(c_puct) => PriorMode::UniformRoot { c_puct },
+                    None => PriorMode::Off,
+                },
             },
         };
 

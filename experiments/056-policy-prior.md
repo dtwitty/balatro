@@ -1,14 +1,15 @@
 # 056 — Policy prior (PUCT): does focusing the search help at fixed sims?
 
-**Status**: **DIAGNOSTIC COMPLETE — H2 confirmed** (2026-06-06). Branch
-`exp/056-policy-prior` (from master, which contains all of 055). Pure
-instrumentation + a PUCT selection path gated behind `set_prior` /
-`set_root_prior`; the default UCB1 path is byte-identical to master (11 `mcts` lib
-tests pass; α=0 reproduces the D1 baseline). D4 (teacher-visit oracle) answers the
-question: a good policy prior **does** move strength (+9.8pp t1200, p<2e-4) —
-split into a free PUCT+FPU selection win (+5.4pp) and a learned-prior ceiling
-(+4.4pp). No code adopted to master yet; productionization gated on cross-target
-validation.
+**Status**: **MERGED TO MASTER for posterity** (2026-06-06). Branch
+`exp/056-policy-prior` → master. The PUCT path is gated behind `set_prior` /
+`set_root_prior` / `set_uniform_root`; the default UCB1 path is byte-identical to
+master (11 `mcts` lib tests pass; α=0 reproduces the D1 baseline). D4 (teacher-visit
+oracle) answers the open question: a good policy prior **does** move strength
+(+9.8pp t1200, p<2e-4) — split into a structural PUCT+FPU selection win (+5.4pp)
+and a learned-prior ceiling (+4.4pp). The selection win is **low-budget only** (gone
+by 60K), so it ships as an **opt-in flag, not a default**. No search behavior
+changes by default; the durable takeaway is that **ExIt (a learned policy prior) is
+justified** — the next strength experiment.
 
 ## Motivation
 
@@ -158,33 +159,79 @@ policy-*target* attempt struggled, so target learnability is the open risk. The
 
 ### What moves the needle on strength (revised)
 
-1. **PUCT + FPU=parent-Q selection (no learning, ~+5pp at t1200, structural).** The
-   immediate lever. *Must validate it does not regress t300/t800 (where the search
-   is ceiling-bound, not breadth-bound) and check sims/sec, before productionizing.*
+1. **PUCT + FPU=parent-Q selection (no learning, ~+5pp at 20K t1200, structural —
+   but LOW-BUDGET ONLY).** Validated: no t300/t800 regression, but the win decays
+   to neutral by 60K and is neutral at production budgets (see Productionization).
+   Wired as an opt-in, not defaulted. Useful only for fast/low-budget modes.
 2. **Learned policy prior / ExIt (~+4pp ceiling on top).** The value-leaf avenue
    (§0, 055) stays dead, but the **policy-prior avenue is revived** — the mechanism
    demonstrably pays off here. Train a net on strong-search root visit
    distributions; serve as the PUCT prior (c_puct≈8, sharp temp, FPU=pQ).
 3. **Compute/sims (D1).** Still the highest-confidence lever; composes with both.
 
+## Productionizing the "free win" — it is **low-budget only**
+
+The +5.4pp selection win was measured at 20K sims. The win is UCB1's forced
+root sweep (`+∞` ⇒ all ~436 moves visited once = ~2% of a 20K budget); a uniform
+PUCT+FPU root skips it. That overhead shrinks as the budget grows, so the win
+should decay — and it does. Teacher-LESS `set_uniform_root(c_puct)` (uniform `1/M`
+over all legal moves, no teacher pass), `play-many`, N as noted:
+
+**Cross-target (20K, N=500) — reproduces the win, no regression:**
+
+| target | OFF (UCB1) | uniform-root c=8 | Δ |
+|---|---|---|---|
+| t300 | 0.996 | 1.000 | +0.4pp (ceiling) |
+| t800 | 0.772 | 0.766 | −0.6pp (ns) |
+| t1200 | 0.268 | 0.322 | **+5.4pp** |
+
+(c-sweep at t1200: c4=0.320, c8=0.322, c16=0.310 — optimum ≈ c8.)
+
+**Budget sweep (t1200, N=300) — the win decays to neutral:**
+
+| sims | OFF | uniform-root c=8 | Δ |
+|---|---|---|---|
+| 20K | 0.268 | 0.322 | +5.4pp |
+| 60K | 0.363 | 0.367 | +0.3pp |
+| 200K | 0.393 | 0.403 | +1.0pp (ns) |
+
+**Production runs time-based (~5 s ≈ millions of sims, ~900K sims/s — 054), far
+past the 60K where the win is already gone.** So uniform-root is neutral in real
+play. It is therefore **wired as an opt-in (`--uniform-root-cpuct`, default 0 =
+off)** in `assist`/`play-many`, NOT flipped on — flipping it would only inflate
+the 20K E1 *benchmark* (a confound for every future low-budget comparison) while
+doing nothing at the production budget. Use it only for genuinely low-budget/fast
+modes. *The teacher-information component (+4.4pp) may behave differently — it
+focuses on better moves, not just forced-breadth — so whether ExIt's gain survives
+at production budgets is the open question for that work (untested here).*
+
 ## Verdict
 
 H2 confirmed: a good (non-myopic) policy prior converts to strength at fixed sims
-(+9.8pp at t1200, p<2e-4), unlike D3's myopic prior. The lift splits into a **free
-structural selection win** (PUCT+FPU=parent-Q vs UCB1, +5.4pp) and a **learned-prior
-ceiling** (+4.4pp, ExIt headroom). The value-leaf avenue (055) stays dead; the
-**policy-prior avenue is revived**. Next: (1) validate PUCT+FPU at t300/t800 + timing
-before productionizing; (2) ExIt — learn a net for the root visit distribution.
+(+9.8pp at t1200, p<2e-4), unlike D3's myopic prior. The lift splits into a
+**structural selection win** (PUCT+FPU=parent-Q vs UCB1, +5.4pp) and a
+**learned-prior ceiling** (+4.4pp, ExIt headroom). The value-leaf avenue (055)
+stays dead; the **policy-prior avenue is revived**.
+
+But the selection win is **low-budget only** (decays to neutral by 60K, neutral at
+production budgets), so it is wired as an opt-in, not defaulted — it would only
+inflate the 20K benchmark. The durable result is the **learned-prior ceiling**:
+ExIt is justified. Next: (1) build the ExIt loop — learn a net for the strong-search
+root visit distribution, serve as the PUCT prior (c_puct≈8, FPU=pQ); (2) test
+whether the teacher-info component survives at production budgets (untested — it
+focuses on better moves, not just forced-breadth, so it may, unlike the selection
+win). Risk: target learnability (033 policy-target struggled).
 
 ## Tooling (this branch)
 
 - `mcts.rs`: PUCT selection path. `Node.priors: Option<&[f32]>` (None ⇒ UCB1,
-  byte-identical to master). `PriorMode` (Off/Greedy/Teacher) + `is_root` thread
-  through `simulate`; FPU = parent-Q. `set_prior(c_puct, alpha)` = D3 greedy oracle
-  (all nodes); `set_root_prior(Some((c_puct, dist)))` = D4 explicit root prior.
+  byte-identical to master). `PriorMode` (Off/Greedy/Teacher/UniformRoot) +
+  `is_root` thread through `simulate`; FPU = parent-Q. `set_prior(c_puct, alpha)` =
+  D3 greedy oracle (all nodes); `set_root_prior(Some((c_puct, dist)))` = D4 explicit
+  root prior; `set_uniform_root(Some(c_puct))` = the opt-in uniform-root "free win".
 - `teacher-oracle.rs`: D4 three-arm (A/B/C) paired runner, streaming McNemar.
-  `056_teacher_sweep.sh` / `_confirm.sh` / `_control.sh` / `056_ucb_c_sweep.sh`.
+  Scripts: `056_teacher_sweep.sh` / `_confirm.sh` / `_control.sh` /
+  `056_ucb_c_sweep.sh` / `056_uniform_validate.sh` / `056_uniform_budget.sh`.
 - `search-stats.rs`: D2 visit-concentration probe (perplexity, visit shares).
-- `play-many.rs`: `--prior-alpha` / `--c-puct` flags for D3.
-</content>
-</invoke>
+- `play-many.rs`: `--prior-alpha` / `--c-puct` (D3), `--uniform-root` (D4 opt-in).
+- `assist.rs` (production): `--uniform-root-cpuct` (default 0 = off, low-budget only).

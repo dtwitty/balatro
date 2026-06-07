@@ -24,7 +24,8 @@
 use balatro::game::{BalatroMove, BalatroState, Outcome};
 use balatro::low_level::CardSet;
 use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch};
-use balatro::value_model::ValueModel;
+use balatro::cheap_model::CheapModel;
+use balatro::value_model::{LeafValue, ValueModel};
 use clap::Parser;
 use rand::RngCore;
 use rayon::prelude::*;
@@ -100,7 +101,7 @@ struct Arm {
 /// derives from `seed`, so the *initial deal* is identical across arms (paired);
 /// arms diverge only as their leaf values steer different moves. Single-threaded
 /// MCTS keeps each game deterministic; games/arms parallelize across rayon.
-fn play_one(args: &Args, arm: Arm, model: &Arc<ValueModel>, seed: u64) -> bool {
+fn play_one(args: &Args, arm: Arm, model: &Arc<dyn LeafValue>, seed: u64) -> bool {
     let mut rng = WyRand::new(seed);
     let deck = CardSet::new_deck();
     let (hand, deck) = deck
@@ -195,10 +196,18 @@ fn main() {
         .sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
     args.lambdas.dedup();
 
-    let model = Arc::new(
-        ValueModel::from_file(&args.value_model)
-            .unwrap_or_else(|e| panic!("load value model {}: {e}", args.value_model)),
-    );
+    // Load either the GBT (`ntrees ...`) or a cheap linear/FM model, behind one
+    // `Arc<dyn LeafValue>` so all arms share a single instance.
+    let model: Arc<dyn LeafValue> = {
+        let s = std::fs::read_to_string(&args.value_model)
+            .unwrap_or_else(|e| panic!("read value model {}: {e}", args.value_model));
+        let first = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        if first.starts_with("ntrees") {
+            Arc::new(ValueModel::parse(&s).unwrap_or_else(|e| panic!("parse GBT: {e}")))
+        } else {
+            Arc::new(CheapModel::parse(&s).unwrap_or_else(|e| panic!("parse cheap model: {e}")))
+        }
+    };
 
     // Build the arm list grouped by target, recording each target's off-arm idx.
     let mut arms: Vec<Arm> = Vec::new();

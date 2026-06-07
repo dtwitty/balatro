@@ -37,7 +37,8 @@ pub const NUM_FEATURES: usize = 1            // gap
     + 52                                     // hand mask
     + 52                                     // deck mask
     + 13 + 4                                 // hand rank/suit histograms
-    + 13 + 4; // deck rank/suit histograms  == 150
+    + 13 + 4                                 // deck rank/suit histograms
+    + 2; // gap_abs, gap_per_hand           == 152
 
 /// Extract the value-head feature vector for `state` (055 §2). No `hand.hands()`
 /// call: pure `gap` arithmetic, two one-hots, the raw masks, and four
@@ -99,6 +100,17 @@ pub fn value_features(state: &BalatroState) -> [f32; NUM_FEATURES] {
     }
     i += 4;
 
+    // Absolute-scale signal (055 Phase 5): the normalized `gap/target` above is
+    // scale-blind — the same value means a 400-pt vs 750-pt deficit at t800 vs
+    // t1500, so a model trained below 1200 extrapolates UP with ~22pp optimism.
+    // The raw gap and points-needed-per-remaining-hand restore absolute scale.
+    // Raw state arithmetic, NOT a scoring heuristic (unlike the excluded
+    // `best_hand_score`): cheap and bias-free.
+    f[i] = state.gap() as f32;
+    i += 1;
+    f[i] = state.gap() as f32 / state.hands_left.max(1) as f32;
+    i += 1;
+
     debug_assert_eq!(i, NUM_FEATURES);
     f
 }
@@ -131,6 +143,8 @@ pub fn feature_names() -> Vec<String> {
     for j in 0..4 {
         names.push(format!("deck_suit_{j}"));
     }
+    names.push("gap_abs".to_string());
+    names.push("gap_per_hand".to_string());
     debug_assert_eq!(names.len(), NUM_FEATURES);
     names
 }
@@ -151,7 +165,7 @@ mod tests {
 
     #[test]
     fn dims_and_names_match() {
-        assert_eq!(NUM_FEATURES, 150);
+        assert_eq!(NUM_FEATURES, 152);
         assert_eq!(feature_names().len(), NUM_FEATURES);
     }
 

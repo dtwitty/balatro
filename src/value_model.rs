@@ -47,9 +47,23 @@ impl Tree {
     }
 }
 
+/// A leaf value estimator: `P(win | state)` ∈ [0, 1]. Implemented by the GBT
+/// [`ValueModel`] and the cheap [`crate::cheap_model::CheapModel`] (linear/FM),
+/// so MCTS option-D can hold any of them behind one `Arc<dyn LeafValue>`.
+pub trait LeafValue: Send + Sync {
+    fn leaf_value(&self, state: &BalatroState) -> f64;
+}
+
 /// A loaded gradient-boosted value model.
 pub struct ValueModel {
     trees: Vec<Tree>,
+}
+
+impl LeafValue for ValueModel {
+    #[inline]
+    fn leaf_value(&self, state: &BalatroState) -> f64 {
+        self.value(state)
+    }
 }
 
 #[inline]

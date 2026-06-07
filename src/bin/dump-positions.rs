@@ -41,11 +41,38 @@ use wyrand::WyRand;
 #[command(name = "balatro-dump-positions")]
 #[command(about = "Dump labeled self-play positions for value-head training (055)", long_about = None)]
 struct Args {
-    #[arg(long)]
+    /// Fixed target (used only when `--target-max` is 0). Broad runs set the
+    /// range flags below instead and this is ignored.
+    #[arg(long, default_value_t = 800)]
     target_score: u16,
+
+    /// Broad mode: when `--target-max > 0`, each game samples a target uniformly
+    /// in `[target_min, target_max]` (inclusive) from a per-seed config RNG.
+    #[arg(long, default_value_t = 0)]
+    target_min: u16,
+    #[arg(long, default_value_t = 0)]
+    target_max: u16,
+
+    /// Broad mode: comma-separated set of initial hand counts to sample per game
+    /// (e.g. "3,4,5"). Empty => fixed `--initial-hands`. Populates the
+    /// hands_left one-hot up to MAX_HANDS=5.
+    #[arg(long, default_value_t = String::new())]
+    hands_set: String,
+
+    /// Broad mode: comma-separated set of initial discard counts (e.g. "2,3,4").
+    /// Empty => fixed `--initial-discards`. Populates discards_left up to 4.
+    #[arg(long, default_value_t = String::new())]
+    discards_set: String,
 
     #[arg(long, default_value_t = 5000)]
     num_seeds: u64,
+
+    /// First seed (inclusive). Lets a follow-up run generate FRESH games that
+    /// don't overlap an existing dump: the dump is deterministic per seed, so
+    /// seeds `[seed_offset, seed_offset+num_seeds)` extend `[0, seed_offset)`
+    /// without recomputing them. game_id stays globally unique (= seed).
+    #[arg(long, default_value_t = 0)]
+    seed_offset: u64,
 
     #[arg(long, default_value_t = 20_000)]
     num_simulations: usize,
@@ -102,9 +129,55 @@ struct Sample {
     state: BalatroState,
 }
 
+/// Parse a comma-separated list of small ints (e.g. "3,4,5"). Empty => `None`.
+fn parse_set(s: &str) -> Option<Vec<u8>> {
+    let v: Vec<u8> = s
+        .split(',')
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| t.trim().parse().expect("hands/discards set must be ints"))
+        .collect();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// Per-game (target, initial_hands, initial_discards), sampled from a config RNG
+/// seeded off `seed` so every game's setup is reproducible and **independent of
+/// the play/reservoir streams** (does not perturb labels). In fixed mode (no
+/// `--target-max`, empty sets) this returns the CLI values unchanged.
+fn sample_config(args: &Args, seed: u64) -> (u16, u8, u8) {
+    let mut crng = WyRand::new(seed ^ 0xC0FF_EE15_C0DE_BABE);
+    let target = if args.target_max > 0 {
+        let lo = args.target_min.max(1) as u64;
+        let hi = args.target_max as u64;
+        (lo + crng.next_u64() % (hi - lo + 1)) as u16
+    } else {
+        args.target_score
+    };
+    let pick = |set: &Option<Vec<u8>>, dflt: u8, r: &mut WyRand| -> u8 {
+        match set {
+            Some(v) => v[(r.next_u64() % v.len() as u64) as usize],
+            None => dflt,
+        }
+    };
+    let hands = pick(&parse_set(&args.hands_set), args.initial_hands, &mut crng);
+    let discards = pick(&parse_set(&args.discards_set), args.initial_discards, &mut crng);
+    (target, hands, discards)
+}
+
 /// Play one full game (deterministic in `seed`), reservoir-sampling up to
-/// `k` decision points. Returns `(won, samples)`.
-fn play_and_sample(args: &Args, seed: u64, k: usize) -> (bool, Vec<Sample>) {
+/// `k` decision points. The round setup `(target, hands, discards)` is supplied
+/// by [`sample_config`]. Returns `(won, samples)`.
+fn play_and_sample(
+    args: &Args,
+    seed: u64,
+    k: usize,
+    target: u16,
+    init_hands: u8,
+    init_discards: u8,
+) -> (bool, Vec<Sample>) {
     let mut rng = WyRand::new(seed);
     // Separate stream for the reservoir decision so it never perturbs play.
     let mut res_rng = WyRand::new(seed ^ 0x9E37_79B9_7F4A_7C15);
@@ -113,14 +186,7 @@ fn play_and_sample(args: &Args, seed: u64, k: usize) -> (bool, Vec<Sample>) {
     let (hand, deck) = deck
         .draw_multiple(args.initial_hand_size as usize, &mut rng)
         .expect("deck has at least initial_hand_size cards");
-    let mut state = BalatroState::new(
-        args.target_score,
-        0,
-        args.initial_discards,
-        args.initial_hands,
-        hand,
-        deck,
-    );
+    let mut state = BalatroState::new(target, 0, init_discards, init_hands, hand, deck);
 
     let mut mcts =
         MonteCarloTreeSearch::with_options(args.exploration_constant, HopelessConfig::default());
@@ -195,8 +261,10 @@ fn main() {
     let start = Instant::now();
     let total = args.num_seeds;
 
-    (0..args.num_seeds).into_par_iter().for_each(|seed| {
-        let (won, samples) = play_and_sample(&args, seed, args.positions_per_game);
+    (args.seed_offset..args.seed_offset + args.num_seeds).into_par_iter().for_each(|seed| {
+        let (target, init_hands, init_discards) = sample_config(&args, seed);
+        let (won, samples) =
+            play_and_sample(&args, seed, args.positions_per_game, target, init_hands, init_discards);
         let label = if won { 1 } else { 0 };
         let mut block = String::new();
         for s in &samples {

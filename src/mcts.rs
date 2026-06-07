@@ -16,7 +16,7 @@
 
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::low_level::CardSet;
-use crate::value_model::ValueModel;
+use crate::value_model::LeafValue;
 use dashmap::DashMap;
 use ordered_float::OrderedFloat;
 use rand::RngCore;
@@ -319,7 +319,7 @@ pub fn greedy_rollout_value(state: &BalatroState, rng: &mut WyRand) -> f64 {
 /// exact value it never sees).
 #[derive(Clone, Copy)]
 struct LeafEval<'m> {
-    model: Option<&'m ValueModel>,
+    model: Option<&'m dyn LeafValue>,
     lambda: f64,
 }
 
@@ -341,7 +341,7 @@ impl LeafEval<'_> {
     ) -> f64 {
         match self.model {
             Some(m) if self.lambda < 1.0 => {
-                let net = m.value(&state);
+                let net = m.leaf_value(&state);
                 if self.lambda <= 0.0 {
                     net
                 } else {
@@ -652,7 +652,7 @@ pub struct MonteCarloTreeSearch {
     /// rollout. `None` ⇒ the master pure-rollout leaf. `Arc` so one model is
     /// shared across the many short-lived per-game searches without re-parsing
     /// or deep-cloning the trees.
-    value_model: Option<Arc<ValueModel>>,
+    value_model: Option<Arc<dyn LeafValue>>,
     /// Rollout weight λ for the leaf blend (055 option D). `1.0` (default) is the
     /// master path; `0.0` is pure-net; in between blends. Ignored when
     /// `value_model` is `None`.
@@ -716,7 +716,7 @@ impl MonteCarloTreeSearch {
     /// Install (or clear) the learned value head used at expanded leaves
     /// (055 option D). With a model set and `lambda < 1`, leaves are scored
     /// `(1-λ)·net + λ·rollout`; `None` restores the pure-rollout master leaf.
-    pub fn set_value_model(&mut self, model: Option<Arc<ValueModel>>) {
+    pub fn set_value_model(&mut self, model: Option<Arc<dyn LeafValue>>) {
         self.value_model = model;
     }
 

@@ -6,3 +6,4 @@ experiments/wt/*/
 !experiments/wt/.gitkeep
 experiments/results/*
 !experiments/results/.gitkeep
+__pycache__/

@@ -157,6 +157,58 @@ impl BalatroState {
         }
     }
 
+    /// 059 — `apply_move` with a common-random-numbers draw (see
+    /// `CardSet::draw_multiple_crn`). Byte-for-byte identical to `apply_move`
+    /// except the replacement cards are drawn deterministically from
+    /// (`scenario`, deck) instead of the per-sim random stream, so sibling moves
+    /// expanded from the same parent under the same scenario draw a coupled
+    /// future. Used only INSIDE the search (simulate/playout); the outer game
+    /// loop always uses the stochastic `apply_move`.
+    pub fn apply_move_crn(&self, mv: BalatroMove, scenario: u64) -> BalatroState {
+        use BalatroMove::*;
+        match mv {
+            Play(hand) => {
+                let score = self.score.saturating_add(score_hand(hand));
+                let hands_left = self.hands_left.saturating_sub(1);
+                let remaining_hand = self.hand.remove_all(hand);
+                let cards_to_draw = hand.len().min(self.deck.len());
+                let (new_cards, new_deck) = if cards_to_draw > 0 {
+                    self.deck.draw_multiple_crn(cards_to_draw, scenario).unwrap()
+                } else {
+                    (CardSet::empty(), self.deck)
+                };
+                let new_hand = remaining_hand.insert_all(new_cards);
+                BalatroState::new(
+                    self.target_score,
+                    score,
+                    self.discards_left,
+                    hands_left,
+                    new_hand,
+                    new_deck,
+                )
+            }
+            Discard(hand) => {
+                let discards_left = self.discards_left.saturating_sub(1);
+                let remaining_hand = self.hand.remove_all(hand);
+                let cards_to_draw = hand.len().min(self.deck.len());
+                let (new_cards, new_deck) = if cards_to_draw > 0 {
+                    self.deck.draw_multiple_crn(cards_to_draw, scenario).unwrap()
+                } else {
+                    (CardSet::empty(), self.deck)
+                };
+                let new_hand = remaining_hand.insert_all(new_cards);
+                BalatroState::new(
+                    self.target_score,
+                    self.score,
+                    discards_left,
+                    self.hands_left,
+                    new_hand,
+                    new_deck,
+                )
+            }
+        }
+    }
+
     pub fn terminal_reward(&self) -> f64 {
         if self.score >= self.target_score {
             1.0

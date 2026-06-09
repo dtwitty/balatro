@@ -75,6 +75,13 @@ struct Args {
     /// exclusive with --prior-alpha (teacher/greedy take precedence).
     #[arg(long, default_value_t = 0.0)]
     uniform_root: f64,
+
+    /// 059 — common-random-numbers / determinization. `M` = number of shared
+    /// draw scenarios sibling moves are compared on (0 = off = master). Small M
+    /// ⇒ strong coupling/variance reduction but determinization bias; large M ⇒
+    /// approaches stochastic. Use as the in-binary A/B control (--crn 0 vs N).
+    #[arg(long, default_value_t = 0)]
+    crn: usize,
 }
 
 /// Play one full game seeded by `seed` and return true iff the AI wins.
@@ -107,6 +114,9 @@ fn play_one_game(args: &Args, seed: u64) -> bool {
     mcts.set_prior(args.c_puct, args.prior_alpha);
     if args.uniform_root > 0.0 {
         mcts.set_uniform_root(Some(args.uniform_root));
+    }
+    if args.crn > 0 {
+        mcts.set_crn(Some(args.crn));
     }
 
     loop {

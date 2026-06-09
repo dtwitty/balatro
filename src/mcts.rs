@@ -381,6 +381,7 @@ fn playout(
     greedy: bool,
     counters: &mut LocalCounters,
     rng: &mut WyRand,
+    scenario: Option<u64>,
 ) -> f64 {
     loop {
         match state.outcome() {
@@ -413,7 +414,10 @@ fn playout(
             }
             state.legal_moves().next().expect("undecided state has a move")
         };
-        state = state.apply_move(mv, rng);
+        state = match scenario {
+            Some(s) => state.apply_move_crn(mv, s),
+            None => state.apply_move(mv, rng),
+        };
     }
 }
 
@@ -424,7 +428,7 @@ fn playout(
 /// re-deriving it. Per-call counters are discarded.
 pub fn greedy_rollout_value(state: &BalatroState, rng: &mut WyRand) -> f64 {
     let mut counters = LocalCounters::default();
-    playout(*state, true, &mut counters, rng)
+    playout(*state, true, &mut counters, rng, None)
 }
 
 /// Leaf evaluator for newly expanded nodes (055 option D). `lambda` is the
@@ -462,6 +466,7 @@ impl LeafEval<'_> {
         greedy: bool,
         counters: &mut LocalCounters,
         rng: &mut WyRand,
+        scenario: Option<u64>,
     ) -> f64 {
         match self.model {
             Some(m) if self.lambda < 1.0 => {
@@ -469,12 +474,12 @@ impl LeafEval<'_> {
                 if self.lambda <= 0.0 {
                     net
                 } else {
-                    let roll = playout(state, greedy, counters, rng);
+                    let roll = playout(state, greedy, counters, rng, scenario);
                     (1.0 - self.lambda) * net + self.lambda * roll
                 }
             }
             // No model, or λ = 1: the exact master rollout path.
-            _ => playout(state, greedy, counters, rng),
+            _ => playout(state, greedy, counters, rng, scenario),
         }
     }
 }
@@ -627,6 +632,7 @@ fn simulate<'h>(
     mode: PriorMode<'_>,
     is_root: bool,
     rng: &mut WyRand,
+    scenario: Option<u64>,
 ) -> f64 {
     match state.outcome() {
         Outcome::Win | Outcome::Loss => return state.terminal_reward(),
@@ -695,7 +701,7 @@ fn simulate<'h>(
                 counters.instant_wins += 1;
                 return 1.0;
             }
-            return leaf.eval(state, greedy, counters, rng);
+            return leaf.eval(state, greedy, counters, rng, scenario);
         }
         Visit::Select(node) => node,
     };
@@ -769,8 +775,11 @@ fn simulate<'h>(
     let sel_stats = find(&node, &selected).expect("selected must exist");
     sel_stats.visits.fetch_add(vloss, Ordering::Relaxed);
 
-    let next_state = state.apply_move(selected, rng);
-    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, greedy, leaf, mode, false, rng);
+    let next_state = match scenario {
+        Some(s) => state.apply_move_crn(selected, s),
+        None => state.apply_move(selected, rng),
+    };
+    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, greedy, leaf, mode, false, rng, scenario);
 
     // Undo virtual loss and apply the real result. The reward is accumulated as
     // fixed point (`round(reward * REWARD_SCALE)`); for the 0/1 off-arm this is
@@ -825,6 +834,13 @@ pub struct MonteCarloTreeSearch {
     /// PUCT + FPU=parent-Q with a uniform `1/M` prior (UCB1 below). No learned
     /// signal; lowest precedence (overridden by `root_teacher`/`prior_cfg`).
     uniform_root: Option<f64>,
+    /// 059 — common-random-numbers / determinization. `Some(M)` runs the search
+    /// over a fixed pool of `M` shared draw scenarios so sibling-move estimates
+    /// are coupled (variance reduction for the ~0.002 win-prob Q-gaps). `None`
+    /// (default) ⇒ today's independent per-sim stochastic draws (byte-identical
+    /// to master). `M` is the bias↔variance knob: small M ⇒ strong coupling but
+    /// determinization (strategy-fusion) bias; large M ⇒ approaches stochastic.
+    crn: Option<usize>,
     verbose: bool,
     /// When true, runs all sims on a single thread (preserves
     /// per-seed determinism for `play-many`).
@@ -852,6 +868,7 @@ impl MonteCarloTreeSearch {
             prior_cfg: None,
             root_teacher: None,
             uniform_root: None,
+            crn: None,
             verbose: false,
             single_threaded: false,
             last_search_stats: SearchStats::default(),
@@ -921,6 +938,17 @@ impl MonteCarloTreeSearch {
     /// no learned signal. `None` (default) ⇒ plain UCB1 root. Lowest precedence.
     pub fn set_uniform_root(&mut self, c_puct: Option<f64>) {
         self.uniform_root = c_puct;
+    }
+
+    /// 059 — enable common-random-numbers / determinization. `Some(M)` (M ≥ 1)
+    /// runs the search over a fixed pool of `M` shared draw scenarios so sibling
+    /// moves are compared on the same sampled futures; `None`/`Some(0)` ⇒ the
+    /// default independent stochastic draws (byte-identical to master).
+    pub fn set_crn(&mut self, m: Option<usize>) {
+        self.crn = match m {
+            Some(0) => None,
+            other => other,
+        };
     }
 
     pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize, seed: u64) -> BalatroMove {
@@ -1030,6 +1058,17 @@ impl MonteCarloTreeSearch {
             },
         };
 
+        // 059 — build the shared CRN scenario pool ONCE, deterministically from
+        // the search seed, so every worker and (statistically) every root move is
+        // evaluated against the SAME `M` draw worlds — that shared evaluation is
+        // what couples sibling-move estimates. `None` ⇒ stochastic master path.
+        // `Option<&[u64]>` is `Copy`, so the parallel closures capture it freely.
+        let crn_pool_vec: Option<Vec<u64>> = self.crn.map(|m| {
+            let mut r = WyRand::new(seed ^ 0xC121_5EED_C0DE_0059);
+            (0..m.max(1)).map(|_| r.rand()).collect()
+        });
+        let crn_pool: Option<&[u64]> = crn_pool_vec.as_deref();
+
         // Each worker grabs ONE `Member` (its own bump arena) and reuses it
         // across all of its simulations — `herd.get()` locks the pool, so it
         // must be amortized, never called per node. One rayon task per worker
@@ -1048,9 +1087,10 @@ impl MonteCarloTreeSearch {
                     for (seed, sims) in worker_seeds.into_iter().zip(per_thread) {
                         let mut local = LocalCounters::default();
                         let mut rng = WyRand::new(seed);
-                        for _ in 0..sims {
+                        for k in 0..sims {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng);
+                            let scenario = crn_pool.map(|p| p[k % p.len()]);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);
@@ -1063,9 +1103,10 @@ impl MonteCarloTreeSearch {
                             let member = herd.get();
                             let mut local = LocalCounters::default();
                             let mut rng = WyRand::new(seed);
-                            for _ in 0..sims {
+                            for k in 0..sims {
                                 let mut sim_rng = WyRand::new(rng.rand());
-                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng);
+                                let scenario = crn_pool.map(|p| p[k % p.len()]);
+                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario);
                                 local.sims += 1;
                             }
                             local.flush_into(&counters);
@@ -1078,10 +1119,13 @@ impl MonteCarloTreeSearch {
                     for seed in worker_seeds {
                         let mut local = LocalCounters::default();
                         let mut rng = WyRand::new(seed);
+                        let mut k = 0usize;
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng);
+                            let scenario = crn_pool.map(|p| p[k % p.len()]);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario);
                             local.sims += 1;
+                            k += 1;
                         }
                         local.flush_into(&counters);
                     }
@@ -1090,10 +1134,13 @@ impl MonteCarloTreeSearch {
                         let member = herd.get();
                         let mut local = LocalCounters::default();
                         let mut rng = WyRand::new(seed);
+                        let mut k = 0usize;
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng);
+                            let scenario = crn_pool.map(|p| p[k % p.len()]);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario);
                             local.sims += 1;
+                            k += 1;
                         }
                         local.flush_into(&counters);
                     });

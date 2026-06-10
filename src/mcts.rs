@@ -22,6 +22,7 @@ use ordered_float::OrderedFloat;
 use rand::RngCore;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 // 040: bumpalo-herd is a thread-safe pool of bump arenas. Each worker grabs
 // one `Member` (a private `Bump`); allocations carry the herd's lifetime
@@ -268,23 +269,158 @@ impl PriorMode<'_> {
     }
 }
 
+/// 063 — progressive widening on the move dimension. The selection loop is
+/// restricted to the first `m(N) = clamp(ceil(k·N^α), 1, num_children)` children
+/// in a per-node order; this struct sets that order and schedule. `Off` (default)
+/// ⇒ all children eligible in legal-move order ⇒ **byte-identical to master**.
+#[derive(Clone, Copy)]
+enum WideningMode {
+    /// All children eligible; legal-move order. Byte-identical master.
+    Off,
+    /// Per-node seeded-random child order (never systematically excludes a move).
+    Random,
+    /// Class-balanced order: best play, best discard, 2nd play, … (plays by
+    /// `score_hand`; discards by isolated-chaff count = 060's smart-discard idea).
+    Heuristic,
+}
+
+#[derive(Clone, Copy)]
+pub struct WideningConfig {
+    mode: WideningMode,
+    k: f64,
+    alpha: f64,
+}
+
+impl Default for WideningConfig {
+    fn default() -> Self {
+        // Off ⇒ the selection loop sees all children in legal-move order.
+        Self { mode: WideningMode::Off, k: 2.0, alpha: 0.5 }
+    }
+}
+
+impl WideningConfig {
+    /// Byte-identical-master widening (all children eligible). Same as `default`.
+    pub fn off() -> Self {
+        Self::default()
+    }
+    /// Per-node random child order with schedule `m(N)=ceil(k·N^α)`.
+    pub fn random(k: f64, alpha: f64) -> Self {
+        Self { mode: WideningMode::Random, k, alpha }
+    }
+    /// Class-balanced heuristic child order with schedule `m(N)=ceil(k·N^α)`.
+    pub fn heuristic(k: f64, alpha: f64) -> Self {
+        Self { mode: WideningMode::Heuristic, k, alpha }
+    }
+
+    /// Eligible-child count `m(N)` for a node with `n` children at `total_visits`.
+    /// `Off` ⇒ `n` (all). Monotonically non-decreasing in `total_visits`.
+    #[inline]
+    fn eligible(&self, total_visits: u32, n: usize) -> usize {
+        match self.mode {
+            WideningMode::Off => n,
+            _ => ((self.k * (total_visits as f64).powf(self.alpha)).ceil() as usize).clamp(1, n),
+        }
+    }
+}
+
+/// How reasonable a discard is as a *candidate to consider* (063 heuristic arm):
+/// the number of thrown cards that are isolated chaff — not part of a flush
+/// (suit ≥ 3 in hand) or pair (rank ≥ 2) draw. Higher ⇒ throws junk, keeps draws.
+/// Reuses 060's smart-discard signal in the role it is suited for (which discards
+/// to look at), not as a rollout policy.
+#[inline]
+fn discard_reasonableness(hand: CardSet, thrown: CardSet) -> i32 {
+    let hr = hand.rank_histogram();
+    let hs = hand.suit_histogram();
+    let mut score = 0i32;
+    for c in thrown.iter() {
+        let connected = hs[c.suit() as usize] >= 3 || hr[c.rank() as usize] >= 2;
+        if connected {
+            score -= 1; // throwing a draw card is bad
+        } else {
+            score += 1; // throwing isolated chaff is good
+        }
+    }
+    score
+}
+
+/// Order the legal moves of `state` per the widening mode (063). `Off` returns
+/// `None` (caller keeps the zero-Vec legal-move-order fast path); the other modes
+/// return the reordered move list. Determinism: `Random` seeds from a stable hash
+/// of `state`, so a node's order is fixed across its lifetime and reproducible.
+fn widened_move_order(state: &BalatroState, mode: WideningMode) -> Option<Vec<BalatroMove>> {
+    match mode {
+        WideningMode::Off => None,
+        WideningMode::Random => {
+            let mut moves: Vec<BalatroMove> = state.legal_moves().collect();
+            let mut h = rustc_hash::FxHasher::default();
+            state.hash(&mut h);
+            let mut rng = WyRand::new(h.finish());
+            // Fisher–Yates.
+            for i in (1..moves.len()).rev() {
+                let j = (rng.next_u64() % (i as u64 + 1)) as usize;
+                moves.swap(i, j);
+            }
+            Some(moves)
+        }
+        WideningMode::Heuristic => {
+            let mut plays: Vec<(BalatroMove, i64)> = Vec::new();
+            let mut discards: Vec<(BalatroMove, i64)> = Vec::new();
+            for m in state.legal_moves() {
+                match m {
+                    BalatroMove::Play(h) => plays.push((m, crate::game::score_hand(h) as i64)),
+                    BalatroMove::Discard(d) => {
+                        discards.push((m, discard_reasonableness(state.hand, d) as i64))
+                    }
+                }
+            }
+            // Best first within each class.
+            plays.sort_by(|a, b| b.1.cmp(&a.1));
+            discards.sort_by(|a, b| b.1.cmp(&a.1));
+            // Interleave: play, discard, play, discard, … then the remainder.
+            let mut out = Vec::with_capacity(plays.len() + discards.len());
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < plays.len() || j < discards.len() {
+                if i < plays.len() {
+                    out.push(plays[i].0);
+                    i += 1;
+                }
+                if j < discards.len() {
+                    out.push(discards[j].0);
+                    j += 1;
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
 /// Build a node in the worker's arena: one bump allocation for the children
 /// slice (filled directly from the legal-move iterator, no intermediate
 /// `Vec`) and one for the node itself. `alloc_slice_fill_iter` needs an exact
 /// length, so `ExactMoves` carries the O(1) move count. Returns `&'h Node`,
 /// valid for the whole search (the arena only grows until it is dropped).
+///
+/// 063: when `widening.mode != Off`, the children are emitted in the widening
+/// order (`widened_move_order`); the eligible-prefix restriction is applied later
+/// at selection. `Off` keeps the zero-`Vec` legal-move-order fast path.
 #[inline]
 fn new_node<'h>(
     member: &Member<'h>,
     state: &BalatroState,
     node_prior: NodePrior<'_>,
+    widening: WideningConfig,
 ) -> &'h Node<'h> {
-    let moves = ExactMoves {
-        inner: state.legal_moves(),
-        remaining: legal_move_count(state),
+    let children: &'h [(BalatroMove, AtomicStats)] = match widened_move_order(state, widening.mode) {
+        Some(ordered) => member.alloc_slice_fill_iter(ordered.into_iter().map(|m| (m, AtomicStats::new()))),
+        None => {
+            let moves = ExactMoves {
+                inner: state.legal_moves(),
+                remaining: legal_move_count(state),
+            };
+            member.alloc_slice_fill_iter(moves.map(|m| (m, AtomicStats::new())))
+        }
     };
-    let children: &'h [(BalatroMove, AtomicStats)] =
-        member.alloc_slice_fill_iter(moves.map(|m| (m, AtomicStats::new())));
     // 028/043: winning-play verdict, computed once from the just-built children.
     let score_needed = state.target_score.saturating_sub(state.score);
     let min_winning_size = crate::hand_lut::min_winning_play_size(score_needed);
@@ -633,6 +769,7 @@ fn simulate<'h>(
     is_root: bool,
     rng: &mut WyRand,
     scenario: Option<u64>,
+    widening: WideningConfig,
 ) -> f64 {
     match state.outcome() {
         Outcome::Win | Outcome::Loss => return state.terminal_reward(),
@@ -684,7 +821,7 @@ fn simulate<'h>(
                 Visit::Select(*o.get())
             }
             dashmap::mapref::entry::Entry::Vacant(v) => {
-                let n = new_node(member, &state, mode.node_prior(is_root));
+                let n = new_node(member, &state, mode.node_prior(is_root), widening);
                 v.insert(n);
                 Visit::Expand(n)
             }
@@ -746,7 +883,12 @@ fn simulate<'h>(
     let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
     let mut best_nh: Option<(BalatroMove, OrderedFloat<f64>)> = None;
     let mut hopeless_count = 0u64;
-    for (i, (m, s)) in node.children.iter().enumerate() {
+    // 063: progressive widening — only the first `m` children (in this node's
+    // widening order) are eligible for selection. `Off` ⇒ `m == len` ⇒ the full
+    // slice, byte-identical to master. Newly-eligible unvisited children still
+    // score `+∞` and get tried once as `m` grows with visits.
+    let eligible = widening.eligible(total_visits, node.children.len());
+    for (i, (m, s)) in node.children.iter().enumerate().take(eligible) {
         let (v, w) = s.load();
         let score = match puct {
             Some((priors, c_puct)) => {
@@ -779,7 +921,7 @@ fn simulate<'h>(
         Some(s) => state.apply_move_crn(selected, s),
         None => state.apply_move(selected, rng),
     };
-    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, greedy, leaf, mode, false, rng, scenario);
+    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, greedy, leaf, mode, false, rng, scenario, widening);
 
     // Undo virtual loss and apply the real result. The reward is accumulated as
     // fixed point (`round(reward * REWARD_SCALE)`); for the 0/1 off-arm this is
@@ -841,6 +983,9 @@ pub struct MonteCarloTreeSearch {
     /// to master). `M` is the bias↔variance knob: small M ⇒ strong coupling but
     /// determinization (strategy-fusion) bias; large M ⇒ approaches stochastic.
     crn: Option<usize>,
+    /// 063 — progressive widening on the move dimension. Default `Off` ⇒ the
+    /// selection loop sees all children in legal-move order, byte-identical master.
+    widening: WideningConfig,
     verbose: bool,
     /// When true, runs all sims on a single thread (preserves
     /// per-seed determinism for `play-many`).
@@ -869,6 +1014,7 @@ impl MonteCarloTreeSearch {
             root_teacher: None,
             uniform_root: None,
             crn: None,
+            widening: WideningConfig::default(),
             verbose: false,
             single_threaded: false,
             last_search_stats: SearchStats::default(),
@@ -949,6 +1095,14 @@ impl MonteCarloTreeSearch {
             Some(0) => None,
             other => other,
         };
+    }
+
+    /// 063 — configure progressive widening. `mode` selects the child-ordering
+    /// (off/random/heuristic); `k`,`alpha` set the schedule `m(N)=ceil(k·N^α)`.
+    /// `WideningConfig::off()` (the default) restores the byte-identical master
+    /// selection over all children.
+    pub fn set_widening(&mut self, cfg: WideningConfig) {
+        self.widening = cfg;
     }
 
     pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize, seed: u64) -> BalatroMove {
@@ -1034,6 +1188,7 @@ impl MonteCarloTreeSearch {
         let hcfg = self.hopeless_config;
         let vloss = self.virtual_loss;
         let greedy = self.greedy_rollout;
+        let widening = self.widening;
         // 055 option D leaf evaluator. With no model (or λ=1) this is the master
         // pure-rollout leaf and the search is byte-identical to pre-055. `Copy`,
         // so every worker shares the borrow of the (immutable) value model.
@@ -1090,7 +1245,7 @@ impl MonteCarloTreeSearch {
                         for k in 0..sims {
                             let mut sim_rng = WyRand::new(rng.rand());
                             let scenario = crn_pool.map(|p| p[k % p.len()]);
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario, widening);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);
@@ -1106,7 +1261,7 @@ impl MonteCarloTreeSearch {
                             for k in 0..sims {
                                 let mut sim_rng = WyRand::new(rng.rand());
                                 let scenario = crn_pool.map(|p| p[k % p.len()]);
-                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario);
+                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario, widening);
                                 local.sims += 1;
                             }
                             local.flush_into(&counters);
@@ -1123,7 +1278,7 @@ impl MonteCarloTreeSearch {
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
                             let scenario = crn_pool.map(|p| p[k % p.len()]);
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario, widening);
                             local.sims += 1;
                             k += 1;
                         }
@@ -1138,7 +1293,7 @@ impl MonteCarloTreeSearch {
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
                             let scenario = crn_pool.map(|p| p[k % p.len()]);
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario, widening);
                             local.sims += 1;
                             k += 1;
                         }

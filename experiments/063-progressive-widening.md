@@ -1,8 +1,10 @@
 # 063 — Progressive widening on the move dimension
 
-**Status**: DESIGNED — not yet implemented. (Context will be compacted before
-implementation; this doc is the complete spec so the build is mechanical.)
-**Branch**: `exp/063-progressive-widening` (to be cut from `master`).
+**Status**: ✅ **CLOSED — NEUTRAL/NEGATIVE (2026-06-10).** Implemented, run, and
+refuted. At the 200K production budget all three arms are statistically identical
+in **both strength and wall-clock**; at 20K the cap actively *hurts* (random
+−12.5pp). Not a lever. Full results + verdict at the bottom of this doc.
+**Branch**: `exp/063-progressive-widening` (cut from `master`).
 **Baseline**: in-binary control arm (`--widening off`), byte-identical to master.
 **Learning posture**: 🚫 / 🔧 — no learning. The "heuristic" arm uses a fixed
 ordering (and reuses 060's smart-discard scorer); no model, no training loop.
@@ -176,3 +178,59 @@ Schedule sweep (k,α) run only on the arm/target that shows signal, to bound cos
   heuristic arm.
 - `SearchStats` / `tree_nodes` plumbing → the depth/nodes-per-sim mechanism check.
 - `--single-threaded-mcts` byte-repro harness → the parity check + E1.
+
+---
+
+## Results (2026-06-10) — CLOSED NEUTRAL/NEGATIVE
+
+All single-threaded MCTS, byte-repro per seed. `off` is the in-batch control
+(byte-identical to master). k=2, α=0.5.
+
+### t800 (decisive table)
+
+| Arm | 20K sims, N=400 | 200K sims, N=300 | 200K wall-clock |
+|---|---|---|---|
+| `off` (control) | **0.7800** [.7368,.8178] | **0.7967** [.7475,.8383] | 692 s |
+| `random` | 0.6550 [.6071,.6999] | 0.8000 [.7511,.8413] | 690 s |
+| `heuristic` | 0.7850 [.7421,.8224] | 0.7967 [.7475,.8383] | 707 s |
+
+### t1200 (200K confirmation) — SKIPPED (by decision, 2026-06-10)
+
+Not run. The t800 table is decisive on both axes (strength *and* wall-clock), and
+the refuted mechanism — the UCB child-scan is not the per-sim bottleneck — is
+**target-independent**, so a t1200 triple could only confirm, not flip. Spending
+~35 min of wall-clock to restate a settled negative is not worth it.
+
+### Verdict
+
+**Both halves of the hypothesis fail at the production budget.**
+
+1. **No strength change at 200K.** All three arms = 0.797–0.800 with fully
+   overlapping CIs. Widening did not "buy depth that converts." Consistent with §0:
+   at 200K the tree is already deep enough that the marginal interior node does not
+   change the root decision.
+2. **No wall-clock win — the perf rationale is refuted.** The pretext was "cap
+   eligible children ⇒ fewer UCB evaluations per descent ⇒ faster sims." Observed
+   wall-clock is identical (690/692/707 s). **Per-sim cost lives in the
+   rollout/draw, not the UCB child-scan**, so narrowing the scan buys nothing.
+   `heuristic` is even ~2% *slower* from its per-node Vec-build+sort. (Direct,
+   useful input for R6: do **not** optimize the child scan.)
+3. **At low budget (20K) the cap actively HURTS.** `random` −12.5pp, CIs disjoint
+   from control. The tail is **not** junk — with few sims, good moves live in the
+   un-prioritized tail and randomly capping starves them. `heuristic` ordering
+   compensates the cap back to neutral but never beats it.
+
+**Pre-registered interpretation hit #3** ("random < control ⇒ the cap itself costs
+us; the tail isn't junk") — which **retroactively confirms the R4 demotion**:
+dominance/action-elimination expands then prunes the tail, but the tail contains
+good moves, so it cannot be a net win either. One clean negative closes two lines.
+
+**No (k,α) sweep, no further arms.** No arm shows positive 200K signal, so there is
+nothing to sweep toward — smaller k/α only caps harder (→ the 20K harm); larger →
+`off`. The mechanism (child-scan isn't the bottleneck) is target-independent, so
+t1200 is a formality, not a chance to flip the verdict.
+
+**Disposition.** Not adopted. `WideningConfig` defaults to `Off` (byte-identical
+master), so the code is inert dead-weight kept on this branch for the record; do
+**not** merge to master. The R3 "smaller, exacter tree" thesis is closed: you can
+make the tree narrower but it neither speeds up nor strengthens at 200K.

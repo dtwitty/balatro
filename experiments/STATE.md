@@ -125,35 +125,41 @@ draw trajectory per sim, no cheating determinization, no information sets — so
 - ❌ Rollout-policy improvement, learned or hand-tuned (060/061/062) — caps out
   as a low-budget-only effect.
 - ❌ Variance-reduction by sibling-draw coupling as currently formulated (059).
+- ❌ **Smaller/exacter tree — progressive widening (063) + dominance (R4).** 063
+  is neutral on strength *and* wall-clock at 200K, and the move tail is not junk
+  (random capping hurts at low sims). The child-scan is not the per-sim bottleneck;
+  the rollout/draw is. This retires both R3 and R4.
 - ⚠️ ISMCTS / determinization — solves a problem we don't have.
 
-**Live — the non-learning structural frontier (none yet tested):**
-- **Tree shape:** progressive widening (cap expanded moves by parent visits).
-- **Move-set:** dominance pruning (never expand strictly-dominated moves).
-- **Exactness:** backward induction on the closed-form endgame layer.
-- **Throughput:** close the multi-thread efficiency gap (only ~3.6× of 14 cores
-  effective at t800; DashMap shard contention suspected) — *more sims is the one
-  lever that reliably converts to strength at production scale*, since rollout
-  quality washes out but sim count does not.
+**Live — what's actually left:**
+- **Throughput (R6):** close the multi-thread efficiency gap (~3.6× of 14 cores
+  effective at t800; DashMap shard contention suspected). More sims is the one
+  lever that doesn't wash out — **but the slope is shallow** (t800 10× sims =
+  +1.7pp), so R6's ~2× ≈ +0.5pp. **Gated on F1.**
+- **Ceiling characterization (F1/F2):** measure whether *any* lever (perf
+  included) can still pay before building one.
 
 ---
 
 ## 5. Best next move
 
-The highest-confidence reasoning: **at the 200K production budget, the only
-things that reliably move win-rate are (a) more effective sims and (b) a smaller,
-exacter tree to spend them on** — because we have *measured* that better leaves
-and better move-ranking don't. That points at two complementary, low-risk,
-non-learning bets that **compound**:
+After five sub-lines, every "be cleverer about *which* move or *how* to score a
+leaf" lever has died for the same §0 reason: at 200K the bottleneck is **sample
+count against draw variance**, not cleverness. The only constructive lever left is
+**more effective sims (R6 perf)** — but even that is marginal on the measured curve
+(10× sims bought +1.7pp at t800; R6's realistic 2× ≈ +0.5pp, at the edge of noise).
 
-1. **Shrink the tree the search has to cover** (dominance pruning + progressive
-   widening) so each surviving move gets more draw samples — directly attacks the
-   "436 moves × draw fan-out forces a wide shallow sweep" problem that 057 showed
-   persists even at 200K.
-2. **Convert idle cores into sims** (multi-thread efficiency) so the same
-   wall-clock buys a deeper search everywhere.
+**So the next move is to measure the ceiling, not chase a lever.** Two cheap,
+decisive experiments (full spec in `ROADMAP.md` → *Frontier*):
 
-Recommended lead: **dominance pruning (R4)** — it is simultaneously a strength
-lever (more sims/move) and a pure-perf win (smaller UCB loop), it's cheap and
-low-risk, and it compounds with both widening and the throughput work. See
-`ROADMAP.md` for the full tiering and the option menu.
+1. **F1 — sim-budget sensitivity at t1200** (the only target with headroom, ~52%):
+   run 20K/60K/200K/600K. Flat by 200K ⇒ more sims is futile ⇒ R6 not worth it.
+   Still climbing ⇒ R6 has real headroom. One overnight run.
+2. **F2 — dead-deal oracle:** re-run each *loss* at a huge budget; the fraction
+   that flip is the entire remaining headroom across all levers. Diagnostics hint
+   the bot "barely blunders," so expect it small.
+
+**Disposition.** If F1 is flat and F2 is small, the honest conclusion is that the
+bot is at the game's achievable ceiling: **close the strength program** and redirect
+effort to the north-star tooling/perf for its own sake. Only build R6 if F1 shows
+the sim curve is still climbing at the production budget.

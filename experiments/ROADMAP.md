@@ -1,129 +1,141 @@
 # Experiment roadmap (strength)
 
-**Written 2026-06-09**, after the learning line closed (`POSTMORTEM-learning.md`).
-This is the prioritized list of **strength** experiments (not pure-perf — those
-live in `README.md`'s performance backlog). Ordering is by expected win-rate
-return, and every item is tagged with its **learning posture**.
+**Written 2026-06-09, refreshed 2026-06-10** after the rollout sub-line closed
+(059–062). This is the prioritized list of **strength** experiments. Ordering is
+by expected win-rate return; every item carries its **learning posture**. See
+`STATE.md` for the full synthesis and `POSTMORTEM-learning.md` for the learning
+line in depth.
 
 ## The lesson that sets the priority
 
-The measured structural finding (`POSTMORTEM-learning.md` §0): **outcome variance
-is dominated by the card draw, and among the good moves the value gap is ~0.002
-win-prob.** Therefore:
+Measured structural finding (`POSTMORTEM-learning.md` §0): **outcome variance is
+dominated by the card draw, and among the good moves the value gap is ~0.002
+win-prob.** Across two full sub-lines we have now also established:
 
-- **Levers that attack chance-evaluation quality and variance win.** The only
-  adopted strength change in the whole line — greedy rollout (052/053, +21..+33pp
-  t800) — is exactly this.
-- **Levers that attack move-ranking lose** (033/055/056/058), because picking
-  among near-tied good moves buys ~nothing and confident-wrong ranking erodes
-  load-bearing breadth.
+- **Learning is closed on both axes** — move-ranking (033/056/058) and
+  leaf-value (047/055) are structurally capped at production scale.
+- **Rollout-policy quality is a low-budget-only lever** (059 neutral, 060 small
+  high-sim-only, 061 fails wall-clock, 062 distill *refuted*). It washes out by
+  ~20K sims; it is not a 200K-budget lever. *Root-optimal ≠ rollout-optimal.*
 
-So the roadmap below leads with **variance reduction, rollout quality, and
-tree-size control**, and treats learning as a *supporting* tool aimed at
-evaluation — never again as a root move-prior or leaf-value replacement for
-strength.
+So Tier 1 (variance reduction + rollout quality) is **exhausted**. The live
+frontier is **non-learning structural** work: a smaller, exacter tree, and more
+effective sims to spend on it.
 
-**Learning tags:**
-🚫 = no learning (and should stay that way) · 🔧 = non-learning core, *could* be
-extended with learning · 🧠 = learning is the core bet, but aimed at the
-*evaluation* lever (not move-ranking), so it escapes the §0 headwind.
+**Learning tags:** 🚫 = no learning (and should stay that way) · 🔧 = non-learning
+core, *could* be extended with learning later.
 
 ---
 
-## Tier 1 — attack the measured bottleneck (draw variance)
+## CLOSED — Tier 1 (variance reduction + rollout quality)
 
-### R1. Common Random Numbers / paired-draw evaluation 🔧→🧠
-**Hypothesis.** Sibling moves at a node are currently each evaluated against
-*independently* sampled futures, so the variance of their *difference* is huge —
-exactly why resolving a 0.002 Q-gap takes a fortune in sims. Evaluate competing
-moves against the **same** sampled draw futures (common random numbers /
-antithetic variates) so the variance of the *comparison* collapses and selection
-sharpens for the same budget.
-**Mechanism.** Attacks draw variance directly — the #1 measured bottleneck. CRN
-is textbook for ranking-under-common-noise; nothing in the engine does it today
-(per-sim `WyRand` is independent across siblings).
-**Why #1.** Highest expected return, non-learning first cut, novel for this
-engine, and it targets the thing §0 says actually limits us.
-**Design risks.** The transposition tree keys by state and resolves draws via
-per-sim RNG; coordinating shared draw tapes across siblings without breaking the
-DashMap transposition model is the real work. Prototype on a single node's
-children before threading it through `simulate`.
-**Learning extension (🧠).** A learned **control variate** (baseline value
-subtracted inside the estimator — reusing 055's `value_model`/`cheap_model`
-infra, but as a *baseline*, not the estimator) compounds the variance reduction.
-This is a learning role the 055 verdict does **not** kill (055 was about
-*replacing* the rollout).
+Kept for the record; do not re-open without new evidence.
 
-### R2. Better rollout policy beyond greedy (053) 🔧 / 🧠
-**Hypothesis.** Greedy "play your best hand, discard-aware" (053) was the big win
-but is myopic — it never plays for setup (e.g., discarding to fish a flush it can
-see forming). A smarter rollout (1-ply lookahead, or a learned cheap policy)
-gives a less-biased estimate of value under good play, improving every node's
-evaluation.
-**Mechanism.** Same lever as the proven 052/053 win (evaluation quality), pushed
-further.
-**Why high.** Directly extends the only thing that has ever worked. Bounded
-upside (greedy is already strong) but low risk.
-**Gate.** Fixed **wall-clock**, not fixed sims — the rollout runs to terminal
-many times, so any per-ply cost (especially a 🧠 learned policy) must pay for
-itself in better evaluation. This is the 055 gate, applied to the rollout
-*policy* rather than a value replacement.
+- ~~**R1. Common Random Numbers**~~ 🔧 — built (059), **NEUTRAL**. Coupling
+  sibling draws didn't beat independent sampling. The 0.002 Q-gap is not resolved
+  by variance reduction at the budgets tested.
+- ~~**R2. Better rollout policy beyond greedy**~~ 🔧/🧠 — **CLOSED** across
+  060 (smart-discard, +1–3.5pp high-sim only, unmerged), 061 (learned rollout,
+  fails wall-clock gate), 062 (teacher-distilled rule, *hurt* −9.7pp @2000 sims).
+  Lesson: a rollout needs a good *estimator*, not a good *player*; greedy already
+  is one. No rollout-policy change is a production-budget strength lever.
 
 ---
 
-## Tier 2 — tame the 436×draw tree
+## Tier 1′ (now leading) — a smaller, exacter tree
 
-### R3. Progressive widening on the move dimension 🔧
-**Hypothesis.** With ~436 moves × draw fan-out, low-budget search force-visits
-every move once before it can exploit (057: even at 200K sims it still touches
-all ~404 legal moves). Cap the number of expanded moves as a function of parent
-visits (progressive widening), ordering candidates by the cheap `action_score`
-heuristic, so budget concentrates on plausible moves and each gets more draw
-samples.
-**Mechanism.** Shrinks the effective tree → more draws averaged per surviving
-move → lower-variance comparisons (compounds R1). Flagged as the next lever in
-the `rollout-tree-split-054` memory.
-**Learning posture.** Keep the widening *order* heuristic — §0 says move-ordering
-value is thin, so a learned ordering is not worth the inference cost. 🚫 on the
-ordering net specifically.
+### R3. Progressive widening on the move dimension 🔧  ← **recommended lead → exp 063**
+**Hypothesis.** With ~436 moves × draw fan-out, the search fans out 436-wide at
+every *interior* node before it can go deep. Cap expanded children at
+`m(N) = ⌈k·N^α⌉` of parent visits `N`, so budget concentrates and the tree gets
+**deeper** for the same sims.
+**Mechanism — corrected.** The win is at **interior** nodes, *not* the root: with
+α≈0.5 the root at 200K visits has `√200000 > 436`, so it expands everything
+anyway (matches 057 touching all moves at 200K). Low-visit interior nodes are
+where the 436×436×… compounding lives, so widening **buys depth** — and depth, unlike
+rollout quality, does **not** wash out at the production budget.
+**Ordering — random first (the §0-correct default).** Move-ordering signal is
+*thin* (`action_score` hits the teacher's top move only 44%), so a confident
+heuristic risks the "sharper = worse" failure (systematically excluding a good
+move). **Random subsampling never systematically excludes.** So the ladder is:
+control (off) → random-√n → class-balanced heuristic (top-k plays by score + k
+"reasonable" discards, the latter reusing 060's smart-discard scorer in a role it
+*is* suited for: choosing which discards to consider).
+**Guards.** Keep the 028 instant-win scan over *all* children (a winning play can
+never be hidden); hopeless-pruning still runs on the eligible subset; control arm
+is byte-identical to master. 🚫 on any learned ordering.
+**Full design + arms + measurement:** `063-progressive-widening.md`.
 
-### R4. Dominance / move-set reduction (backlog P12) 🚫
-**Hypothesis.** Many of the 436 moves are dominated (a Pair play when the same
-cards make Trips; a strict subset of an already-enumerated Flush). Prune them in
-`legal_moves`. Fewer moves → more sims per move → better draw averaging, **and**
-a pure-perf win (smaller UCB loop).
-**Mechanism.** Strength *and* perf in one; concentrates visits without any model.
-**Why here.** Cheap, low-risk, compounds R1/R3. Already scoped as P12 in
-`README.md`.
+### R4. ~~Dominance / move-set reduction~~ → action elimination (demoted, likely subsumed) 🚫
+**Why demoted.** Syntactic dominance is **empty** here: distinct moves always
+differ in retained cards and/or draw count, so neither dominates under the draw
+fan-out (a Pair kept now can become Quads after the draw — Trips does *not*
+dominate it). The only valid definition is **empirical** — a paired hypothesis
+test showing move A's rollout value ≥ B's (action elimination / best-arm racing).
+But (a) we already run **hopeless pruning** (Wilson UB < 0.01), an absolute-
+threshold version that kills the blunder tail; (b) a *relative* test only adds
+value among **good-vs-good** pairs, separated by **0.002 win-prob (§0)** — an
+unaffordable sample count, and CRN (the natural variance-reducer for the paired
+test) was **neutral (059)**. And **elimination expands the tail then prunes it,
+while widening never expands it** — widening dominates on cost. Revisit only if
+063 shows the tail is genuinely costly *and* a cheap good-vs-good test appears.
 
 ---
 
-## Tier 3 — exploit the closed-form structure
+## Tier 2 — exploit closed-form structure
 
-### R5. Exact last-ply backward induction 🚫
-**Hypothesis.** On the final hand (no draws left, `hands_left == 1`), the optimal
-play is closed-form (play the highest-scoring legal hand vs the threshold).
-Backward-induct from this exact terminal layer instead of rolling it out. This is
-055's "option B" — the one non-variance mechanism we **never tested**.
-**Mechanism.** Removes rollout noise entirely at the layer where it is removable,
-exactly — a structural asset, no learning, no training loop.
-**Why lower.** Affects only the last ply, so bounded reach, but it is exact and
-cheap to try.
+### R5. Exact endgame backward induction 🚫
+**Hypothesis.** The 027 short-circuit already resolves the *final* hand exactly
+(`hands_left == 1 && discards_left == 0`). Push it back one or two plies: with few
+hands/discards left and the deck known, the value is computable by exact
+expectation over the (bounded) remaining draws instead of rolled out. 055's
+"option B" — the one non-variance mechanism never tested.
+**Mechanism.** Removes rollout noise *entirely* at the layers where it is exactly
+removable. No learning, no training loop.
+**Why lower — the collapse.** Tractable exact reach is basically *just* the last
+ply we already do (027). Adding one ply is `218 plays × C(deck,k)` draw outcomes
+(`C(40,5) ≈ 660K`/play, ~100M+ leaf evals/decision), and even if paid the 2-ply
+value reduces to **P(best drawn hand ≥ threshold)** — no closed form, so you
+estimate it by sampling draws, i.e. you've reinvented a focused rollout. So exact
+2-ply **either blows up or collapses into last-ply value estimation** — which is
+variance reduction, and **059 showed that neutral.** Defer unless a narrow,
+genuinely-exact sub-case (tiny remaining deck) is worth special-casing.
 
 ---
 
-## Explicitly de-prioritized (see `POSTMORTEM-learning.md`)
+## Tier 3 — throughput (perf that converts to strength)
 
-- ❌ **Learned root policy prior for strength** (033, 056, 058/ExIt) — three
-  independent negatives, structural cause in §0c. Do not revive without first
-  passing the §0c learnability test (target signal at the decisions that matter).
-- ❌ **Learned leaf value as a rollout *replacement* for strength** (047, 055) —
-  closed; move ranking is not bottlenecked by leaf-estimate quality.
-- ⚠️ **ISMCTS / determinization repair** — solves a problem we do not have
-  (no hidden adversarial info; the search already determinizes honestly per-sim).
+### R6. Close the multi-thread efficiency gap 🚫
+**Hypothesis.** `BASELINE.md` shows only **~3.6× of 14 cores** effective at t800
+(user/wall ratio) — the shared `DashMap` tree's shard contention and virtual-loss
+write traffic are the suspected bottleneck. Recovering even half the lost
+parallelism ≈ 2× effective sims at fixed wall-clock.
+**Mechanism.** *More effective sims is the one lever that reliably converts to
+strength at the 200K production budget* — rollout/leaf quality washes out, but
+sim count does not. Every position benefits; no model, no schedule.
+**Why a tier of its own.** It's a perf project (lives partly in `README.md`'s
+backlog), but unlike a pure micro-opt it has a *direct, measured* strength path,
+so it belongs on the strength roadmap. Higher engineering cost / higher ceiling
+than R4.
+**Approach.** Profile shard contention (per-shard hit counters), try sharded or
+lock-free child-stat updates, batch virtual-loss undo, or partition the tree by
+subtree across workers. Each is independently A/B-able on sims/sec then E1.
+
+---
+
+## Explicitly de-prioritized (see `POSTMORTEM-learning.md`, `STATE.md`)
+
+- ❌ Learned root policy prior for strength (033/056/058) — three negatives, one
+  structural cause (§0c). Needs a passing §0c learnability test to revive.
+- ❌ Learned leaf value as a rollout *replacement* (047/055) — closed.
+- ❌ Rollout-policy improvement, learned or hand-tuned (060/061/062) — low-budget
+  only; not a production lever.
+- ❌ CRN / sibling-draw coupling as formulated (059) — neutral.
+- ⚠️ ISMCTS / determinization — no hidden adversarial info; not the lever.
 
 ## How to run one
 
 Standard harness in `README.md` (worktree → S1/S2/E1 → compare). Strength items
-are judged by **E1 first** (and at **fixed wall-clock** when they add per-sim
-cost). Each item becomes an `NNN-slug.md` from `000-template.md` when picked up.
+are judged by **E1 at the 200K production budget** (and at **fixed wall-clock**
+when they change per-sim cost). Each item becomes an `NNN-slug.md` from
+`000-template.md` when picked up.

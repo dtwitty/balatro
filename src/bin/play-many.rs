@@ -12,7 +12,7 @@
 
 use balatro::game::{BalatroMove, BalatroState, Outcome};
 use balatro::low_level::CardSet;
-use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch};
+use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch, WideningConfig};
 use clap::Parser;
 use rand::RngCore;
 use rayon::prelude::*;
@@ -82,6 +82,21 @@ struct Args {
     /// approaches stochastic. Use as the in-binary A/B control (--crn 0 vs N).
     #[arg(long, default_value_t = 0)]
     crn: usize,
+
+    /// 063 — progressive widening on the move dimension. `off` (default) =
+    /// master (all children eligible). `random` = per-node random child order.
+    /// `heuristic` = class-balanced (top plays by score + reasonable discards).
+    /// Caps eligible children at ceil(k·N^alpha) of parent visits N.
+    #[arg(long, default_value = "off")]
+    widening: String,
+
+    /// 063 — widening schedule multiplier k in m(N)=ceil(k·N^alpha).
+    #[arg(long, default_value_t = 2.0)]
+    widening_k: f64,
+
+    /// 063 — widening schedule exponent alpha in m(N)=ceil(k·N^alpha).
+    #[arg(long, default_value_t = 0.5)]
+    widening_alpha: f64,
 }
 
 /// Play one full game seeded by `seed` and return true iff the AI wins.
@@ -118,6 +133,15 @@ fn play_one_game(args: &Args, seed: u64) -> bool {
     if args.crn > 0 {
         mcts.set_crn(Some(args.crn));
     }
+    // 063 — progressive widening. Default "off" leaves the byte-identical master
+    // selection over all children.
+    let widening = match args.widening.as_str() {
+        "off" => WideningConfig::off(),
+        "random" => WideningConfig::random(args.widening_k, args.widening_alpha),
+        "heuristic" => WideningConfig::heuristic(args.widening_k, args.widening_alpha),
+        other => panic!("unknown --widening {other:?} (want off|random|heuristic)"),
+    };
+    mcts.set_widening(widening);
 
     loop {
         match state.outcome() {

@@ -5,9 +5,10 @@
 //! wrapped by hyperfine so we can isolate the per-call cost of MCTS
 //! independent of how many turns a full game happens to need.
 
+use balatro::cli::{ExecConfig, SearchConfig};
 use balatro::game::BalatroState;
 use balatro::low_level::CardSet;
-use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch, DEFAULT_EXPLORATION_CONSTANT};
+use balatro::mcts::MonteCarloTreeSearch;
 use clap::Parser;
 use wyrand::WyRand;
 
@@ -36,8 +37,11 @@ struct Args {
     #[arg(long, default_value_t = 200_000, help = "MCTS simulations for the single call")]
     num_simulations: usize,
 
-    #[arg(long, default_value_t = DEFAULT_EXPLORATION_CONSTANT, help = "MCTS exploration constant")]
-    exploration_constant: f64,
+    #[command(flatten)]
+    search: SearchConfig,
+
+    #[command(flatten)]
+    exec: ExecConfig,
 
     #[arg(long, default_value_t = false, help = "Single-threaded search (for profiling)")]
     single_threaded: bool,
@@ -45,6 +49,12 @@ struct Args {
 
 fn main() {
     let args = Args::parse();
+
+    if let Err(e) = args.search.validate() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+    args.exec.install();
 
     let mut rng = WyRand::new(args.seed);
     let deck = CardSet::new_deck();
@@ -62,8 +72,8 @@ fn main() {
     );
 
     let mut mcts = MonteCarloTreeSearch::with_options(
-        args.exploration_constant,
-        HopelessConfig::default(),
+        args.search.exploration_constant,
+        args.search.hopeless_config(),
     );
     mcts.set_single_threaded(args.single_threaded);
 

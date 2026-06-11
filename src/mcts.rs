@@ -84,17 +84,6 @@ impl HopelessConfig {
         let d3 = 0.001308;
         t - (c0 + c1 * t + c2 * t * t) / (1.0 + d1 * t + d2 * t * t + d3 * t * t * t)
     }
-
-    /// Disabled hopeless pruning. Kept as part of the public API for tests
-    /// and downstream callers.
-    #[allow(dead_code)]
-    pub fn disabled() -> Self {
-        Self {
-            threshold: 0.0,
-            z_score: 0.0,
-            min_visits: u32::MAX,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +224,29 @@ fn discard_aware_greedy_move(state: &BalatroState) -> BalatroMove {
     BalatroMove::Play(best_hand)
 }
 
+/// Last-hand short-circuit (027): at `hands_left == 1 && discards_left == 0`
+/// the outcome is deterministic given the hand — some 5-card subset clears the
+/// gap (win) or none does (loss), with no draw left to change it. Returns the
+/// terminal reward, or `None` when this isn't the last-hand state. Bumps the
+/// caller's win/loss counters so the tree path (`simulate`) and the rollout
+/// path (`playout`) resolve it identically.
+#[inline]
+fn resolve_last_hand(state: &BalatroState, counters: &mut LocalCounters) -> Option<f64> {
+    if state.hands_left == 1 && state.discards_left == 0 {
+        let score_needed = state.target_score - state.score;
+        let mut it = state.hand.hands();
+        while let Some((_, sc)) = it.next_with_score() {
+            if sc >= score_needed {
+                counters.instant_wins += 1;
+                return Some(1.0);
+            }
+        }
+        counters.instant_losses += 1;
+        return Some(0.0);
+    }
+    None
+}
+
 /// Node-free playout to terminal from `state` (054), returning the terminal
 /// reward (1.0 win / 0.0 loss). Plays the discard-aware greedy policy (053) all
 /// the way down without allocating tree nodes — separating playout from tree
@@ -248,19 +260,8 @@ fn playout(mut state: BalatroState, counters: &mut LocalCounters, rng: &mut WyRa
             Outcome::Loss => return 0.0,
             Outcome::Undecided => {}
         }
-        // Last-hand short-circuit (027): the outcome is deterministic given the
-        // hand, so resolve it exactly instead of playing a final move.
-        if state.hands_left == 1 && state.discards_left == 0 {
-            let score_needed = state.target_score - state.score;
-            let mut it = state.hand.hands();
-            while let Some((_, sc)) = it.next_with_score() {
-                if sc >= score_needed {
-                    counters.instant_wins += 1;
-                    return 1.0;
-                }
-            }
-            counters.instant_losses += 1;
-            return 0.0;
+        if let Some(reward) = resolve_last_hand(&state, counters) {
+            return reward;
         }
         // A winning play, if one exists, is the max-score hand and clears
         // `per_hand_need`, so the greedy move takes it and wins next loop.
@@ -396,145 +397,143 @@ fn is_hopeless_atomic(
 }
 
 // ---------------------------------------------------------------------------
-// Simulate
+// Search — one simulation's worth of tree descent
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn simulate<'h>(
-    tree: &SharedTree<'h>,
-    member: &Member<'h>,
-    counters: &mut LocalCounters,
-    state: BalatroState,
+/// The search-invariant context threaded through a single worker's
+/// simulations: the shared tree, this worker's arena `Member`, and the tuned
+/// constants (`c`, hopeless config, virtual loss). Built once per worker in
+/// `best_move_impl`; only `(counters, state, rng)` vary per recursive descent.
+/// Collapsing the invariants here is what keeps `simulate` a 3-arg method
+/// instead of the 8-arg free function it grew into — and gives a future lever
+/// one struct to extend rather than a recursive signature to re-thread.
+struct Search<'a, 'h> {
+    tree: &'a SharedTree<'h>,
+    member: &'a Member<'h>,
     c: f64,
     hcfg: HopelessConfig,
     vloss: u32,
-    rng: &mut WyRand,
-) -> f64 {
-    match state.outcome() {
-        Outcome::Win | Outcome::Loss => return state.terminal_reward(),
-        Outcome::Undecided => {}
-    }
+}
 
-    // Last-hand short-circuit (027): no UCB selection needed, the outcome
-    // is deterministic given the hand.
-    if state.hands_left == 1 && state.discards_left == 0 {
-        let score_needed = state.target_score - state.score;
-        let mut it = state.hand.hands();
-        while let Some((_, sc)) = it.next_with_score() {
-            if sc >= score_needed {
-                counters.instant_wins += 1;
-                return 1.0;
+impl<'h> Search<'_, 'h> {
+    fn simulate(&self, counters: &mut LocalCounters, state: BalatroState, rng: &mut WyRand) -> f64 {
+        match state.outcome() {
+            Outcome::Win | Outcome::Loss => return state.terminal_reward(),
+            Outcome::Undecided => {}
+        }
+
+        // Last-hand short-circuit (027): no UCB selection needed, the outcome
+        // is deterministic given the hand.
+        if let Some(reward) = resolve_last_hand(&state, counters) {
+            return reward;
+        }
+
+        // Get or create the node, classifying this visit as either *selection* (the
+        // node already existed — descend it via UCB) or *expansion* (we just created
+        // it — estimate its value with a node-free playout and return). 054: exactly
+        // one node is created per simulation, the expanded leaf; rollout states are
+        // played out by `playout` without touching the tree, which is what bounds
+        // memory to ~one new node per sim instead of one per rollout step.
+        //
+        // 038-A: read fast path. The common case is a hit; take a shard *read* lock
+        // via `get()` first so readers don't block readers, and fall through to the
+        // write-locked `entry()` only on a genuine miss. The `if let { } else { }`
+        // form drops the read guard before the `else` arm runs — calling `entry()`
+        // while the `get()` guard is alive would self-deadlock on the same shard.
+        // Both arms copy the `Copy` `&'h Node` out so every guard drops here, before
+        // any playout or recursive descent. Do not hoist a guard out of the branch.
+        enum Visit<'h> {
+            Select(&'h Node<'h>),
+            Expand(&'h Node<'h>),
+        }
+        let visit = if let Some(existing) = self.tree.get(&state) {
+            counters.tree_hits += 1;
+            Visit::Select(*existing)
+        } else {
+            // Miss: `entry()` re-checks under the write lock, so a node inserted by
+            // another worker between our `get()` and here is found (Occupied), never
+            // double-inserted — and only the worker that wins the Vacant slot expands.
+            match self.tree.entry(state.clone()) {
+                dashmap::mapref::entry::Entry::Occupied(o) => {
+                    counters.tree_hits += 1;
+                    Visit::Select(*o.get())
+                }
+                dashmap::mapref::entry::Entry::Vacant(v) => {
+                    let n = new_node(self.member, &state);
+                    v.insert(n);
+                    Visit::Expand(n)
+                }
+            }
+        };
+
+        let node = match visit {
+            Visit::Expand(n) => {
+                // Newly added leaf: count the visit, honor the 028 instant-win
+                // shortcut, otherwise estimate its value with a node-free playout.
+                // The reward is backed up by the caller onto the edge that led here.
+                n.visits.fetch_add(1, Ordering::Relaxed);
+                if n.has_instant_win.load(Ordering::Relaxed) {
+                    counters.instant_wins += 1;
+                    return 1.0;
+                }
+                return playout(state, counters, rng);
+            }
+            Visit::Select(node) => node,
+        };
+
+        let total_visits = node.visits.fetch_add(1, Ordering::Relaxed) + 1;
+
+        // 028/043: winning-play check, cached on the node at creation — a single
+        // bool read instead of scanning all children every descent.
+        if node.has_instant_win.load(Ordering::Relaxed) {
+            counters.instant_wins += 1;
+            return 1.0;
+        }
+
+        // Selection over atomic-snapshot stats via UCB1: unvisited children score
+        // `+∞` so each is expanded once before exploitation begins. `best_move` is the
+        // overall argmax; `best_nh` excludes children the Wilson test flags hopeless,
+        // and is preferred unless every child is hopeless (then fall back to `best_move`).
+        let ln_total = (total_visits as f64).ln();
+        let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
+        let mut best_nh: Option<(BalatroMove, OrderedFloat<f64>)> = None;
+        let mut hopeless_count = 0u64;
+        for (m, s) in node.children.iter() {
+            let (v, w) = s.load();
+            let score = ucb_score(v, w, ln_total, self.c);
+            if best_move.map_or(true, |(_, b)| score > b) {
+                best_move = Some((*m, score));
+            }
+            if is_hopeless_atomic(v, w, self.hcfg.threshold, self.hcfg.z_score, self.hcfg.min_visits) {
+                hopeless_count += 1;
+            } else if best_nh.map_or(true, |(_, b)| score > b) {
+                best_nh = Some((*m, score));
             }
         }
-        counters.instant_losses += 1;
-        return 0.0;
-    }
+        counters.pruned_moves += hopeless_count;
+        let selected = best_nh
+            .or(best_move)
+            .map(|(m, _)| m)
+            .expect("non-empty children");
 
-    // Get or create the node, classifying this visit as either *selection* (the
-    // node already existed — descend it via UCB) or *expansion* (we just created
-    // it — estimate its value with a node-free playout and return). 054: exactly
-    // one node is created per simulation, the expanded leaf; rollout states are
-    // played out by `playout` without touching the tree, which is what bounds
-    // memory to ~one new node per sim instead of one per rollout step.
-    //
-    // 038-A: read fast path. The common case is a hit; take a shard *read* lock
-    // via `get()` first so readers don't block readers, and fall through to the
-    // write-locked `entry()` only on a genuine miss. The `if let { } else { }`
-    // form drops the read guard before the `else` arm runs — calling `entry()`
-    // while the `get()` guard is alive would self-deadlock on the same shard.
-    // Both arms copy the `Copy` `&'h Node` out so every guard drops here, before
-    // any playout or recursive descent. Do not hoist a guard out of the branch.
-    enum Visit<'h> {
-        Select(&'h Node<'h>),
-        Expand(&'h Node<'h>),
-    }
-    let visit = if let Some(existing) = tree.get(&state) {
-        counters.tree_hits += 1;
-        Visit::Select(*existing)
-    } else {
-        // Miss: `entry()` re-checks under the write lock, so a node inserted by
-        // another worker between our `get()` and here is found (Occupied), never
-        // double-inserted — and only the worker that wins the Vacant slot expands.
-        match tree.entry(state.clone()) {
-            dashmap::mapref::entry::Entry::Occupied(o) => {
-                counters.tree_hits += 1;
-                Visit::Select(*o.get())
-            }
-            dashmap::mapref::entry::Entry::Vacant(v) => {
-                let n = new_node(member, &state);
-                v.insert(n);
-                Visit::Expand(n)
-            }
+        // Apply virtual loss on the selected child.
+        let sel_stats = find(node, &selected).expect("selected must exist");
+        sel_stats.visits.fetch_add(self.vloss, Ordering::Relaxed);
+
+        let next_state = state.apply_move(selected, rng);
+        let reward = self.simulate(counters, next_state, rng);
+
+        // Undo virtual loss and apply the real result: the reward is 0.0/1.0, so
+        // `inc` is 0 or 1 added to the integer win count.
+        sel_stats.visits.fetch_sub(self.vloss, Ordering::Relaxed);
+        sel_stats.visits.fetch_add(1, Ordering::Relaxed);
+        let inc = reward.round() as u32;
+        if inc > 0 {
+            sel_stats.wins.fetch_add(inc, Ordering::Relaxed);
         }
-    };
 
-    let node = match visit {
-        Visit::Expand(n) => {
-            // Newly added leaf: count the visit, honor the 028 instant-win
-            // shortcut, otherwise estimate its value with a node-free playout.
-            // The reward is backed up by the caller onto the edge that led here.
-            n.visits.fetch_add(1, Ordering::Relaxed);
-            if n.has_instant_win.load(Ordering::Relaxed) {
-                counters.instant_wins += 1;
-                return 1.0;
-            }
-            return playout(state, counters, rng);
-        }
-        Visit::Select(node) => node,
-    };
-
-    let total_visits = node.visits.fetch_add(1, Ordering::Relaxed) + 1;
-
-    // 028/043: winning-play check, cached on the node at creation — a single
-    // bool read instead of scanning all children every descent.
-    if node.has_instant_win.load(Ordering::Relaxed) {
-        counters.instant_wins += 1;
-        return 1.0;
+        reward
     }
-
-    // Selection over atomic-snapshot stats via UCB1: unvisited children score
-    // `+∞` so each is expanded once before exploitation begins. `best_move` is the
-    // overall argmax; `best_nh` excludes children the Wilson test flags hopeless,
-    // and is preferred unless every child is hopeless (then fall back to `best_move`).
-    let ln_total = (total_visits as f64).ln();
-    let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
-    let mut best_nh: Option<(BalatroMove, OrderedFloat<f64>)> = None;
-    let mut hopeless_count = 0u64;
-    for (m, s) in node.children.iter() {
-        let (v, w) = s.load();
-        let score = ucb_score(v, w, ln_total, c);
-        if best_move.map_or(true, |(_, b)| score > b) {
-            best_move = Some((*m, score));
-        }
-        if is_hopeless_atomic(v, w, hcfg.threshold, hcfg.z_score, hcfg.min_visits) {
-            hopeless_count += 1;
-        } else if best_nh.map_or(true, |(_, b)| score > b) {
-            best_nh = Some((*m, score));
-        }
-    }
-    counters.pruned_moves += hopeless_count;
-    let selected = best_nh
-        .or(best_move)
-        .map(|(m, _)| m)
-        .expect("non-empty children");
-
-    // Apply virtual loss on the selected child.
-    let sel_stats = find(&node, &selected).expect("selected must exist");
-    sel_stats.visits.fetch_add(vloss, Ordering::Relaxed);
-
-    let next_state = state.apply_move(selected, rng);
-    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, rng);
-
-    // Undo virtual loss and apply the real result: the reward is 0.0/1.0, so
-    // `inc` is 0 or 1 added to the integer win count.
-    sel_stats.visits.fetch_sub(vloss, Ordering::Relaxed);
-    sel_stats.visits.fetch_add(1, Ordering::Relaxed);
-    let inc = reward.round() as u32;
-    if inc > 0 {
-        sel_stats.wins.fetch_add(inc, Ordering::Relaxed);
-    }
-
-    reward
 }
 
 // ---------------------------------------------------------------------------
@@ -578,23 +577,12 @@ impl MonteCarloTreeSearch {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn set_hopeless_config(&mut self, config: HopelessConfig) {
-        self.hopeless_config = config;
-    }
-
     pub fn set_verbose(&mut self, verbose: bool) {
         self.verbose = verbose;
     }
 
     pub fn set_single_threaded(&mut self, single_threaded: bool) {
         self.single_threaded = single_threaded;
-    }
-
-    /// Set the virtual-loss amount applied on descent. Default is 1.
-    #[allow(dead_code)]
-    pub fn set_virtual_loss(&mut self, vloss: u32) {
-        self.virtual_loss = vloss;
     }
 
     pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize, seed: u64) -> BalatroMove {
@@ -605,12 +593,10 @@ impl MonteCarloTreeSearch {
         self.best_move_impl(state, SearchLimit::Time(max_duration), seed)
     }
 
-    #[allow(dead_code)]
     pub fn last_search_stats(&self) -> &SearchStats {
         &self.last_search_stats
     }
 
-    #[allow(dead_code)]
     pub fn estimated_value(&self, mv: &BalatroMove) -> Option<f64> {
         self.last_root_stats.get(mv).and_then(|(v, w)| {
             if *v == 0 {
@@ -619,11 +605,6 @@ impl MonteCarloTreeSearch {
                 Some(*w / *v as f64)
             }
         })
-    }
-
-    #[allow(dead_code)]
-    pub fn total_visits(&self) -> u32 {
-        self.last_root_stats.values().map(|(v, _)| *v).sum()
     }
 
     pub fn top_moves(&self, n: usize) -> Vec<(BalatroMove, f64, u32)> {
@@ -687,12 +668,13 @@ impl MonteCarloTreeSearch {
         // The stop predicate is the only thing the two search limits differ in.
         let run_worker = |seed: u64, stop: &dyn Fn(usize) -> bool| {
             let member = herd.get();
+            let search = Search { tree: &tree, member: &member, c, hcfg, vloss };
             let mut local = LocalCounters::default();
             let mut rng = WyRand::new(seed);
             let mut i = 0usize;
             while !stop(i) {
                 let mut sim_rng = WyRand::new(rng.rand());
-                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                search.simulate(&mut local, state.clone(), &mut sim_rng);
                 local.sims += 1;
                 i += 1;
             }
@@ -947,15 +929,6 @@ mod tests {
         assert!(c95.z_score > 1.8 && c95.z_score < 2.1);
         let c99 = HopelessConfig::new(0.01, 0.99, 10);
         assert!(c99.z_score > 2.3 && c99.z_score < 2.7);
-    }
-
-    #[test]
-    fn test_hopeless_config_disabled() {
-        let disabled = HopelessConfig::disabled();
-        assert_eq!(disabled.threshold, 0.0);
-        assert_eq!(disabled.min_visits, u32::MAX);
-        // 1000 visits / 0 wins should NOT be hopeless under disabled cfg.
-        assert!(!is_hopeless_atomic(1000, 0.0, disabled.threshold, disabled.z_score, disabled.min_visits));
     }
 
     #[test]

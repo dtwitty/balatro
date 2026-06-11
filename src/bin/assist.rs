@@ -17,6 +17,7 @@
 //! off-list move.
 
 use balatro::card::{Card, Rank, Suit};
+use balatro::cli::{ExecConfig, GameShape, SearchConfig};
 use balatro::game::{self, BalatroMove, BalatroState, Outcome};
 use balatro::low_level::CardSet;
 use balatro::mcts;
@@ -33,14 +34,8 @@ struct Args {
     #[arg(long, help = "Target score for the round")]
     target_score: u16,
 
-    #[arg(long, default_value_t = 8, help = "Hand size (cards held)")]
-    initial_hand_size: u8,
-
-    #[arg(long, default_value_t = 4, help = "Initial hands allowed")]
-    initial_hands: u8,
-
-    #[arg(long, default_value_t = 3, help = "Initial discards allowed")]
-    initial_discards: u8,
+    #[command(flatten)]
+    shape: GameShape,
 
     #[arg(long, default_value_t = 5.0, help = "Thinking time per move (seconds)")]
     thinking_time: f64,
@@ -48,20 +43,11 @@ struct Args {
     #[arg(long, default_value_t = 10, help = "Number of top moves to display")]
     top_n: usize,
 
-    #[arg(long, default_value_t = mcts::DEFAULT_EXPLORATION_CONSTANT, help = "MCTS exploration constant")]
-    exploration_constant: f64,
+    #[command(flatten)]
+    search: SearchConfig,
 
-    #[arg(long, default_value_t = 0.01, help = "Hopeless pruning threshold (0 to disable)")]
-    hopeless_threshold: f64,
-
-    #[arg(long, default_value_t = 0.95, help = "Hopeless pruning confidence")]
-    hopeless_confidence: f64,
-
-    #[arg(long, default_value_t = 10, help = "Min visits before hopeless pruning")]
-    hopeless_min_visits: u32,
-
-    #[arg(long, help = "Override thread count (default: all cores)")]
-    num_threads: Option<usize>,
+    #[command(flatten)]
+    exec: ExecConfig,
 
     #[arg(long, default_value_t = false, help = "Single-threaded search")]
     single_threaded: bool,
@@ -255,30 +241,29 @@ fn main() -> io::Result<()> {
         eprintln!("Error: --target-score must be > 0");
         std::process::exit(1);
     }
-    if args.exploration_constant <= 0.0 {
-        eprintln!("Error: --exploration-constant must be > 0");
+    if let Err(e) = args.search.validate() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = args.shape.validate() {
+        eprintln!("Error: {e}");
         std::process::exit(1);
     }
 
-    if let Some(t) = args.num_threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(t)
-            .build_global()
-            .expect("rayon thread pool init");
-    }
+    args.exec.install();
 
     println!("Balatro Assist — interactive MCTS advisor");
     println!("  Target: {}  |  Hands: {}  |  Discards: {}  |  Hand size: {}",
-        args.target_score, args.initial_hands, args.initial_discards, args.initial_hand_size);
+        args.target_score, args.shape.initial_hands, args.shape.initial_discards, args.shape.initial_hand_size);
     println!("  Thinking time: {:.1}s  |  Top-N: {}  |  c={}",
-        args.thinking_time, args.top_n, args.exploration_constant);
+        args.thinking_time, args.top_n, args.search.exploration_constant);
     println!("  Card shorthand: rank+suit, e.g. 'AH KS TC 9D 5S'");
     println!("  Move shorthand: '<n>' picks from the list, or 'P <cards>' / 'D <cards>'");
     println!("  Type 'show' to redisplay top moves, 'quit' to exit.\n");
 
     let starting_hand = match prompt_card_set(
-        &format!("Initial hand ({} cards): ", args.initial_hand_size),
-        args.initial_hand_size as usize,
+        &format!("Initial hand ({} cards): ", args.shape.initial_hand_size),
+        args.shape.initial_hand_size as usize,
     ) {
         Ok(h) => h,
         Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
@@ -290,14 +275,10 @@ fn main() -> io::Result<()> {
     let mut revealed = starting_hand;
     let mut hand = starting_hand;
     let mut score: u16 = 0;
-    let mut hands_left = args.initial_hands;
-    let mut discards_left = args.initial_discards;
+    let mut hands_left = args.shape.initial_hands;
+    let mut discards_left = args.shape.initial_discards;
 
-    let hopeless_config = mcts::HopelessConfig::new(
-        args.hopeless_threshold,
-        args.hopeless_confidence,
-        args.hopeless_min_visits,
-    );
+    let hopeless_config = args.search.hopeless_config();
     let seed = args.seed.unwrap_or(0);
 
     loop {
@@ -332,7 +313,7 @@ fn main() -> io::Result<()> {
         }
 
         let mut mcts = mcts::MonteCarloTreeSearch::with_options(
-            args.exploration_constant,
+            args.search.exploration_constant,
             hopeless_config.clone(),
         );
         mcts.set_verbose(args.verbose);
@@ -462,7 +443,7 @@ fn main() -> io::Result<()> {
         // How many cards should the next hand have? Up to `initial_hand_size`,
         // capped by what's still in the (implicit) deck.
         let unseen_in_deck = 52 - revealed.len();
-        let want = (args.initial_hand_size as usize).saturating_sub(hand.len());
+        let want = (args.shape.initial_hand_size as usize).saturating_sub(hand.len());
         let expected_draw = want.min(unseen_in_deck);
         let expected_total = hand.len() + expected_draw;
 

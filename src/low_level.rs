@@ -107,28 +107,6 @@ impl CardSet {
         Some((CardSet(drawn), CardSet(remaining)))
     }
 
-    /// 059 — Common-random-numbers draw. The cards drawn are a deterministic
-    /// function of (`scenario`, deck contents) ONLY: independent of how the deck
-    /// was reached and of how many cards were drawn before. So two moves drawing
-    /// from the *same* deck under the *same* scenario see the same cards come out
-    /// (a 3-card and a 5-card draw share the same prefix). Reusing this across a
-    /// fixed pool of scenarios couples sibling-move value estimates at the root,
-    /// collapsing the draw-luck variance that swamps the ~0.002 win-prob Q-gaps
-    /// between good moves (see experiments/059-crn.md). Marginally over scenarios
-    /// the draw is unbiased — it is the *same* sequential selection as
-    /// `draw_multiple`, just from a stream re-seeded from (scenario, deck).
-    #[inline]
-    pub fn draw_multiple_crn(self, n: usize, scenario: u64) -> Option<(Self, Self)> {
-        // splitmix64 finalizer over the deck bits, salted by the scenario, so
-        // adjacent decks (differing by one card) give uncorrelated streams.
-        let mut z = self.0.wrapping_add(scenario).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        let mut local = wyrand::WyRand::new(z);
-        self.draw_multiple(n, &mut local)
-    }
-
     pub fn combinations<const N: usize>(self) -> CombinationIterator {
         CombinationIterator::new(self.0, N)
     }
@@ -679,53 +657,6 @@ mod tests {
         let (drawn, remaining) = result.unwrap();
         assert_eq!(drawn.len(), 3);
         assert_eq!(remaining.len(), 0);
-    }
-
-    // ---- 059 common-random-numbers draw ----
-
-    #[test]
-    fn crn_draw_is_deterministic_in_scenario_and_deck() {
-        let deck = CardSet::new_deck();
-        let a = deck.draw_multiple_crn(5, 12345).unwrap();
-        let b = deck.draw_multiple_crn(5, 12345).unwrap();
-        assert_eq!(a.0 .0, b.0 .0, "same (scenario, deck) ⇒ identical draw");
-        assert_eq!(a.1 .0, b.1 .0);
-    }
-
-    #[test]
-    fn crn_draw_couples_siblings_nested_prefix() {
-        // The whole point of CRN: from the SAME deck under the SAME scenario, a
-        // smaller draw is a SUBSET of a larger draw (the same cards come off the
-        // top of the deck). This is what couples a 3-card play with a 5-card play.
-        let deck = CardSet::new_deck();
-        let (small, _) = deck.draw_multiple_crn(3, 999).unwrap();
-        let (large, _) = deck.draw_multiple_crn(5, 999).unwrap();
-        assert_eq!(small.len(), 3);
-        assert_eq!(large.len(), 5);
-        assert_eq!(small.0 & large.0, small.0, "3-card draw ⊆ 5-card draw");
-    }
-
-    #[test]
-    fn crn_distinct_scenarios_generally_differ() {
-        // Different scenarios should (almost always) draw different cards — this
-        // is what makes a pool of M scenarios cover the draw distribution.
-        let deck = CardSet::new_deck();
-        let base = deck.draw_multiple_crn(5, 0).unwrap().0 .0;
-        let differ = (1..32).any(|s| deck.draw_multiple_crn(5, s).unwrap().0 .0 != base);
-        assert!(differ, "a pool of scenarios must not all draw identically");
-    }
-
-    #[test]
-    fn crn_draw_count_and_partition_are_valid() {
-        // Same invariants draw_multiple guarantees: exactly n drawn, drawn and
-        // remaining partition the deck with no overlap.
-        let deck = CardSet::new_deck();
-        for n in 1..=8 {
-            let (drawn, remaining) = deck.draw_multiple_crn(n, 7).unwrap();
-            assert_eq!(drawn.len(), n);
-            assert_eq!(drawn.0 & remaining.0, 0, "drawn ∩ remaining = ∅");
-            assert_eq!(drawn.0 | remaining.0, deck.0, "drawn ∪ remaining = deck");
-        }
     }
 
     #[test]

@@ -12,7 +12,7 @@
 
 use balatro::game::{BalatroMove, BalatroState, Outcome};
 use balatro::low_level::CardSet;
-use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch, WideningConfig};
+use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch};
 use clap::Parser;
 use rand::RngCore;
 use rayon::prelude::*;
@@ -43,11 +43,6 @@ struct Args {
     #[arg(long, default_value_t = 0.5)]
     exploration_constant: f64,
 
-    /// Discard-aware greedy rollout at unexpanded nodes (default on, adopted
-    /// 053). Pass `--greedy-rollout false` to A/B against the old rollout.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    greedy_rollout: bool,
-
     /// Override rayon's thread count. Default: rayon's default (all cores).
     #[arg(long)]
     threads: Option<usize>,
@@ -59,44 +54,6 @@ struct Args {
     /// aggregate rate is identical in expectation).
     #[arg(long, default_value_t = false)]
     single_threaded_mcts: bool,
-
-    /// PUCT policy-prior diagnostic (056). 0 = off (plain UCB1). When >0,
-    /// selection uses PUCT with this much prior mass on the discard-aware greedy
-    /// move (the rest uniform), to test whether a prior helps at fixed sims.
-    #[arg(long, default_value_t = 0.0)]
-    prior_alpha: f64,
-
-    /// PUCT exploration constant (only used when --prior-alpha > 0).
-    #[arg(long, default_value_t = 2.0)]
-    c_puct: f64,
-
-    /// 056 D4 "free win": uniform-root PUCT + FPU=parent-Q at this c_puct (0 =
-    /// off). Replaces UCB1 root selection only; no learned signal. Mutually
-    /// exclusive with --prior-alpha (teacher/greedy take precedence).
-    #[arg(long, default_value_t = 0.0)]
-    uniform_root: f64,
-
-    /// 059 — common-random-numbers / determinization. `M` = number of shared
-    /// draw scenarios sibling moves are compared on (0 = off = master). Small M
-    /// ⇒ strong coupling/variance reduction but determinization bias; large M ⇒
-    /// approaches stochastic. Use as the in-binary A/B control (--crn 0 vs N).
-    #[arg(long, default_value_t = 0)]
-    crn: usize,
-
-    /// 063 — progressive widening on the move dimension. `off` (default) =
-    /// master (all children eligible). `random` = per-node random child order.
-    /// `heuristic` = class-balanced (top plays by score + reasonable discards).
-    /// Caps eligible children at ceil(k·N^alpha) of parent visits N.
-    #[arg(long, default_value = "off")]
-    widening: String,
-
-    /// 063 — widening schedule multiplier k in m(N)=ceil(k·N^alpha).
-    #[arg(long, default_value_t = 2.0)]
-    widening_k: f64,
-
-    /// 063 — widening schedule exponent alpha in m(N)=ceil(k·N^alpha).
-    #[arg(long, default_value_t = 0.5)]
-    widening_alpha: f64,
 }
 
 /// Play one full game seeded by `seed` and return true iff the AI wins.
@@ -125,23 +82,6 @@ fn play_one_game(args: &Args, seed: u64) -> bool {
         HopelessConfig::default(),
     );
     mcts.set_single_threaded(args.single_threaded_mcts);
-    mcts.set_greedy_rollout(args.greedy_rollout);
-    mcts.set_prior(args.c_puct, args.prior_alpha);
-    if args.uniform_root > 0.0 {
-        mcts.set_uniform_root(Some(args.uniform_root));
-    }
-    if args.crn > 0 {
-        mcts.set_crn(Some(args.crn));
-    }
-    // 063 — progressive widening. Default "off" leaves the byte-identical master
-    // selection over all children.
-    let widening = match args.widening.as_str() {
-        "off" => WideningConfig::off(),
-        "random" => WideningConfig::random(args.widening_k, args.widening_alpha),
-        "heuristic" => WideningConfig::heuristic(args.widening_k, args.widening_alpha),
-        other => panic!("unknown --widening {other:?} (want off|random|heuristic)"),
-    };
-    mcts.set_widening(widening);
 
     loop {
         match state.outcome() {

@@ -16,13 +16,11 @@
 
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::low_level::CardSet;
-use crate::value_model::LeafValue;
 use dashmap::DashMap;
 use ordered_float::OrderedFloat;
 use rand::RngCore;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 // 040: bumpalo-herd is a thread-safe pool of bump arenas. Each worker grabs
 // one `Member` (a private `Bump`); allocations carry the herd's lifetime
@@ -31,7 +29,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 // drops — replacing 041's per-node `triomphe::Arc` (single-alloc node + the
 // per-descent refcount atomics + ~700K individual frees at search end).
 use bumpalo_herd::{Herd, Member};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wyrand::WyRand;
 
@@ -181,215 +178,6 @@ struct Node<'h> {
     visits: AtomicU32,
     has_instant_win: AtomicBool,
     children: &'h [(BalatroMove, AtomicStats)],
-    /// Per-child PUCT prior `P(a)`, aligned by index with `children`. `None`
-    /// (the default) ⇒ plain UCB1 selection, byte-identical to master. `Some`
-    /// ⇒ PUCT (056 policy-prior diagnostic).
-    priors: Option<&'h [f32]>,
-}
-
-/// PUCT prior config (056 diagnostic). When set, expanded nodes carry a
-/// per-child prior and selection switches UCB1 → PUCT:
-/// `Q + c_puct·P(a)·√N_parent/(1+N_a)`. The cheap "oracle" prior concentrates
-/// mass `alpha` on the discard-aware greedy move (the proven-good rollout move),
-/// the rest uniform — a stand-in for a learned policy head, to measure whether
-/// ANY prior converts to win rate at fixed sims.
-#[derive(Clone, Copy)]
-struct PriorCfg {
-    c_puct: f64,
-    alpha: f64,
-}
-
-/// Where a single node's PUCT prior comes from (056). `None` ⇒ no prior on this
-/// node ⇒ plain UCB1 (`Node.priors = None`).
-enum NodePrior<'a> {
-    None,
-    /// D3 oracle: mass `alpha` on the discard-aware greedy move, rest uniform.
-    Greedy { alpha: f64 },
-    /// Teacher-visit oracle: an explicit per-move distribution (a strong search's
-    /// root visit shares). Missing/zero moves get a tiny floor; renormalized.
-    Explicit(&'a FxHashMap<BalatroMove, f32>),
-    /// Uniform `1/M` over all `M` legal moves — no information, just the PUCT+FPU
-    /// selection structure. The teacher-less, production form of D4's `B_uniform`
-    /// control (which got its support from an 80K teacher pass, but visits ~all
-    /// moves at t1200 so it reduces to this).
-    Uniform,
-}
-
-/// Search-wide prior mode (056), threaded through `simulate`. Picks each node's
-/// prior: `Greedy` applies to ALL nodes (D3); `Teacher` applies ONLY at the root
-/// decision node (via the `is_root` flag), deeper nodes fall back to UCB1 — a
-/// stand-in for "we have a strong policy signal at the decision point."
-#[derive(Clone, Copy)]
-enum PriorMode<'a> {
-    Off,
-    Greedy { c_puct: f64, alpha: f64 },
-    Teacher { c_puct: f64, dist: &'a FxHashMap<BalatroMove, f32> },
-    /// Production "free win" (056 D4): uniform PUCT + FPU=parent-Q at the ROOT
-    /// only, UCB1 below. No learned signal — just replaces UCB1's "+∞ forces all
-    /// ~436 moves visited once" root pathology with Q-driven allocation.
-    UniformRoot { c_puct: f64 },
-}
-
-impl PriorMode<'_> {
-    /// The c_puct used at selection wherever a node carries priors.
-    #[inline]
-    fn c_puct(&self) -> Option<f64> {
-        match self {
-            PriorMode::Off => None,
-            PriorMode::Greedy { c_puct, .. }
-            | PriorMode::Teacher { c_puct, .. }
-            | PriorMode::UniformRoot { c_puct } => Some(*c_puct),
-        }
-    }
-
-    /// The prior to build into a node at this position in the tree.
-    #[inline]
-    fn node_prior(&self, is_root: bool) -> NodePrior<'_> {
-        match self {
-            PriorMode::Off => NodePrior::None,
-            PriorMode::Greedy { alpha, .. } => NodePrior::Greedy { alpha: *alpha },
-            PriorMode::Teacher { dist, .. } => {
-                if is_root {
-                    NodePrior::Explicit(dist)
-                } else {
-                    NodePrior::None
-                }
-            }
-            PriorMode::UniformRoot { .. } => {
-                if is_root {
-                    NodePrior::Uniform
-                } else {
-                    NodePrior::None
-                }
-            }
-        }
-    }
-}
-
-/// 063 — progressive widening on the move dimension. The selection loop is
-/// restricted to the first `m(N) = clamp(ceil(k·N^α), 1, num_children)` children
-/// in a per-node order; this struct sets that order and schedule. `Off` (default)
-/// ⇒ all children eligible in legal-move order ⇒ **byte-identical to master**.
-#[derive(Clone, Copy)]
-enum WideningMode {
-    /// All children eligible; legal-move order. Byte-identical master.
-    Off,
-    /// Per-node seeded-random child order (never systematically excludes a move).
-    Random,
-    /// Class-balanced order: best play, best discard, 2nd play, … (plays by
-    /// `score_hand`; discards by isolated-chaff count = 060's smart-discard idea).
-    Heuristic,
-}
-
-#[derive(Clone, Copy)]
-pub struct WideningConfig {
-    mode: WideningMode,
-    k: f64,
-    alpha: f64,
-}
-
-impl Default for WideningConfig {
-    fn default() -> Self {
-        // Off ⇒ the selection loop sees all children in legal-move order.
-        Self { mode: WideningMode::Off, k: 2.0, alpha: 0.5 }
-    }
-}
-
-impl WideningConfig {
-    /// Byte-identical-master widening (all children eligible). Same as `default`.
-    pub fn off() -> Self {
-        Self::default()
-    }
-    /// Per-node random child order with schedule `m(N)=ceil(k·N^α)`.
-    pub fn random(k: f64, alpha: f64) -> Self {
-        Self { mode: WideningMode::Random, k, alpha }
-    }
-    /// Class-balanced heuristic child order with schedule `m(N)=ceil(k·N^α)`.
-    pub fn heuristic(k: f64, alpha: f64) -> Self {
-        Self { mode: WideningMode::Heuristic, k, alpha }
-    }
-
-    /// Eligible-child count `m(N)` for a node with `n` children at `total_visits`.
-    /// `Off` ⇒ `n` (all). Monotonically non-decreasing in `total_visits`.
-    #[inline]
-    fn eligible(&self, total_visits: u32, n: usize) -> usize {
-        match self.mode {
-            WideningMode::Off => n,
-            _ => ((self.k * (total_visits as f64).powf(self.alpha)).ceil() as usize).clamp(1, n),
-        }
-    }
-}
-
-/// How reasonable a discard is as a *candidate to consider* (063 heuristic arm):
-/// the number of thrown cards that are isolated chaff — not part of a flush
-/// (suit ≥ 3 in hand) or pair (rank ≥ 2) draw. Higher ⇒ throws junk, keeps draws.
-/// Reuses 060's smart-discard signal in the role it is suited for (which discards
-/// to look at), not as a rollout policy.
-#[inline]
-fn discard_reasonableness(hand: CardSet, thrown: CardSet) -> i32 {
-    let hr = hand.rank_histogram();
-    let hs = hand.suit_histogram();
-    let mut score = 0i32;
-    for c in thrown.iter() {
-        let connected = hs[c.suit() as usize] >= 3 || hr[c.rank() as usize] >= 2;
-        if connected {
-            score -= 1; // throwing a draw card is bad
-        } else {
-            score += 1; // throwing isolated chaff is good
-        }
-    }
-    score
-}
-
-/// Order the legal moves of `state` per the widening mode (063). `Off` returns
-/// `None` (caller keeps the zero-Vec legal-move-order fast path); the other modes
-/// return the reordered move list. Determinism: `Random` seeds from a stable hash
-/// of `state`, so a node's order is fixed across its lifetime and reproducible.
-fn widened_move_order(state: &BalatroState, mode: WideningMode) -> Option<Vec<BalatroMove>> {
-    match mode {
-        WideningMode::Off => None,
-        WideningMode::Random => {
-            let mut moves: Vec<BalatroMove> = state.legal_moves().collect();
-            let mut h = rustc_hash::FxHasher::default();
-            state.hash(&mut h);
-            let mut rng = WyRand::new(h.finish());
-            // Fisher–Yates.
-            for i in (1..moves.len()).rev() {
-                let j = (rng.next_u64() % (i as u64 + 1)) as usize;
-                moves.swap(i, j);
-            }
-            Some(moves)
-        }
-        WideningMode::Heuristic => {
-            let mut plays: Vec<(BalatroMove, i64)> = Vec::new();
-            let mut discards: Vec<(BalatroMove, i64)> = Vec::new();
-            for m in state.legal_moves() {
-                match m {
-                    BalatroMove::Play(h) => plays.push((m, crate::game::score_hand(h) as i64)),
-                    BalatroMove::Discard(d) => {
-                        discards.push((m, discard_reasonableness(state.hand, d) as i64))
-                    }
-                }
-            }
-            // Best first within each class.
-            plays.sort_by(|a, b| b.1.cmp(&a.1));
-            discards.sort_by(|a, b| b.1.cmp(&a.1));
-            // Interleave: play, discard, play, discard, … then the remainder.
-            let mut out = Vec::with_capacity(plays.len() + discards.len());
-            let (mut i, mut j) = (0usize, 0usize);
-            while i < plays.len() || j < discards.len() {
-                if i < plays.len() {
-                    out.push(plays[i].0);
-                    i += 1;
-                }
-                if j < discards.len() {
-                    out.push(discards[j].0);
-                    j += 1;
-                }
-            }
-            Some(out)
-        }
-    }
 }
 
 /// Build a node in the worker's arena: one bump allocation for the children
@@ -397,27 +185,14 @@ fn widened_move_order(state: &BalatroState, mode: WideningMode) -> Option<Vec<Ba
 /// `Vec`) and one for the node itself. `alloc_slice_fill_iter` needs an exact
 /// length, so `ExactMoves` carries the O(1) move count. Returns `&'h Node`,
 /// valid for the whole search (the arena only grows until it is dropped).
-///
-/// 063: when `widening.mode != Off`, the children are emitted in the widening
-/// order (`widened_move_order`); the eligible-prefix restriction is applied later
-/// at selection. `Off` keeps the zero-`Vec` legal-move-order fast path.
 #[inline]
-fn new_node<'h>(
-    member: &Member<'h>,
-    state: &BalatroState,
-    node_prior: NodePrior<'_>,
-    widening: WideningConfig,
-) -> &'h Node<'h> {
-    let children: &'h [(BalatroMove, AtomicStats)] = match widened_move_order(state, widening.mode) {
-        Some(ordered) => member.alloc_slice_fill_iter(ordered.into_iter().map(|m| (m, AtomicStats::new()))),
-        None => {
-            let moves = ExactMoves {
-                inner: state.legal_moves(),
-                remaining: legal_move_count(state),
-            };
-            member.alloc_slice_fill_iter(moves.map(|m| (m, AtomicStats::new())))
-        }
+fn new_node<'h>(member: &Member<'h>, state: &BalatroState) -> &'h Node<'h> {
+    let moves = ExactMoves {
+        inner: state.legal_moves(),
+        remaining: legal_move_count(state),
     };
+    let children: &'h [(BalatroMove, AtomicStats)] =
+        member.alloc_slice_fill_iter(moves.map(|m| (m, AtomicStats::new())));
     // 028/043: winning-play verdict, computed once from the just-built children.
     let score_needed = state.target_score.saturating_sub(state.score);
     let min_winning_size = crate::hand_lut::min_winning_play_size(score_needed);
@@ -426,47 +201,10 @@ fn new_node<'h>(
             if hand.0.count_ones() >= min_winning_size
                 && crate::game::score_hand(*hand) >= score_needed)
     });
-    // 056: per-child PUCT prior. Computed once per node, only when a prior is
-    // enabled on this node (greedy oracle = all nodes; explicit teacher = root).
-    let priors: Option<&'h [f32]> = match node_prior {
-        NodePrior::None => None,
-        NodePrior::Greedy { alpha } => {
-            let greedy = discard_aware_greedy_move(state);
-            let n = children.len();
-            let off = if n > 1 {
-                ((1.0 - alpha) / (n as f64 - 1.0)) as f32
-            } else {
-                1.0
-            };
-            let on = alpha as f32;
-            let it = children
-                .iter()
-                .map(|(m, _)| if m == &greedy { on } else { off });
-            Some(&*member.alloc_slice_fill_iter(it))
-        }
-        NodePrior::Explicit(dist) => {
-            // Strong-search visit shares as the prior; floor missing moves so a
-            // genuinely-good move the teacher never visited can still be found,
-            // then renormalize so Σ P = 1 (consistent c_puct scaling).
-            let raws: Vec<f32> = children
-                .iter()
-                .map(|(m, _)| dist.get(m).copied().unwrap_or(0.0).max(1e-6))
-                .collect();
-            let sum: f32 = raws.iter().sum();
-            let it = raws.into_iter().map(move |w| w / sum);
-            Some(&*member.alloc_slice_fill_iter(it))
-        }
-        NodePrior::Uniform => {
-            let p = 1.0f32 / children.len() as f32;
-            let it = children.iter().map(|_| p);
-            Some(&*member.alloc_slice_fill_iter(it))
-        }
-    };
     member.alloc(Node {
         visits: AtomicU32::new(0),
         has_instant_win: AtomicBool::new(hiw),
         children,
-        priors,
     })
 }
 
@@ -503,19 +241,12 @@ fn discard_aware_greedy_move(state: &BalatroState) -> BalatroMove {
 }
 
 /// Node-free playout to terminal from `state` (054), returning the terminal
-/// reward. This is where 053's rollout *return* comes from — playing the
-/// discard-aware greedy policy (or, when `greedy` is off, taking any immediate
-/// win else the first legal move — the pre-052 rollout) all the way down,
-/// without allocating tree nodes. Separating this from tree expansion is the
-/// memory fix: one expanded leaf per simulation instead of a node per step.
+/// reward (1.0 win / 0.0 loss). Plays the discard-aware greedy policy (053) all
+/// the way down without allocating tree nodes — separating playout from tree
+/// expansion is the memory fix that bounds growth to one expanded leaf per
+/// simulation instead of a node per rollout step.
 #[inline]
-fn playout(
-    mut state: BalatroState,
-    greedy: bool,
-    counters: &mut LocalCounters,
-    rng: &mut WyRand,
-    scenario: Option<u64>,
-) -> f64 {
+fn playout(mut state: BalatroState, counters: &mut LocalCounters, rng: &mut WyRand) -> f64 {
     loop {
         match state.outcome() {
             Outcome::Win => return 1.0,
@@ -536,85 +267,10 @@ fn playout(
             counters.instant_losses += 1;
             return 0.0;
         }
-        let mv = if greedy {
-            // A winning play, if one exists, is the max-score hand and clears
-            // `per_hand_need`, so the greedy move takes it and wins next loop.
-            discard_aware_greedy_move(&state)
-        } else {
-            // Pre-052 rollout: take any immediate win, else the first legal move.
-            if state.try_enumerate_best_move().is_some() {
-                counters.instant_wins += 1;
-                return 1.0;
-            }
-            state.legal_moves().next().expect("undecided state has a move")
-        };
-        state = match scenario {
-            Some(s) => state.apply_move_crn(mv, s),
-            None => state.apply_move(mv, rng),
-        };
-    }
-}
-
-/// Run the discard-aware greedy playout (053/054) from `state` to terminal and
-/// return its reward (1.0 win / 0.0 loss). This is *exactly* the rollout the
-/// value head replaces at a leaf, exposed so offline tooling (055 gate 1) can
-/// compute the single-greedy-rollout baseline byte-faithfully rather than
-/// re-deriving it. Per-call counters are discarded.
-pub fn greedy_rollout_value(state: &BalatroState, rng: &mut WyRand) -> f64 {
-    let mut counters = LocalCounters::default();
-    playout(*state, true, &mut counters, rng, None)
-}
-
-/// Leaf evaluator for newly expanded nodes (055 option D). `lambda` is the
-/// rollout weight: `V_leaf = (1-λ)·net(state) + λ·rollout(state)`.
-/// - `λ = 1` or `model = None` ⇒ pure rollout — the exact pre-055 master path
-///   (no net call, identical rng consumption).
-/// - `λ = 0` ⇒ pure net — no rollout, so no rng is drawn.
-/// - `0 < λ < 1` ⇒ both are computed and blended.
-///
-/// The net is applied **only here**, at the single-visit expanded frontier
-/// (where rollout variance is highest and averaging has not yet kicked in), and
-/// never at the 027 last-hand terminal frontier — that exact-`{0,1}`
-/// short-circuit in `simulate` runs *before* expansion, so a leaf reaching this
-/// function always has `hands_left ≥ 2` or a discard left, exactly where gate 2
-/// showed the net is trustworthy (and where it cannot be circular with the
-/// exact value it never sees).
-#[derive(Clone, Copy)]
-struct LeafEval<'m> {
-    model: Option<&'m dyn LeafValue>,
-    lambda: f64,
-}
-
-impl LeafEval<'_> {
-    /// Pure-rollout evaluator (the off-arm / master leaf): byte-identical to a
-    /// bare `playout`.
-    #[inline]
-    fn rollout_only() -> Self {
-        Self { model: None, lambda: 1.0 }
-    }
-
-    #[inline]
-    fn eval(
-        &self,
-        state: BalatroState,
-        greedy: bool,
-        counters: &mut LocalCounters,
-        rng: &mut WyRand,
-        scenario: Option<u64>,
-    ) -> f64 {
-        match self.model {
-            Some(m) if self.lambda < 1.0 => {
-                let net = m.leaf_value(&state);
-                if self.lambda <= 0.0 {
-                    net
-                } else {
-                    let roll = playout(state, greedy, counters, rng, scenario);
-                    (1.0 - self.lambda) * net + self.lambda * roll
-                }
-            }
-            // No model, or λ = 1: the exact master rollout path.
-            _ => playout(state, greedy, counters, rng, scenario),
-        }
+        // A winning play, if one exists, is the max-score hand and clears
+        // `per_hand_need`, so the greedy move takes it and wins next loop.
+        let mv = discard_aware_greedy_move(&state);
+        state = state.apply_move(mv, rng);
     }
 }
 
@@ -761,13 +417,7 @@ fn simulate<'h>(
     c: f64,
     hcfg: HopelessConfig,
     vloss: u32,
-    greedy: bool,
-    leaf: LeafEval<'_>,
-    mode: PriorMode<'_>,
-    is_root: bool,
     rng: &mut WyRand,
-    scenario: Option<u64>,
-    widening: WideningConfig,
 ) -> f64 {
     match state.outcome() {
         Outcome::Win | Outcome::Loss => return state.terminal_reward(),
@@ -820,7 +470,7 @@ fn simulate<'h>(
                 Visit::Select(*o.get())
             }
             dashmap::mapref::entry::Entry::Vacant(v) => {
-                let n = new_node(member, &state, mode.node_prior(is_root), widening);
+                let n = new_node(member, &state);
                 v.insert(n);
                 Visit::Expand(n)
             }
@@ -837,7 +487,7 @@ fn simulate<'h>(
                 counters.instant_wins += 1;
                 return 1.0;
             }
-            return leaf.eval(state, greedy, counters, rng, scenario);
+            return playout(state, counters, rng);
         }
         Visit::Select(node) => node,
     };
@@ -851,52 +501,17 @@ fn simulate<'h>(
         return 1.0;
     }
 
-    // Selection over atomic-snapshot stats. Default: UCB1, where unvisited
-    // children score `+∞` so each is expanded once before exploitation begins.
-    // 056: when this node carries priors, use PUCT instead —
-    // `Q + c_puct·P(a)·√N_parent/(1+N_a)`. First-play urgency (the Q assigned to
-    // an unvisited child) is the parent's visit-weighted child mean (`fpu`), NOT
-    // 0 — with FPU=0 a near-flat prior pathologically under-explores (unvisited
-    // children look strictly worse than any move with a positive estimate, and
-    // the small `U` from a flat prior never overcomes that). FPU=parent-Q treats
-    // an unexplored move as "about as good as here", the standard Leela choice,
-    // so the prior — not an FPU artifact — drives the allocation.
+    // Selection over atomic-snapshot stats via UCB1: unvisited children score
+    // `+∞` so each is expanded once before exploitation begins. `best_move` is the
+    // overall argmax; `best_nh` excludes children the Wilson test flags hopeless,
+    // and is preferred unless every child is hopeless (then fall back to `best_move`).
     let ln_total = (total_visits as f64).ln();
-    let sqrt_total = (total_visits as f64).sqrt();
-    let puct = node.priors.zip(mode.c_puct());
-    let fpu = if puct.is_some() {
-        let (mut sw, mut sv) = (0.0f64, 0u64);
-        for (_, s) in node.children.iter() {
-            let (cv, cw) = s.load();
-            sv += cv as u64;
-            sw += cw;
-        }
-        if sv > 0 {
-            sw / sv as f64
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
     let mut best_move: Option<(BalatroMove, OrderedFloat<f64>)> = None;
     let mut best_nh: Option<(BalatroMove, OrderedFloat<f64>)> = None;
     let mut hopeless_count = 0u64;
-    // 063: progressive widening — only the first `m` children (in this node's
-    // widening order) are eligible for selection. `Off` ⇒ `m == len` ⇒ the full
-    // slice, byte-identical to master. Newly-eligible unvisited children still
-    // score `+∞` and get tried once as `m` grows with visits.
-    let eligible = widening.eligible(total_visits, node.children.len());
-    for (i, (m, s)) in node.children.iter().enumerate().take(eligible) {
+    for (m, s) in node.children.iter() {
         let (v, w) = s.load();
-        let score = match puct {
-            Some((priors, c_puct)) => {
-                let q = if v > 0 { w / v as f64 } else { fpu };
-                let u = c_puct * priors[i] as f64 * sqrt_total / (1.0 + v as f64);
-                OrderedFloat(q + u)
-            }
-            None => ucb_score(v, w, ln_total, c),
-        };
+        let score = ucb_score(v, w, ln_total, c);
         if best_move.map_or(true, |(_, b)| score > b) {
             best_move = Some((*m, score));
         }
@@ -916,11 +531,8 @@ fn simulate<'h>(
     let sel_stats = find(&node, &selected).expect("selected must exist");
     sel_stats.visits.fetch_add(vloss, Ordering::Relaxed);
 
-    let next_state = match scenario {
-        Some(s) => state.apply_move_crn(selected, s),
-        None => state.apply_move(selected, rng),
-    };
-    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, greedy, leaf, mode, false, rng, scenario, widening);
+    let next_state = state.apply_move(selected, rng);
+    let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, rng);
 
     // Undo virtual loss and apply the real result. `wins` is an integer count
     // (064): for the 0/1 reward of the live engine `inc` is `0` or `1`, exactly
@@ -949,50 +561,13 @@ pub struct MonteCarloTreeSearch {
     exploration_constant: f64,
     hopeless_config: HopelessConfig,
     virtual_loss: u32,
-    /// Discard-aware greedy rollout at unexpanded nodes: play the best hand when
-    /// it clears the per-hand share `ceil(need / hands_left)`, else discard the
-    /// chaff to build. Adopted (053) as the default; toggled off only to A/B
-    /// against the old "play first enumerated move" rollout.
-    greedy_rollout: bool,
-    /// Optional learned value head (055 option D). When set with `lambda < 1`,
-    /// expanded leaves are scored `(1-λ)·net + λ·rollout` instead of a pure
-    /// rollout. `None` ⇒ the master pure-rollout leaf. `Arc` so one model is
-    /// shared across the many short-lived per-game searches without re-parsing
-    /// or deep-cloning the trees.
-    value_model: Option<Arc<dyn LeafValue>>,
-    /// Rollout weight λ for the leaf blend (055 option D). `1.0` (default) is the
-    /// master path; `0.0` is pure-net; in between blends. Ignored when
-    /// `value_model` is `None`.
-    lambda: f64,
-    /// PUCT policy-prior config (056 diagnostic). `None` (default) ⇒ plain UCB1.
-    /// The D3 greedy oracle (all nodes).
-    prior_cfg: Option<PriorCfg>,
-    /// Teacher-visit oracle (056): an explicit `(c_puct, dist)` prior applied at
-    /// the ROOT node only, set per decision from a strong search's visit shares.
-    /// Takes precedence over `prior_cfg` when set. `None` (default) ⇒ unused.
-    root_teacher: Option<(f64, FxHashMap<BalatroMove, f32>)>,
-    /// Uniform-root PUCT (056 D4 "free win"): when `Some(c_puct)`, the root uses
-    /// PUCT + FPU=parent-Q with a uniform `1/M` prior (UCB1 below). No learned
-    /// signal; lowest precedence (overridden by `root_teacher`/`prior_cfg`).
-    uniform_root: Option<f64>,
-    /// 059 — common-random-numbers / determinization. `Some(M)` runs the search
-    /// over a fixed pool of `M` shared draw scenarios so sibling-move estimates
-    /// are coupled (variance reduction for the ~0.002 win-prob Q-gaps). `None`
-    /// (default) ⇒ today's independent per-sim stochastic draws (byte-identical
-    /// to master). `M` is the bias↔variance knob: small M ⇒ strong coupling but
-    /// determinization (strategy-fusion) bias; large M ⇒ approaches stochastic.
-    crn: Option<usize>,
-    /// 063 — progressive widening on the move dimension. Default `Off` ⇒ the
-    /// selection loop sees all children in legal-move order, byte-identical master.
-    widening: WideningConfig,
     verbose: bool,
     /// When true, runs all sims on a single thread (preserves
     /// per-seed determinism for `play-many`).
     single_threaded: bool,
     last_search_stats: SearchStats,
-    /// Root visit distribution from the last search, exposed via
-    /// `top_moves`, `estimated_value`, and `total_visits`. The second field is
-    /// the reward sum (fractional once a value net is in play), not an int count.
+    /// Root visit distribution from the last search, exposed via `top_moves`,
+    /// `estimated_value`, and `total_visits`: per move, `(visits, win_count)`.
     last_root_stats: FxHashMap<BalatroMove, (u32, f64)>,
 }
 
@@ -1006,14 +581,6 @@ impl MonteCarloTreeSearch {
             exploration_constant,
             hopeless_config,
             virtual_loss: 1,
-            greedy_rollout: true,
-            value_model: None,
-            lambda: 1.0,
-            prior_cfg: None,
-            root_teacher: None,
-            uniform_root: None,
-            crn: None,
-            widening: WideningConfig::default(),
             verbose: false,
             single_threaded: false,
             last_search_stats: SearchStats::default(),
@@ -1038,70 +605,6 @@ impl MonteCarloTreeSearch {
     #[allow(dead_code)]
     pub fn set_virtual_loss(&mut self, vloss: u32) {
         self.virtual_loss = vloss;
-    }
-
-    /// Toggle the discard-aware greedy rollout (default on, adopted 053).
-    /// Set `false` to A/B against the old "play first enumerated move" rollout.
-    pub fn set_greedy_rollout(&mut self, greedy: bool) {
-        self.greedy_rollout = greedy;
-    }
-
-    /// Install (or clear) the learned value head used at expanded leaves
-    /// (055 option D). With a model set and `lambda < 1`, leaves are scored
-    /// `(1-λ)·net + λ·rollout`; `None` restores the pure-rollout master leaf.
-    pub fn set_value_model(&mut self, model: Option<Arc<dyn LeafValue>>) {
-        self.value_model = model;
-    }
-
-    /// Set the rollout weight λ ∈ [0, 1] for the leaf blend (055 option D).
-    /// `1.0` = pure rollout (master), `0.0` = pure net. Clamped to [0, 1].
-    pub fn set_lambda(&mut self, lambda: f64) {
-        self.lambda = lambda.clamp(0.0, 1.0);
-    }
-
-    /// Enable/disable the PUCT policy prior (056 diagnostic). `alpha <= 0`
-    /// disables it (plain UCB1); otherwise selection uses PUCT with `c_puct` and
-    /// an oracle prior placing mass `alpha` on the discard-aware greedy move.
-    pub fn set_prior(&mut self, c_puct: f64, alpha: f64) {
-        self.prior_cfg = if alpha > 0.0 {
-            Some(PriorCfg { c_puct, alpha })
-        } else {
-            None
-        };
-    }
-
-    /// Install (or clear) the teacher-visit oracle prior (056 H1/H2 test): an
-    /// explicit per-move distribution applied at the ROOT node only, set fresh
-    /// each decision from a strong search's visit shares. `Some` takes precedence
-    /// over `set_prior`; `None` clears it (back to UCB1 or the greedy oracle).
-    pub fn set_root_prior(&mut self, prior: Option<(f64, FxHashMap<BalatroMove, f32>)>) {
-        self.root_teacher = prior;
-    }
-
-    /// Enable/disable uniform-root PUCT (056 D4 "free win"): `Some(c_puct)` makes
-    /// the root use PUCT + FPU=parent-Q over a uniform `1/M` prior (UCB1 below),
-    /// no learned signal. `None` (default) ⇒ plain UCB1 root. Lowest precedence.
-    pub fn set_uniform_root(&mut self, c_puct: Option<f64>) {
-        self.uniform_root = c_puct;
-    }
-
-    /// 059 — enable common-random-numbers / determinization. `Some(M)` (M ≥ 1)
-    /// runs the search over a fixed pool of `M` shared draw scenarios so sibling
-    /// moves are compared on the same sampled futures; `None`/`Some(0)` ⇒ the
-    /// default independent stochastic draws (byte-identical to master).
-    pub fn set_crn(&mut self, m: Option<usize>) {
-        self.crn = match m {
-            Some(0) => None,
-            other => other,
-        };
-    }
-
-    /// 063 — configure progressive widening. `mode` selects the child-ordering
-    /// (off/random/heuristic); `k`,`alpha` set the schedule `m(N)=ceil(k·N^α)`.
-    /// `WideningConfig::off()` (the default) restores the byte-identical master
-    /// selection over all children.
-    pub fn set_widening(&mut self, cfg: WideningConfig) {
-        self.widening = cfg;
     }
 
     pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize, seed: u64) -> BalatroMove {
@@ -1186,42 +689,6 @@ impl MonteCarloTreeSearch {
         let c = self.exploration_constant;
         let hcfg = self.hopeless_config;
         let vloss = self.virtual_loss;
-        let greedy = self.greedy_rollout;
-        let widening = self.widening;
-        // 055 option D leaf evaluator. With no model (or λ=1) this is the master
-        // pure-rollout leaf and the search is byte-identical to pre-055. `Copy`,
-        // so every worker shares the borrow of the (immutable) value model.
-        let leaf = match &self.value_model {
-            Some(m) => LeafEval { model: Some(m.as_ref()), lambda: self.lambda },
-            None => LeafEval::rollout_only(),
-        };
-        // 056 prior mode. Teacher (root-only explicit dist) takes precedence over
-        // the D3 greedy oracle. Cloned into a local so the parallel closures
-        // borrow it (not `self`, which is mutated when stats are written below).
-        let root_teacher = self.root_teacher.clone();
-        let prior_cfg = self.prior_cfg;
-        let uniform_root = self.uniform_root;
-        let mode = match &root_teacher {
-            Some((c_puct, dist)) => PriorMode::Teacher { c_puct: *c_puct, dist },
-            None => match prior_cfg {
-                Some(cfg) => PriorMode::Greedy { c_puct: cfg.c_puct, alpha: cfg.alpha },
-                None => match uniform_root {
-                    Some(c_puct) => PriorMode::UniformRoot { c_puct },
-                    None => PriorMode::Off,
-                },
-            },
-        };
-
-        // 059 — build the shared CRN scenario pool ONCE, deterministically from
-        // the search seed, so every worker and (statistically) every root move is
-        // evaluated against the SAME `M` draw worlds — that shared evaluation is
-        // what couples sibling-move estimates. `None` ⇒ stochastic master path.
-        // `Option<&[u64]>` is `Copy`, so the parallel closures capture it freely.
-        let crn_pool_vec: Option<Vec<u64>> = self.crn.map(|m| {
-            let mut r = WyRand::new(seed ^ 0xC121_5EED_C0DE_0059);
-            (0..m.max(1)).map(|_| r.rand()).collect()
-        });
-        let crn_pool: Option<&[u64]> = crn_pool_vec.as_deref();
 
         // Each worker grabs ONE `Member` (its own bump arena) and reuses it
         // across all of its simulations — `herd.get()` locks the pool, so it
@@ -1241,10 +708,9 @@ impl MonteCarloTreeSearch {
                     for (seed, sims) in worker_seeds.into_iter().zip(per_thread) {
                         let mut local = LocalCounters::default();
                         let mut rng = WyRand::new(seed);
-                        for k in 0..sims {
+                        for _ in 0..sims {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            let scenario = crn_pool.map(|p| p[k % p.len()]);
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario, widening);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
                             local.sims += 1;
                         }
                         local.flush_into(&counters);
@@ -1257,10 +723,9 @@ impl MonteCarloTreeSearch {
                             let member = herd.get();
                             let mut local = LocalCounters::default();
                             let mut rng = WyRand::new(seed);
-                            for k in 0..sims {
+                            for _ in 0..sims {
                                 let mut sim_rng = WyRand::new(rng.rand());
-                                let scenario = crn_pool.map(|p| p[k % p.len()]);
-                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario, widening);
+                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
                                 local.sims += 1;
                             }
                             local.flush_into(&counters);
@@ -1273,13 +738,10 @@ impl MonteCarloTreeSearch {
                     for seed in worker_seeds {
                         let mut local = LocalCounters::default();
                         let mut rng = WyRand::new(seed);
-                        let mut k = 0usize;
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            let scenario = crn_pool.map(|p| p[k % p.len()]);
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario, widening);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
                             local.sims += 1;
-                            k += 1;
                         }
                         local.flush_into(&counters);
                     }
@@ -1288,13 +750,10 @@ impl MonteCarloTreeSearch {
                         let member = herd.get();
                         let mut local = LocalCounters::default();
                         let mut rng = WyRand::new(seed);
-                        let mut k = 0usize;
                         while start.elapsed() < duration {
                             let mut sim_rng = WyRand::new(rng.rand());
-                            let scenario = crn_pool.map(|p| p[k % p.len()]);
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, greedy, leaf, mode, true, &mut sim_rng, scenario, widening);
+                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
                             local.sims += 1;
-                            k += 1;
                         }
                         local.flush_into(&counters);
                     });

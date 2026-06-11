@@ -41,9 +41,6 @@ struct Args {
 
     #[arg(long, default_value_t = false)]
     single_threaded: bool,
-
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    greedy_rollout: bool,
 }
 
 fn main() {
@@ -69,7 +66,6 @@ fn main() {
         HopelessConfig::default(),
     );
     mcts.set_single_threaded(args.single_threaded);
-    mcts.set_greedy_rollout(args.greedy_rollout);
 
     // Use the seed itself (not a fresh draw) so multiple hyperfine runs
     // do exactly the same MCTS work.

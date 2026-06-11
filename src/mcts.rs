@@ -128,43 +128,40 @@ impl SearchStats {
 // Shared atomic tree
 // ---------------------------------------------------------------------------
 
-/// Fixed-point scale for the reward sum (055 option D). Rewards live in `[0, 1]`;
-/// a leaf value can be fractional (a value-net / rollout blend), but `wins` must
-/// stay an integer atomic to avoid a CAS-on-f64 loop in the hot backprop. We
-/// accumulate `round(reward * REWARD_SCALE)` and divide on read. A power of two
-/// makes the off-arm exact: a `0.0`/`1.0` reward maps to `0`/`REWARD_SCALE`, and
-/// `(k * REWARD_SCALE) as f64 / REWARD_SCALE == k` bit-for-bit, so with no value
-/// model the win-rate every UCB/pruning decision sees is byte-identical to the
-/// pre-055 integer-count tree. `1<<20 ≈ 1e6` keeps `visits * REWARD_SCALE` far
-/// under `2^53` (and `u64`) even at millions of visits.
-const REWARD_SCALE: u64 = 1 << 20;
-const REWARD_SCALE_F: f64 = REWARD_SCALE as f64;
-
+/// 064: `wins` is a plain integer win COUNT (`AtomicU32`), not a fixed-point
+/// reward sum. The production engine has no value model, so every backprop'd
+/// reward is `0.0`/`1.0`: storing the count directly is byte-identical to the
+/// old `Σ round(reward * REWARD_SCALE)` scheme for the 0/1 path (UCB and the
+/// Wilson test both read `wins / visits`), but it (a) drops the per-child float
+/// division `/ REWARD_SCALE_F` from the hot selection scan and (b) shrinks
+/// `AtomicStats` from 16 → 8 bytes, doubling children-per-cacheline.
+///
+/// Tradeoff: this gives up fractional-reward accumulation, so reviving the
+/// (closed, 055) value head would need its own f32-bits accumulator. A non-0/1
+/// reward is rounded to nearest here — fine as a no-op for the live engine.
 struct AtomicStats {
     /// Includes virtual-loss "pending" visits. UCB reads this directly so
     /// concurrent descenders naturally see each other's in-flight work.
     visits: AtomicU32,
-    /// Fixed-point sum of rewards: `Σ round(reward * REWARD_SCALE)`. For the
-    /// integer 0/1 rewards of the off-arm this is exactly `wins * REWARD_SCALE`.
-    wins: AtomicU64,
+    /// Integer win count. `wins ≤ visits ≤` a few million ≪ `u32::MAX`.
+    wins: AtomicU32,
 }
 
 impl AtomicStats {
     fn new() -> Self {
         Self {
             visits: AtomicU32::new(0),
-            wins: AtomicU64::new(0),
+            wins: AtomicU32::new(0),
         }
     }
 
-    /// Returns `(visits, win_sum)` where `win_sum` is the real reward sum in
-    /// `[0, visits]` (fixed point decoded). For 0/1 rewards `win_sum` is the
-    /// exact integer win count as an `f64`.
+    /// Returns `(visits, wins)` where `wins` is the integer win count as an
+    /// `f64` (in `[0, visits]`), the form every UCB/pruning consumer expects.
     #[inline]
     fn load(&self) -> (u32, f64) {
         (
             self.visits.load(Ordering::Relaxed),
-            self.wins.load(Ordering::Relaxed) as f64 / REWARD_SCALE_F,
+            self.wins.load(Ordering::Relaxed) as f64,
         )
     }
 }
@@ -483,8 +480,8 @@ fn discard_aware_greedy_move(state: &BalatroState) -> BalatroMove {
     let score_needed = state.target_score.saturating_sub(state.score);
     let mut best = 0u16;
     let mut best_hand = CardSet::empty();
-    for hand in state.hand.hands() {
-        let sc = crate::game::score_hand(hand);
+    let mut it = state.hand.hands();
+    while let Some((hand, sc)) = it.next_with_score() {
         if sc > best {
             best = sc;
             best_hand = hand;
@@ -529,8 +526,9 @@ fn playout(
         // hand, so resolve it exactly instead of playing a final move.
         if state.hands_left == 1 && state.discards_left == 0 {
             let score_needed = state.target_score - state.score;
-            for hand in state.hand.hands() {
-                if crate::game::score_hand(hand) >= score_needed {
+            let mut it = state.hand.hands();
+            while let Some((_, sc)) = it.next_with_score() {
+                if sc >= score_needed {
                     counters.instant_wins += 1;
                     return 1.0;
                 }
@@ -780,8 +778,9 @@ fn simulate<'h>(
     // is deterministic given the hand.
     if state.hands_left == 1 && state.discards_left == 0 {
         let score_needed = state.target_score - state.score;
-        for hand in state.hand.hands() {
-            if crate::game::score_hand(hand) >= score_needed {
+        let mut it = state.hand.hands();
+        while let Some((_, sc)) = it.next_with_score() {
+            if sc >= score_needed {
                 counters.instant_wins += 1;
                 return 1.0;
             }
@@ -923,12 +922,12 @@ fn simulate<'h>(
     };
     let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, greedy, leaf, mode, false, rng, scenario, widening);
 
-    // Undo virtual loss and apply the real result. The reward is accumulated as
-    // fixed point (`round(reward * REWARD_SCALE)`); for the 0/1 off-arm this is
-    // `0` or `REWARD_SCALE`, i.e. exactly the old integer win increment.
+    // Undo virtual loss and apply the real result. `wins` is an integer count
+    // (064): for the 0/1 reward of the live engine `inc` is `0` or `1`, exactly
+    // the old integer win increment.
     sel_stats.visits.fetch_sub(vloss, Ordering::Relaxed);
     sel_stats.visits.fetch_add(1, Ordering::Relaxed);
-    let inc = (reward * REWARD_SCALE_F).round() as u64;
+    let inc = reward.round() as u32;
     if inc > 0 {
         sel_stats.wins.fetch_add(inc, Ordering::Relaxed);
     }

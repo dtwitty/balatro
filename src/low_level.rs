@@ -328,6 +328,47 @@ impl HandsIterator {
         }
         CardSet(result)
     }
+
+    /// Advance the Gosper state to the next combination, rolling over to the
+    /// next hand size `k` (and setting `done`) when the current `k` is
+    /// exhausted. Shared by `next` and `next_with_score`.
+    #[inline(always)]
+    fn advance(&mut self) {
+        let smallest = self.combination & self.combination.wrapping_neg();
+        let ripple = self.combination.wrapping_add(smallest);
+        let ones = self.combination ^ ripple;
+        let ones = (ones >> 2) / smallest;
+        let next_comb = ripple | ones;
+
+        if next_comb < (1u64 << self.n) {
+            self.combination = next_comb;
+        } else {
+            // Current k exhausted — advance to the next valid k. We stop
+            // at k > 5 (the game cap) or k > n (not enough cards left).
+            self.k += 1;
+            if self.k > 5 || self.k > self.n {
+                self.done = true;
+            } else {
+                self.combination = (1u64 << self.k) - 1;
+            }
+        }
+    }
+
+    /// Like `next`, but returns the subset's score alongside it via the fused
+    /// `mask_and_score` (064 #2): one bit-walk builds the `CardSet` and its LUT
+    /// score together, vs `next()` + `score_hand()` walking the bits twice.
+    /// Byte-identical to `(next(), score_hand(that))`. Used by the rollout's hot
+    /// greedy scan.
+    #[inline]
+    pub fn next_with_score(&mut self) -> Option<(CardSet, u16)> {
+        if self.done {
+            return None;
+        }
+        let (mask, score) =
+            crate::hand_lut::mask_and_score(&self.bit_masks, self.combination, self.k as usize);
+        self.advance();
+        Some((CardSet(mask), score))
+    }
 }
 
 impl Iterator for HandsIterator {
@@ -340,28 +381,7 @@ impl Iterator for HandsIterator {
         }
 
         let result = self.to_cardset();
-
-        // Try Gosper advance within the current k.
-        let smallest = self.combination & self.combination.wrapping_neg();
-        let ripple = self.combination.wrapping_add(smallest);
-        let ones = self.combination ^ ripple;
-        let ones = (ones >> 2) / smallest;
-        let next_comb = ripple | ones;
-
-        if next_comb < (1u64 << self.n) {
-            self.combination = next_comb;
-            return Some(result);
-        }
-
-        // Current k exhausted — advance to the next valid k. We stop
-        // at k > 5 (the game cap) or k > n (not enough cards left).
-        self.k += 1;
-        if self.k > 5 || self.k > self.n {
-            self.done = true;
-        } else {
-            self.combination = (1u64 << self.k) - 1;
-        }
-
+        self.advance();
         Some(result)
     }
 }
@@ -451,6 +471,29 @@ mod tests {
     fn new_deck_has_52_cards() {
         let deck = CardSet::new_deck();
         assert_eq!(deck.len(), 52);
+    }
+
+    #[test]
+    fn next_with_score_matches_next_plus_score_hand() {
+        // 064 #2: the fused scored iterator must yield exactly the same
+        // (CardSet, score) sequence as the plain iterator + score_hand, for
+        // every hand size 1..=8 (the game's hand-size range).
+        use crate::game::score_hand;
+        let deck = CardSet::new_deck();
+        let cards: Vec<_> = deck.iter().collect();
+        for n in 1..=8usize {
+            let mask = cards[..n]
+                .iter()
+                .fold(CardSet::empty(), |s, &c| s.insert(c));
+            let plain: Vec<(CardSet, u16)> =
+                mask.hands().map(|h| (h, score_hand(h))).collect();
+            let mut it = mask.hands();
+            let mut fused: Vec<(CardSet, u16)> = Vec::new();
+            while let Some(pair) = it.next_with_score() {
+                fused.push(pair);
+            }
+            assert_eq!(plain, fused, "mismatch for hand size {n}");
+        }
     }
 
     #[test]

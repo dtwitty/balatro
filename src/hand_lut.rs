@@ -229,6 +229,46 @@ pub fn lookup_score(cards: CardSet) -> u16 {
     }
 }
 
+/// 064 #2: fused mask-build + score for one subset of a source hand, for the
+/// rollout's hot greedy scan. `bit_masks` holds the ascending single-bit masks
+/// of the source hand's cards (`HandsIterator::bit_masks`); `combination` is the
+/// `k`-bit selector over them (`HandsIterator::combination`). We walk the
+/// selected bits ONCE, accumulating both the global `CardSet` mask and the LUT
+/// rank, then load the score.
+///
+/// This is byte-identical to `to_cardset(combination)` followed by
+/// `lookup_score(mask)`, but folds their two separate `k`-length bit-walks into
+/// one and drops the `count_ones()` size-dispatch (the caller already knows
+/// `k`). The accumulated `idx` equals `mask_to_index(mask, k)`: `bit_masks` is
+/// ascending and we visit `combination`'s bits low-to-high, so the card
+/// positions are ascending with `i = 1..=k`, exactly as `mask_to_index` walks
+/// the final mask.
+#[inline(always)]
+pub fn mask_and_score(bit_masks: &[u64; 8], combination: u64, k: usize) -> (u64, u16) {
+    let mut mask = 0u64;
+    let mut idx = 0usize;
+    let mut comb = combination;
+    let mut i = 1usize;
+    while comb != 0 {
+        let j = comb.trailing_zeros() as usize;
+        let bm = bit_masks[j];
+        mask |= bm;
+        let pos = (bm.trailing_zeros() & 63) as usize;
+        idx += BINOMIAL_LUT[pos][i];
+        comb &= comb - 1;
+        i += 1;
+    }
+    let score = match k {
+        1 => SCORES_1[idx],
+        2 => SCORES_2[idx],
+        3 => SCORES_3[idx],
+        4 => SCORES_4[idx],
+        5 => SCORES_5[idx],
+        _ => unreachable!("mask_and_score requires 1..=5 cards, got {}", k),
+    };
+    (mask, score)
+}
+
 #[cfg(test)]
 mod tests_028 {
     use super::*;

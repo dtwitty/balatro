@@ -29,8 +29,12 @@ use bumpalo_herd::{Herd, Member};
 use std::time::{Duration, Instant};
 use wyrand::WyRand;
 
+/// The strongest UCB1 exploration constant for this game (empirically tuned).
+/// The single source of truth for the default every binary should run with.
+pub const DEFAULT_EXPLORATION_CONSTANT: f64 = 0.5;
+
 // ---------------------------------------------------------------------------
-// HopelessConfig (unchanged from the prior root-parallel implementation)
+// HopelessConfig
 // ---------------------------------------------------------------------------
 
 /// Configuration for hopeless branch pruning.

@@ -7,7 +7,7 @@
 
 use balatro::game::BalatroState;
 use balatro::low_level::CardSet;
-use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch};
+use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch, DEFAULT_EXPLORATION_CONSTANT};
 use clap::Parser;
 use wyrand::WyRand;
 
@@ -15,31 +15,31 @@ use wyrand::WyRand;
 #[command(name = "balatro-bench-step")]
 #[command(about = "Time a single MCTS best_move() call on a deterministic state", long_about = None)]
 struct Args {
-    #[arg(long, default_value_t = 800)]
+    #[arg(long, default_value_t = 800, help = "Target score to win the round")]
     target_score: u16,
 
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, help = "Current score (mid-game start state)")]
     score: u16,
 
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 4, help = "Hands remaining")]
     hands_left: u8,
 
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 3, help = "Discards remaining")]
     discards_left: u8,
 
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 8, help = "Number of cards in hand")]
     initial_hand_size: u8,
 
-    #[arg(long, default_value_t = 42)]
+    #[arg(long, default_value_t = 42, help = "Random seed for the deterministic state + search")]
     seed: u64,
 
-    #[arg(long, default_value_t = 200_000)]
+    #[arg(long, default_value_t = 200_000, help = "MCTS simulations for the single call")]
     num_simulations: usize,
 
-    #[arg(long, default_value_t = 0.5)]
+    #[arg(long, default_value_t = DEFAULT_EXPLORATION_CONSTANT, help = "MCTS exploration constant")]
     exploration_constant: f64,
 
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, help = "Single-threaded search (for profiling)")]
     single_threaded: bool,
 }
 

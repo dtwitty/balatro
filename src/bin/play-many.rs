@@ -12,7 +12,7 @@
 
 use balatro::game::{BalatroMove, BalatroState, Outcome};
 use balatro::low_level::CardSet;
-use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch};
+use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch, DEFAULT_EXPLORATION_CONSTANT};
 use clap::Parser;
 use rand::RngCore;
 use rayon::prelude::*;
@@ -22,37 +22,36 @@ use wyrand::WyRand;
 #[command(name = "balatro-play-many")]
 #[command(about = "Play many seeded games and report win rate + 95% CI", long_about = None)]
 struct Args {
-    #[arg(long)]
+    #[arg(long, help = "Target score to win the round")]
     target_score: u16,
 
-    #[arg(long, default_value_t = 400)]
+    #[arg(long, default_value_t = 400, help = "Number of seeded games to play")]
     num_seeds: u64,
 
-    #[arg(long)]
+    #[arg(long, help = "MCTS simulations per move")]
     num_simulations: usize,
 
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 8, help = "Initial number of cards in hand")]
     initial_hand_size: u8,
 
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 4, help = "Initial number of hands allowed")]
     initial_hands: u8,
 
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
     initial_discards: u8,
 
-    #[arg(long, default_value_t = 0.5)]
+    #[arg(long, default_value_t = DEFAULT_EXPLORATION_CONSTANT, help = "MCTS exploration constant")]
     exploration_constant: f64,
 
-    /// Override rayon's thread count. Default: rayon's default (all cores).
-    #[arg(long)]
-    threads: Option<usize>,
+    #[arg(long, help = "Number of threads to use (default: all available)")]
+    num_threads: Option<usize>,
 
     /// When true, each MCTS call runs single-threaded and games run in
     /// parallel via rayon (deterministic per seed). When false, each MCTS
     /// call uses all rayon threads and games run sequentially (matches
     /// production assist-like usage; per-seed determinism is lost but the
     /// aggregate rate is identical in expectation).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, help = "Single-threaded MCTS, games parallel (deterministic per seed)")]
     single_threaded_mcts: bool,
 }
 
@@ -113,7 +112,7 @@ fn wilson_95(wins: u64, n: u64) -> (f64, f64) {
 fn main() {
     let args = Args::parse();
 
-    if let Some(t) = args.threads {
+    if let Some(t) = args.num_threads {
         rayon::ThreadPoolBuilder::new()
             .num_threads(t)
             .build_global()

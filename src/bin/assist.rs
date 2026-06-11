@@ -48,7 +48,7 @@ struct Args {
     #[arg(long, default_value_t = 10, help = "Number of top moves to display")]
     top_n: usize,
 
-    #[arg(long, default_value_t = 0.5, help = "MCTS exploration constant")]
+    #[arg(long, default_value_t = mcts::DEFAULT_EXPLORATION_CONSTANT, help = "MCTS exploration constant")]
     exploration_constant: f64,
 
     #[arg(long, default_value_t = 0.01, help = "Hopeless pruning threshold (0 to disable)")]

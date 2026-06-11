@@ -103,7 +103,7 @@ extra discard no longer compensates for the +50% target jump once the
 greedy rollout has lifted the t800 ceiling. t1200 remains the only target
 with meaningful headroom (the F1 sim-budget probe targets it).
 
-E1 here uses **`--single-threaded-mcts --threads 7`**: each game runs a
+E1 here uses **`--single-threaded-mcts --num-threads 7`**: each game runs a
 single-threaded MCTS and games run in parallel across the 7 cores. This
 is **byte-reproducible per seed** (it reproduces the 063 `off` arm to the
 exact win count) and is the standard for recent runs. The aggregate rate

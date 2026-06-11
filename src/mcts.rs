@@ -1,18 +1,15 @@
 //! Tree-parallel MCTS with virtual loss.
 //!
 //! All worker threads descend a single shared `DashMap`-backed tree. Visit
-//! counts and win counts are inline `AtomicU32` per `(state, action)`
-//! pair. Virtual loss is applied via `fetch_add(VLOSS)` on descent and
-//! undone via `fetch_sub(VLOSS) + fetch_add(1)` on backprop, so workers
-//! see each other's pending visits and naturally diverge across promising
-//! branches.
+//! counts and win counts are inline `AtomicU32` per `(state, action)` pair.
+//! Virtual loss is applied via `fetch_add(VLOSS)` on descent and undone via
+//! `fetch_sub(VLOSS) + fetch_add(1)` on backprop, so workers see each other's
+//! pending visits and naturally diverge across promising branches.
 //!
-//! Adopted from experiment 037 after the 100K-sim audit showed it beats
-//! root parallelism and single-thread at both target=1000 and target=1200.
-//! Default `virtual_loss = 1` matched the empirically best setting.
-//!
-//! Hopeless pruning (Wilson upper-bound, threshold=0.01, z=1.96,
-//! min_visits=10) and 028's size-gated instant-win check are preserved.
+//! Selection is UCB1; leaves are evaluated by a node-free discard-aware greedy
+//! rollout. Two prunes cut work: a Wilson upper-bound "hopeless" test drops
+//! provably-losing children, and a size-gated instant-win check resolves a node
+//! whose hand already clears the target.
 
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::low_level::CardSet;
@@ -125,17 +122,11 @@ impl SearchStats {
 // Shared atomic tree
 // ---------------------------------------------------------------------------
 
-/// 064: `wins` is a plain integer win COUNT (`AtomicU32`), not a fixed-point
-/// reward sum. The production engine has no value model, so every backprop'd
-/// reward is `0.0`/`1.0`: storing the count directly is byte-identical to the
-/// old `Σ round(reward * REWARD_SCALE)` scheme for the 0/1 path (UCB and the
-/// Wilson test both read `wins / visits`), but it (a) drops the per-child float
-/// division `/ REWARD_SCALE_F` from the hot selection scan and (b) shrinks
-/// `AtomicStats` from 16 → 8 bytes, doubling children-per-cacheline.
-///
-/// Tradeoff: this gives up fractional-reward accumulation, so reviving the
-/// (closed, 055) value head would need its own f32-bits accumulator. A non-0/1
-/// reward is rounded to nearest here — fine as a no-op for the live engine.
+/// Per-edge `(visits, wins)` stats, both inline `AtomicU32`. Rewards are 0/1
+/// (win/loss), so `wins` is a plain integer count: UCB and the Wilson test read
+/// `wins / visits` directly, with no float in the hot selection scan. At 8 bytes
+/// this packs two children per cache line — the children array is scanned in full
+/// on every descent, so its density is the dominant cache axis (064).
 struct AtomicStats {
     /// Includes virtual-loss "pending" visits. UCB reads this directly so
     /// concurrent descenders naturally see each other's in-flight work.
@@ -377,13 +368,9 @@ fn ucb_score(visits: u32, wins: f64, ln_total: f64, c: f64) -> OrderedFloat<f64>
     OrderedFloat(avg + bonus)
 }
 
-/// Wilson upper-bound "hopeless" test. `wins` is the reward sum (fractional once
-/// a value net is in play). Note Wilson assumes Bernoulli counts; for a bounded
-/// `[0,1]` reward with mean `p` the variance is at most `p(1-p)` (Bernoulli is
-/// the maximizer), so the Wilson spread is an *over*-estimate and the upper
-/// bound is conservative — it prunes no branch a tighter bound would have kept.
-/// That keeps the off-arm exact (0/1 ⇒ true Bernoulli) and the value-arm safe
-/// without a separate Hoeffding parameterization.
+/// Wilson upper-bound "hopeless" test: prune a child whose win-rate upper
+/// confidence bound is below `threshold`. Rewards are Bernoulli 0/1, so the
+/// Wilson interval is exact here.
 #[inline]
 fn is_hopeless_atomic(
     visits: u32,
@@ -534,9 +521,8 @@ fn simulate<'h>(
     let next_state = state.apply_move(selected, rng);
     let reward = simulate(tree, member, &mut *counters, next_state, c, hcfg, vloss, rng);
 
-    // Undo virtual loss and apply the real result. `wins` is an integer count
-    // (064): for the 0/1 reward of the live engine `inc` is `0` or `1`, exactly
-    // the old integer win increment.
+    // Undo virtual loss and apply the real result: the reward is 0.0/1.0, so
+    // `inc` is 0 or 1 added to the integer win count.
     sel_stats.visits.fetch_sub(vloss, Ordering::Relaxed);
     sel_stats.visits.fetch_add(1, Ordering::Relaxed);
     let inc = reward.round() as u32;
@@ -690,13 +676,29 @@ impl MonteCarloTreeSearch {
         let hcfg = self.hopeless_config;
         let vloss = self.virtual_loss;
 
-        // Each worker grabs ONE `Member` (its own bump arena) and reuses it
-        // across all of its simulations — `herd.get()` locks the pool, so it
-        // must be amortized, never called per node. One rayon task per worker
-        // (worker_seeds has `num_threads` entries), so `get()` runs
-        // `num_threads` times total.
+        // One worker: grab ONE `Member` (its own bump arena) and reuse it across
+        // all of its simulations — `herd.get()` locks the pool, so it is amortized
+        // here, never called per node. Runs sims until `stop(i)` (i = sims done so
+        // far), then folds its thread-local counters into the shared totals once.
+        // The stop predicate is the only thing the two search limits differ in.
+        let run_worker = |seed: u64, stop: &dyn Fn(usize) -> bool| {
+            let member = herd.get();
+            let mut local = LocalCounters::default();
+            let mut rng = WyRand::new(seed);
+            let mut i = 0usize;
+            while !stop(i) {
+                let mut sim_rng = WyRand::new(rng.rand());
+                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
+                local.sims += 1;
+                i += 1;
+            }
+            local.flush_into(&counters);
+        };
+
+        // One rayon task per worker (`worker_seeds` has `num_threads` entries).
         match limit {
             SearchLimit::Simulations(num_simulations) => {
+                // Split the sim budget across workers, remainder to the first few.
                 let per_thread: Vec<usize> = (0..num_threads)
                     .map(|i| {
                         num_simulations / num_threads
@@ -704,59 +706,24 @@ impl MonteCarloTreeSearch {
                     })
                     .collect();
                 if self.single_threaded {
-                    let member = herd.get();
                     for (seed, sims) in worker_seeds.into_iter().zip(per_thread) {
-                        let mut local = LocalCounters::default();
-                        let mut rng = WyRand::new(seed);
-                        for _ in 0..sims {
-                            let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
-                            local.sims += 1;
-                        }
-                        local.flush_into(&counters);
+                        run_worker(seed, &move |i| i >= sims);
                     }
                 } else {
                     worker_seeds
                         .into_par_iter()
                         .zip(per_thread.into_par_iter())
-                        .for_each(|(seed, sims)| {
-                            let member = herd.get();
-                            let mut local = LocalCounters::default();
-                            let mut rng = WyRand::new(seed);
-                            for _ in 0..sims {
-                                let mut sim_rng = WyRand::new(rng.rand());
-                                simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
-                                local.sims += 1;
-                            }
-                            local.flush_into(&counters);
-                        });
+                        .for_each(|(seed, sims)| run_worker(seed, &move |i| i >= sims));
                 }
             }
             SearchLimit::Time(duration) => {
+                let stop = |_: usize| start.elapsed() >= duration;
                 if self.single_threaded {
-                    let member = herd.get();
                     for seed in worker_seeds {
-                        let mut local = LocalCounters::default();
-                        let mut rng = WyRand::new(seed);
-                        while start.elapsed() < duration {
-                            let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
-                            local.sims += 1;
-                        }
-                        local.flush_into(&counters);
+                        run_worker(seed, &stop);
                     }
                 } else {
-                    worker_seeds.into_par_iter().for_each(|seed| {
-                        let member = herd.get();
-                        let mut local = LocalCounters::default();
-                        let mut rng = WyRand::new(seed);
-                        while start.elapsed() < duration {
-                            let mut sim_rng = WyRand::new(rng.rand());
-                            simulate(&tree, &member, &mut local, state.clone(), c, hcfg, vloss, &mut sim_rng);
-                            local.sims += 1;
-                        }
-                        local.flush_into(&counters);
-                    });
+                    worker_seeds.into_par_iter().for_each(|seed| run_worker(seed, &stop));
                 }
             }
         }

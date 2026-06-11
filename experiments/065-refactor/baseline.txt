@@ -1,0 +1,12 @@
+# 065 golden baseline — master f38b545 — N=150 single-threaded-mcts (deterministic per seed)
+# generated f38b545 on 065-refactor
+WINCOUNT t300 sims=20000 :: target=300 sims=20000 N=150 wins=131 rate=0.8733 ci95=[0.8106,0.9174]
+WINCOUNT t800 sims=20000 :: target=800 sims=20000 N=150 wins=118 rate=0.7867 ci95=[0.7144,0.8446]
+WINCOUNT t1200 sims=20000 :: target=1200 sims=20000 N=150 wins=72 rate=0.4800 ci95=[0.4016,0.5594]
+WINCOUNT t300 sims=200000 :: target=300 sims=200000 N=150 wins=130 rate=0.8667 ci95=[0.8030,0.9120]
+WINCOUNT t800 sims=200000 :: target=800 sims=200000 N=150 wins=122 rate=0.8133 ci95=[0.7434,0.8676]
+WINCOUNT t1200 sims=200000 :: target=1200 sims=200000 N=150 wins=86 rate=0.5733 ci95=[0.4933,0.6497]
+# --- bench-step sims/sec reference (single-call, default greedy) ---
+BENCH t300 :: Discard(CardSet(306446338)) tree_nodes=193927 sims=200000 tree_hits=204252 nodes_per_sim=0.97 
+BENCH t800 :: Play(CardSet(147334558121986)) tree_nodes=199995 sims=200000 tree_hits=207872 nodes_per_sim=1.00 
+BENCH t1200 :: Discard(CardSet(306446338)) tree_nodes=200000 sims=200000 tree_hits=207685 nodes_per_sim=1.00 

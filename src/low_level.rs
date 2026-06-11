@@ -36,13 +36,6 @@ impl CardSet {
     }
 
     #[inline(always)]
-    pub fn remove(self, card: Card) -> Self {
-        let index = card_to_index(card);
-        let x = self.0 & !(1 << index);
-        CardSet(x)
-    }
-
-    #[inline(always)]
     pub fn remove_all(self, other: CardSet) -> Self {
         let x = self.0 & !other.0;
         CardSet(x)
@@ -63,21 +56,6 @@ impl CardSet {
             x &= !(1 << bit_pos);
             Some(index_to_card(bit_pos))
         })
-    }
-
-    /// Draw a single card from the set.
-    #[inline]
-    pub fn draw(self, rng: &mut impl Rng) -> Option<(Card, Self)> {
-        let num_cards = self.0.count_ones() as u64;
-        if num_cards == 0 {
-            return None;
-        }
-
-        let idx = rng.random_range(0..num_cards);
-        let bit_pos = select(self.0, idx)?;
-        let card = index_to_card(bit_pos);
-        let x = self.0 & !(1 << bit_pos);
-        Some((card, CardSet(x)))
     }
 
     /// Draw multiple cards from the set.
@@ -107,137 +85,15 @@ impl CardSet {
         Some((CardSet(drawn), CardSet(remaining)))
     }
 
-    pub fn combinations<const N: usize>(self) -> CombinationIterator {
-        CombinationIterator::new(self.0, N)
-    }
-
     pub fn hands(self) -> HandsIterator {
         HandsIterator::new(self.0)
-    }
-
-    // Returns a random hand of up to 5 cards from the set.
-    pub fn random_hand(&self, rng: &mut impl Rng) -> Option<CardSet> {
-        if self.len() == 0 {
-            return None;
-        }
-        let hand_size = rng.random_range(1..=5).min(self.len());
-        let (hand, _) = self.draw_multiple(hand_size, rng)?;
-        Some(hand)
-    }
-
-    pub fn rank_histogram(self) -> [u8; 13] {
-        let mut histogram = [0u8; 13];
-        for card in self.iter() {
-            let rank_index = card.rank() as usize;
-            histogram[rank_index] += 1;
-        }
-        histogram
-    }
-
-    pub fn suit_histogram(self) -> [u8; 4] {
-        let mut histogram = [0u8; 4];
-        for card in self.iter() {
-            let suit_index = card.suit() as usize;
-            histogram[suit_index] += 1;
-        }
-        histogram
-    }
-}
-
-/// Compact combination iterator. Stores the original mask and computes
-/// positions on-the-fly via Gosper's hack on `combination`.
-#[derive(Debug, Clone, Copy)]
-pub struct CombinationIterator {
-    mask: u64,        // Original card positions
-    combination: u64, // Current selection (indices into popcount)
-    n: u8,            // Number of cards in mask
-    done: bool,
-}
-
-impl CombinationIterator {
-    fn new(mask: u64, k: usize) -> Self {
-        let n = mask.count_ones() as u8;
-
-        if k == 0 || k as u8 > n {
-            return Self {
-                mask,
-                combination: 0,
-                n,
-                done: true,
-            };
-        }
-
-        Self {
-            mask,
-            combination: (1u64 << k) - 1,
-            n,
-            done: false,
-        }
-    }
-
-    /// Convert combination bits to actual card positions
-    /// Uses the mask to map selection indices to card bits
-    #[inline(always)]
-    fn to_cardset(&self) -> CardSet {
-        let mut result = 0u64;
-        let mut comb = self.combination;
-        let mut remaining_mask = self.mask;
-        
-        while comb != 0 {
-            // Extract the lowest set bit from remaining_mask
-            let lowest_bit = remaining_mask & remaining_mask.wrapping_neg();
-            
-            // If this index is selected in combination, add to result
-            // Use branchless selection: mask with -(comb & 1) which is all 1s or all 0s
-            let select_mask = (comb & 1).wrapping_neg();
-            result |= lowest_bit & select_mask;
-            
-            // Move to next card in mask and combination
-            remaining_mask ^= lowest_bit;
-            comb >>= 1;
-        }
-        
-        CardSet(result)
-    }
-}
-
-impl Iterator for CombinationIterator {
-    type Item = CardSet;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-
-        let result = self.to_cardset();
-
-        // Gosper's hack for next combination
-        let smallest = self.combination & self.combination.wrapping_neg();
-        if smallest == 0 {
-            // Edge case: combination is 0, we're done
-            self.done = true;
-            return Some(result);
-        }
-        let ripple = self.combination.wrapping_add(smallest);
-        let ones = self.combination ^ ripple;
-        let ones = (ones >> 2) / smallest;
-        let next = ripple | ones;
-
-        if next >= (1u64 << self.n) {
-            self.done = true;
-        } else {
-            self.combination = next;
-        }
-
-        Some(result)
     }
 }
 
 /// Single-state-machine iterator over all 1-to-5 card subsets of a
-/// `CardSet`. Equivalent to `combinations::<1>().chain(<2>).chain(<3>)
-/// .chain(<4>).chain(<5>)` but with one `done` flag and one Gosper
-/// state instead of a 5-deep `Chain` type. See experiment 011.
+/// `CardSet`, in ascending hand-size order. One `done` flag and one Gosper
+/// state, rather than a 5-deep `Chain` of per-size combination iterators.
+/// See experiment 011.
 #[derive(Debug, Clone, Copy)]
 pub struct HandsIterator {
     /// Precomputed single-bit masks for each set bit of the original input
@@ -378,8 +234,11 @@ fn card_to_index(card: Card) -> u32 {
     rank_index * 4 + suit_index
 }
 
+/// Returns the bit position of the `n`-th set bit of `x` (0-indexed), or
+/// `None` if `x` has `≤ n` set bits. Branchless binary search over bit
+/// chunks; internal helper for `draw_multiple`.
 #[inline(always)]
-pub fn select(x: u64, n: u64) -> Option<u32> {
+fn select(x: u64, n: u64) -> Option<u32> {
     if n >= x.count_ones() as u64 {
         return None;
     }
@@ -540,22 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_card() {
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three));
-        let set = set.remove(Card::new(Spades, Two));
-        assert_eq!(set.len(), 1);
-    }
-
-    #[test]
-    fn remove_nonexistent_card() {
-        let set = CardSet::empty().insert(Card::new(Spades, Two));
-        let set = set.remove(Card::new(Hearts, Three));
-        assert_eq!(set.len(), 1);
-    }
-
-    #[test]
     fn remove_all() {
         let set = CardSet::empty()
             .insert(Card::new(Spades, Two))
@@ -586,38 +429,6 @@ mod tests {
         assert!(cards.contains(&Card::new(Spades, Two)));
         assert!(cards.contains(&Card::new(Hearts, King)));
         assert!(cards.contains(&Card::new(Diamonds, Ace)));
-    }
-
-    #[test]
-    fn draw_from_empty_set() {
-        let set = CardSet::empty();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-        let result = set.draw(&mut rng);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn draw_single_card() {
-        let card = Card::new(Spades, Ace);
-        let set = CardSet::empty().insert(card);
-        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-        let result = set.draw(&mut rng);
-        assert!(result.is_some());
-        let (drawn, remaining) = result.unwrap();
-        assert_eq!(drawn, card);
-        assert_eq!(remaining.len(), 0);
-    }
-
-    #[test]
-    fn draw_reduces_set_size() {
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three))
-            .insert(Card::new(Diamonds, Four));
-        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-        let (_drawn, remaining) = set.draw(&mut rng).unwrap();
-        assert_eq!(remaining.len(), 2);
-        assert_eq!(set.len(), 3);
     }
 
     #[test]
@@ -660,31 +471,6 @@ mod tests {
     }
 
     #[test]
-    fn combinations_two_from_three() {
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three))
-            .insert(Card::new(Diamonds, Four));
-        let combos: Vec<CardSet> = set.combinations::<2>().collect();
-        assert_eq!(combos.len(), 3);
-        for combo in combos {
-            assert_eq!(combo.len(), 2);
-        }
-    }
-
-    #[test]
-    fn combinations_one_from_five() {
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three))
-            .insert(Card::new(Diamonds, Four))
-            .insert(Card::new(Clubs, Five))
-            .insert(Card::new(Spades, Six));
-        let combos: Vec<CardSet> = set.combinations::<1>().collect();
-        assert_eq!(combos.len(), 5);
-    }
-
-    #[test]
     fn hands_from_three_cards() {
         let set = CardSet::empty()
             .insert(Card::new(Spades, Two))
@@ -692,38 +478,6 @@ mod tests {
             .insert(Card::new(Diamonds, Four));
         let all_hands: Vec<CardSet> = set.hands().collect();
         assert_eq!(all_hands.len(), 3 + 3 + 1);
-    }
-
-    #[test]
-    fn random_hand_from_deck() {
-        let deck = CardSet::new_deck();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-        let hand = deck.random_hand(&mut rng);
-        assert!(hand.is_some());
-        let hand = hand.unwrap();
-        assert!(hand.len() >= 1);
-        assert!(hand.len() <= 5);
-    }
-
-    #[test]
-    fn random_hand_from_small_set() {
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three));
-        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-        let hand = set.random_hand(&mut rng);
-        assert!(hand.is_some());
-        let hand = hand.unwrap();
-        assert!(hand.len() >= 1);
-        assert!(hand.len() <= 2);
-    }
-
-    #[test]
-    fn random_hand_from_empty() {
-        let set = CardSet::empty();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-        let hand = set.random_hand(&mut rng);
-        assert!(hand.is_none());
     }
 
     #[test]
@@ -764,43 +518,6 @@ mod tests {
         assert_eq!(select(deck.0, 25), Some(25));
         assert_eq!(select(deck.0, 51), Some(51));
         assert_eq!(select(deck.0, 52), None);
-    }
-
-    #[test]
-    fn combinations_k_equals_n() {
-        // When k == n, should yield exactly one combination (the full set)
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three));
-        let combos: Vec<CardSet> = set.combinations::<2>().collect();
-        assert_eq!(combos.len(), 1);
-        assert_eq!(combos[0], set);
-    }
-
-    #[test]
-    fn combinations_k_greater_than_n() {
-        // When k > n, should yield no combinations
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two));
-        let combos: Vec<CardSet> = set.combinations::<3>().collect();
-        assert_eq!(combos.len(), 0);
-    }
-
-    #[test]
-    fn combinations_k_zero() {
-        // When k == 0, should yield no combinations
-        let set = CardSet::empty()
-            .insert(Card::new(Spades, Two))
-            .insert(Card::new(Hearts, Three));
-        let combos: Vec<CardSet> = set.combinations::<0>().collect();
-        assert_eq!(combos.len(), 0);
-    }
-
-    #[test]
-    fn combinations_empty_set() {
-        let set = CardSet::empty();
-        let combos: Vec<CardSet> = set.combinations::<1>().collect();
-        assert_eq!(combos.len(), 0);
     }
 
     #[test]

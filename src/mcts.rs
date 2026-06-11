@@ -84,17 +84,6 @@ impl HopelessConfig {
         let d3 = 0.001308;
         t - (c0 + c1 * t + c2 * t * t) / (1.0 + d1 * t + d2 * t * t + d3 * t * t * t)
     }
-
-    /// Disabled hopeless pruning. Kept as part of the public API for tests
-    /// and downstream callers.
-    #[allow(dead_code)]
-    pub fn disabled() -> Self {
-        Self {
-            threshold: 0.0,
-            z_score: 0.0,
-            min_visits: u32::MAX,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -578,23 +567,12 @@ impl MonteCarloTreeSearch {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn set_hopeless_config(&mut self, config: HopelessConfig) {
-        self.hopeless_config = config;
-    }
-
     pub fn set_verbose(&mut self, verbose: bool) {
         self.verbose = verbose;
     }
 
     pub fn set_single_threaded(&mut self, single_threaded: bool) {
         self.single_threaded = single_threaded;
-    }
-
-    /// Set the virtual-loss amount applied on descent. Default is 1.
-    #[allow(dead_code)]
-    pub fn set_virtual_loss(&mut self, vloss: u32) {
-        self.virtual_loss = vloss;
     }
 
     pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize, seed: u64) -> BalatroMove {
@@ -605,12 +583,10 @@ impl MonteCarloTreeSearch {
         self.best_move_impl(state, SearchLimit::Time(max_duration), seed)
     }
 
-    #[allow(dead_code)]
     pub fn last_search_stats(&self) -> &SearchStats {
         &self.last_search_stats
     }
 
-    #[allow(dead_code)]
     pub fn estimated_value(&self, mv: &BalatroMove) -> Option<f64> {
         self.last_root_stats.get(mv).and_then(|(v, w)| {
             if *v == 0 {
@@ -619,11 +595,6 @@ impl MonteCarloTreeSearch {
                 Some(*w / *v as f64)
             }
         })
-    }
-
-    #[allow(dead_code)]
-    pub fn total_visits(&self) -> u32 {
-        self.last_root_stats.values().map(|(v, _)| *v).sum()
     }
 
     pub fn top_moves(&self, n: usize) -> Vec<(BalatroMove, f64, u32)> {
@@ -947,15 +918,6 @@ mod tests {
         assert!(c95.z_score > 1.8 && c95.z_score < 2.1);
         let c99 = HopelessConfig::new(0.01, 0.99, 10);
         assert!(c99.z_score > 2.3 && c99.z_score < 2.7);
-    }
-
-    #[test]
-    fn test_hopeless_config_disabled() {
-        let disabled = HopelessConfig::disabled();
-        assert_eq!(disabled.threshold, 0.0);
-        assert_eq!(disabled.min_visits, u32::MAX);
-        // 1000 visits / 0 wins should NOT be hopeless under disabled cfg.
-        assert!(!is_hopeless_atomic(1000, 0.0, disabled.threshold, disabled.z_score, disabled.min_visits));
     }
 
     #[test]

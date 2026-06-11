@@ -1,10 +1,10 @@
 # 065 — Strong-play-only refactor
 
-**Status: IN PROGRESS.** Branch `065-refactor` off master `f38b545`. Behavior-
-preserving cleanup: strip everything that isn't the strongest play, decompose the
-giant fns, de-changelog the comments, and unify the CLI surface. **No
-perf-structural work** — 064 established the per-sim floor is the rollout, which
-no layout change touches.
+**Status: DONE.** Branch `065-refactor` off master `f38b545`. Behavior-preserving
+cleanup: stripped everything that isn't the strongest play, decomposed the giant
+fns, de-changelogged the comments, and unified the CLI surface. **No perf-structural
+work** — 064 established the per-sim floor is the rollout, which no layout change
+touches. Net −3942 lines, byte-identical throughout.
 
 All deleted experiment code is preserved on branch **`archive/experiments-pre-065`**
 (= master `f38b545`); any file is recoverable with
@@ -35,16 +35,37 @@ removed.
 - Archive (not delete-only): all removed experiment code lives on
   `archive/experiments-pre-065`.
 
-## Phases
+## Phases (all byte-identical to the golden baseline)
 
-- **Phase 0** — freeze golden baseline + create `archive/experiments-pre-065`. ✅
-- **Phase 1** — delete experiment-specific binaries.
-- **Phase 2** — strip non-strong engine knobs (value/prior/uniform-root/CRN/widening
-  + greedy toggle); delete orphaned modules.
-- **Phase 3** — decompose `best_move_impl` / `simulate`; de-changelog comments.
-- **Phase 4** — unify the CLI surface (shared defaults, consistent flags + help).
-- **Phase 5** — document, final verify, merge.
+- **Phase 0** `068e8bc` — froze golden baseline; created `archive/experiments-pre-065`.
+- **Phase 1** `c6d0485` — deleted 9 experiment-specific binaries (dump-positions,
+  value-sweep, tau-profile, search-stats, teacher-oracle, policy-headroom,
+  policy-eval, prior-fidelity, record-policy). Kept balatro/assist/play-many/
+  bench-step/trace-games.
+- **Phase 2** `3c405c4` — stripped every non-strong engine knob: value leaf (055),
+  PUCT prior (056), uniform-root (056), CRN (059), progressive widening (063), and
+  hardcoded the greedy rollout (053). Deleted the 5 orphaned modules
+  (value_model/policy_model/cheap_model/features/policy_features) + apply_move_crn
+  / draw_multiple_crn. `simulate` went 14 args → 8, `new_node` 4 → 2.
+- **Phase 3** `9a89ddb` — collapsed the 4 near-identical worker loops in
+  `best_move_impl` into one `run_worker` closure (stop-predicate parameterized);
+  rewrote the stale value-net comments.
+- **Phase 4** `618a2c9` — unified the CLI: `mcts::DEFAULT_EXPLORATION_CONSTANT` as
+  the single source for the strong default; `--num-threads` consistent across bins;
+  help text on every flag.
 
 ## Results
 
-_(filled in per phase)_
+**Net −3942 lines** across 25 files (+185 / −4127). `mcts.rs` 1586 → 1016. The
+engine is now exactly the strongest play with no dead branches: UCB1 selection +
+discard-aware greedy rollout + hopeless pruning + the 028 instant-win check.
+
+**Verification.** Every phase passed `cargo test` and the byte-identity gate; the
+big-surgery phases (2, 3) and the final tree passed the **full** tier (t300/t800/
+t1200 × 20K+200K, N=150) with all six win counts matching the golden baseline
+exactly. No behavior change; no perf-structural work (per 064, the per-sim floor is
+the rollout, which no cleanup touches).
+
+**Recovery.** Every deleted file is on `archive/experiments-pre-065`:
+`git checkout archive/experiments-pre-065 -- <path>`. `data/` (2.5 GB experiment
+artifacts) is gitignored/untracked and was left in place.

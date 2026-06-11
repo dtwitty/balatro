@@ -10,9 +10,10 @@
 //!
 //!   target=1000 sims=5000 N=400 wins=287 rate=0.7175 ci95=[0.6731,0.7578]
 
+use balatro::cli::{ExecConfig, GameShape, SearchConfig};
 use balatro::game::{BalatroMove, BalatroState, Outcome};
 use balatro::low_level::CardSet;
-use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch, DEFAULT_EXPLORATION_CONSTANT};
+use balatro::mcts::MonteCarloTreeSearch;
 use clap::Parser;
 use rand::RngCore;
 use rayon::prelude::*;
@@ -31,20 +32,14 @@ struct Args {
     #[arg(long, help = "MCTS simulations per move")]
     num_simulations: usize,
 
-    #[arg(long, default_value_t = 8, help = "Initial number of cards in hand")]
-    initial_hand_size: u8,
+    #[command(flatten)]
+    shape: GameShape,
 
-    #[arg(long, default_value_t = 4, help = "Initial number of hands allowed")]
-    initial_hands: u8,
+    #[command(flatten)]
+    search: SearchConfig,
 
-    #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
-    initial_discards: u8,
-
-    #[arg(long, default_value_t = DEFAULT_EXPLORATION_CONSTANT, help = "MCTS exploration constant")]
-    exploration_constant: f64,
-
-    #[arg(long, help = "Number of threads to use (default: all available)")]
-    num_threads: Option<usize>,
+    #[command(flatten)]
+    exec: ExecConfig,
 
     /// When true, each MCTS call runs single-threaded and games run in
     /// parallel via rayon (deterministic per seed). When false, each MCTS
@@ -64,21 +59,21 @@ fn play_one_game(args: &Args, seed: u64) -> bool {
     let mut rng = WyRand::new(seed);
     let deck = CardSet::new_deck();
     let (hand, deck) = deck
-        .draw_multiple(args.initial_hand_size as usize, &mut rng)
+        .draw_multiple(args.shape.initial_hand_size as usize, &mut rng)
         .expect("deck has at least initial_hand_size cards");
 
     let mut state = BalatroState::new(
         args.target_score,
         0,
-        args.initial_discards,
-        args.initial_hands,
+        args.shape.initial_discards,
+        args.shape.initial_hands,
         hand,
         deck,
     );
 
     let mut mcts = MonteCarloTreeSearch::with_options(
-        args.exploration_constant,
-        HopelessConfig::default(),
+        args.search.exploration_constant,
+        args.search.hopeless_config(),
     );
     mcts.set_single_threaded(args.single_threaded_mcts);
 
@@ -112,12 +107,15 @@ fn wilson_95(wins: u64, n: u64) -> (f64, f64) {
 fn main() {
     let args = Args::parse();
 
-    if let Some(t) = args.num_threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(t)
-            .build_global()
-            .expect("rayon thread pool init");
+    if let Err(e) = args.search.validate() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
     }
+    if let Err(e) = args.shape.validate() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+    args.exec.install();
 
     // When MCTS is single-threaded, parallelize games across rayon. When
     // MCTS uses all cores per move, games must run sequentially to avoid

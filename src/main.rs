@@ -1,3 +1,4 @@
+use balatro::cli::{ExecConfig, GameShape, SearchConfig};
 use balatro::game::{self, BalatroState, Outcome};
 use balatro::low_level::CardSet;
 use balatro::mcts;
@@ -15,14 +16,8 @@ struct Args {
     #[arg(long, default_value_t = 1000, help = "Target score to win")]
     target_score: u16,
 
-    #[arg(long, default_value_t = 8, help = "Initial number of cards in hand")]
-    initial_hand_size: u8,
-
-    #[arg(long, default_value_t = 4, help = "Initial number of hands allowed")]
-    initial_hands: u8,
-
-    #[arg(long, default_value_t = 3, help = "Initial number of discards allowed")]
-    initial_discards: u8,
+    #[command(flatten)]
+    shape: GameShape,
 
     #[arg(long, conflicts_with = "max_thinking_time", help = "Number of MCTS simulations per move")]
     num_simulations: Option<usize>,
@@ -30,8 +25,8 @@ struct Args {
     #[arg(long, conflicts_with = "num_simulations", help = "Max thinking time in seconds per move")]
     max_thinking_time: Option<f64>,
 
-    #[arg(long, default_value_t = mcts::DEFAULT_EXPLORATION_CONSTANT, help = "MCTS exploration constant (must be > 0)")]
-    exploration_constant: f64,
+    #[command(flatten)]
+    search: SearchConfig,
 
     #[arg(long, help = "Random seed for reproducibility")]
     seed: Option<u64>,
@@ -42,17 +37,8 @@ struct Args {
     #[arg(long, help = "Show top N moves with win rates")]
     top_moves: Option<usize>,
 
-    #[arg(long, default_value_t = 0.01, help = "Hopeless pruning threshold (0 to disable)")]
-    hopeless_threshold: f64,
-
-    #[arg(long, default_value_t = 0.95, help = "Confidence level for hopeless pruning (0.90, 0.95, 0.99)")]
-    hopeless_confidence: f64,
-
-    #[arg(long, default_value_t = 10, help = "Minimum visits before considering a branch hopeless")]
-    hopeless_min_visits: u32,
-
-    #[arg(long, help = "Number of threads to use (default: all available)")]
-    num_threads: Option<usize>,
+    #[command(flatten)]
+    exec: ExecConfig,
 
     #[arg(long, default_value_t = false, help = "Use single-threaded search (for profiling)")]
     single_threaded: bool,
@@ -71,44 +57,26 @@ fn main() {
         eprintln!("Error: --target-score must be > 0");
         std::process::exit(1);
     }
-    if args.initial_hand_size == 0 || args.initial_hand_size > 52 {
-        eprintln!("Error: --initial-hand-size must be between 1 and 52");
+    if let Err(e) = args.shape.validate() {
+        eprintln!("Error: {e}");
         std::process::exit(1);
     }
-    if args.initial_hands == 0 {
-        eprintln!("Error: --initial-hands must be > 0");
-        std::process::exit(1);
-    }
-    if args.exploration_constant <= 0.0 {
-        eprintln!("Error: --exploration-constant must be > 0");
-        std::process::exit(1);
-    }
-    if args.hopeless_threshold < 0.0 || args.hopeless_threshold > 1.0 {
-        eprintln!("Error: --hopeless-threshold must be between 0 and 1");
-        std::process::exit(1);
-    }
-    if args.hopeless_confidence < 0.5 || args.hopeless_confidence >= 1.0 {
-        eprintln!("Error: --hopeless-confidence must be between 0.5 and 1.0 (exclusive)");
+    if let Err(e) = args.search.validate() {
+        eprintln!("Error: {e}");
         std::process::exit(1);
     }
 
-    // Configure thread pool if specified
-    if let Some(num_threads) = args.num_threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(num_threads)
-            .build_global()
-            .expect("Failed to configure thread pool");
-    }
+    args.exec.install();
 
     let seed = args.seed.unwrap_or_else(|| rand::rng().next_u64());
     let mut rng = WyRand::new(seed);
     
     println!("Configuration:");
     println!("  Target score: {}", args.target_score);
-    println!("  Initial hand size: {}", args.initial_hand_size);
-    println!("  Initial hands: {}", args.initial_hands);
-    println!("  Initial discards: {}", args.initial_discards);
-    println!("  Exploration constant: {}", args.exploration_constant);
+    println!("  Initial hand size: {}", args.shape.initial_hand_size);
+    println!("  Initial hands: {}", args.shape.initial_hands);
+    println!("  Initial discards: {}", args.shape.initial_discards);
+    println!("  Exploration constant: {}", args.search.exploration_constant);
     if let Some(sims) = args.num_simulations {
         println!("  MCTS simulations: {}", sims);
     }
@@ -116,11 +84,11 @@ fn main() {
         println!("  Max thinking time: {:.2}s", time);
     }
     println!("  Hopeless pruning: threshold={}, confidence={}, min_visits={}",
-        args.hopeless_threshold, args.hopeless_confidence, args.hopeless_min_visits);
+        args.search.hopeless_threshold, args.search.hopeless_confidence, args.search.hopeless_min_visits);
     println!("  Threads: {}", if args.single_threaded {
         "1 (single-threaded mode)".to_string()
     } else {
-        args.num_threads.map_or_else(
+        args.exec.num_threads.map_or_else(
             || format!("{} (auto)", rayon::current_num_threads()),
             |n| n.to_string()
         )
@@ -128,13 +96,13 @@ fn main() {
     println!("  Random seed: {}\n", seed);
 
     let deck = CardSet::new_deck();
-    let (hand, deck) = deck.draw_multiple(args.initial_hand_size as usize, &mut rng).unwrap();
+    let (hand, deck) = deck.draw_multiple(args.shape.initial_hand_size as usize, &mut rng).unwrap();
 
     let mut state = BalatroState::new(
         args.target_score,
         0,
-        args.initial_discards,
-        args.initial_hands,
+        args.shape.initial_discards,
+        args.shape.initial_hands,
         hand,
         deck,
     );
@@ -158,14 +126,9 @@ fn main() {
         }
 
         println!("Current hand: {}", state.hand.iter().join(", "));
-        let hopeless_config = mcts::HopelessConfig::new(
-            args.hopeless_threshold,
-            args.hopeless_confidence,
-            args.hopeless_min_visits,
-        );
         let mut mcts = mcts::MonteCarloTreeSearch::with_options(
-            args.exploration_constant,
-            hopeless_config,
+            args.search.exploration_constant,
+            args.search.hopeless_config(),
         );
         mcts.set_verbose(args.verbose);
         mcts.set_single_threaded(args.single_threaded);

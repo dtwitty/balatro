@@ -1,4 +1,5 @@
 pub mod card;
+pub mod cli;
 pub mod game;
 pub mod hand_lut;
 pub mod hand_types;

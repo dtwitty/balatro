@@ -15,10 +15,11 @@
 //! `"rec":"decision"`; per-game summaries carry `"rec":"game"`. Nothing here
 //! changes search behavior — it is pure instrumentation over the public API.
 
+use balatro::cli::{ExecConfig, GameShape, SearchConfig};
 use balatro::game::{score_hand, BalatroMove, BalatroState, Outcome};
 use balatro::hand_lut::min_winning_play_size;
 use balatro::low_level::CardSet;
-use balatro::mcts::{HopelessConfig, MonteCarloTreeSearch};
+use balatro::mcts::MonteCarloTreeSearch;
 use clap::Parser;
 use rand::RngCore;
 use wyrand::WyRand;
@@ -45,21 +46,15 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     oracle_sims: usize,
 
-    #[arg(long, default_value_t = 8)]
-    initial_hand_size: u8,
+    #[command(flatten)]
+    shape: GameShape,
 
-    #[arg(long, default_value_t = 4)]
-    initial_hands: u8,
+    #[command(flatten)]
+    search: SearchConfig,
 
-    #[arg(long, default_value_t = 3)]
-    initial_discards: u8,
-
-    #[arg(long, default_value_t = 0.5)]
-    exploration_constant: f64,
-
-    /// Override rayon thread count (applies to both production and oracle).
-    #[arg(long)]
-    threads: Option<usize>,
+    /// Thread pool (applies to both production and oracle search).
+    #[command(flatten)]
+    exec: ExecConfig,
 }
 
 fn move_kind(m: &BalatroMove) -> &'static str {
@@ -135,24 +130,27 @@ fn bopt(x: Option<bool>) -> String {
 fn main() {
     let args = Args::parse();
 
-    if let Some(t) = args.threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(t)
-            .build_global()
-            .expect("rayon thread pool init");
+    if let Err(e) = args.search.validate() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
     }
+    if let Err(e) = args.shape.validate() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+    args.exec.install();
 
     for seed in args.seed_start..(args.seed_start + args.num_seeds) {
         let mut rng = WyRand::new(seed);
         let deck = CardSet::new_deck();
         let (hand, deck) = deck
-            .draw_multiple(args.initial_hand_size as usize, &mut rng)
+            .draw_multiple(args.shape.initial_hand_size as usize, &mut rng)
             .expect("deck has at least initial_hand_size cards");
         let mut state = BalatroState::new(
             args.target_score,
             0,
-            args.initial_discards,
-            args.initial_hands,
+            args.shape.initial_discards,
+            args.shape.initial_hands,
             hand,
             deck,
         );
@@ -160,12 +158,12 @@ fn main() {
         // Production searcher reused across the game (matches play-many: one
         // MCTS instance per game). Oracle is separate.
         let mut prod = MonteCarloTreeSearch::with_options(
-            args.exploration_constant,
-            HopelessConfig::default(),
+            args.search.exploration_constant,
+            args.search.hopeless_config(),
         );
         let mut oracle = MonteCarloTreeSearch::with_options(
-            args.exploration_constant,
-            HopelessConfig::default(),
+            args.search.exploration_constant,
+            args.search.hopeless_config(),
         );
 
         let mut decisions: Vec<Decision> = Vec::new();

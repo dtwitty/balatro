@@ -11,7 +11,8 @@
 //! provably-losing children, and a size-gated instant-win check resolves a node
 //! whose hand already clears the target.
 
-use crate::card::Suit;
+use crate::card::{Rank, Suit};
+use crate::fmt;
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::low_level::CardSet;
 use crate::played_hand::HandType;
@@ -429,11 +430,15 @@ pub struct LineStats {
     /// House" are the same boat) and make a fragmenting type look rarer than a
     /// non-fragmenting one (a flush has only 4 suits).
     pub goal_by_type: [u64; 9],
-    /// Suit tally of winning lines whose goal was a plain `Flush` (indexed by
-    /// `Suit as usize`). Flushes are the one type where the specific *does*
-    /// teach something (which suit to chase), so we keep enough to annotate the
-    /// flush row — e.g. "flush 18% (♥)" — without the rank fragmentation.
+    /// Suit tally of winning lines whose goal was a flush (plain or straight),
+    /// indexed by `Suit as usize`. Lets the breakdown annotate which flush to
+    /// chase — "flush (♥)" — without rank fragmentation.
     pub flush_suits: [u64; 4],
+    /// Per-coarse-type tally of the goal's *defining rank* (`[type][rank]`, see
+    /// [`fmt::primary_rank`]). Lets the breakdown annotate the dominant specific
+    /// of each row — "four of a kind (7s)", "full house (Ks)" — parallel to the
+    /// flush suit, again without splitting the distribution by rank.
+    pub goal_ranks: [[u64; 13]; 9],
 }
 
 impl LineStats {
@@ -470,9 +475,10 @@ impl LineStats {
 
     /// Display labels for the goal distribution, coarse-type-grouped to match
     /// the intent headline, as a fraction of *winning* lines, most common
-    /// first. The flush row is annotated with its dominant suit ("flush (♥)"),
-    /// the one specific that teaches something; every other type is named
-    /// plainly. Ties broken by label for deterministic output.
+    /// first. Each row is annotated with its dominant specific — the flush suit
+    /// ("flush (♥)") or the defining rank ("four of a kind (7s)", "full house
+    /// (Ks)", "straight (to Q)") — the part that teaches what to chase, without
+    /// splitting the distribution by it. Ties broken by label for determinism.
     pub fn goals_display(&self) -> Vec<(String, f64)> {
         let denom = self.wins.max(1) as f64;
         let mut v: Vec<(String, f64)> = (0..9u8)
@@ -480,13 +486,9 @@ impl LineStats {
             .map(|i| {
                 let ht = HandType::from_u8(i);
                 let frac = self.goal_by_type[i as usize] as f64 / denom;
-                let label = if ht == HandType::Flush {
-                    match self.dominant_flush_suit() {
-                        Some(s) => format!("{} ({s})", type_name(ht)),
-                        None => type_name(ht).to_string(),
-                    }
-                } else {
-                    type_name(ht).to_string()
+                let label = match self.goal_specifier(ht) {
+                    Some(spec) => format!("{} ({spec})", fmt::hand_name(ht)),
+                    None => fmt::hand_name(ht).to_string(),
                 };
                 (label, frac)
             })
@@ -499,10 +501,30 @@ impl LineStats {
         v
     }
 
+    /// The parenthetical specific to annotate a goal row with: the dominant
+    /// flush suit, or the dominant defining rank rendered to taste per type.
+    fn goal_specifier(&self, ht: HandType) -> Option<String> {
+        match ht {
+            HandType::Flush | HandType::StraightFlush => self.dominant_flush_suit().map(|s| s.to_string()),
+            HandType::FourOfAKind | HandType::ThreeOfAKind | HandType::Pair | HandType::FullHouse => {
+                self.dominant_rank(ht).map(|r| format!("{r}s"))
+            }
+            HandType::Straight => self.dominant_rank(ht).map(|r| format!("to {r}")),
+            HandType::TwoPair | HandType::HighCard => None,
+        }
+    }
+
     /// The suit most winning flush-lines chased, for annotating the flush row.
     fn dominant_flush_suit(&self) -> Option<Suit> {
         let (i, &best) = self.flush_suits.iter().enumerate().max_by_key(|&(_, &c)| c)?;
         if best == 0 { None } else { Some(Suit::VARIANTS[i]) }
+    }
+
+    /// The most common defining rank among winning goals of type `ht`.
+    fn dominant_rank(&self, ht: HandType) -> Option<Rank> {
+        let hist = &self.goal_ranks[ht as usize];
+        let (i, &best) = hist.iter().enumerate().max_by_key(|&(_, &c)| c)?;
+        if best == 0 { None } else { Some(Rank::VARIANTS[i]) }
     }
 
     /// Classify the win-conditioned goal distribution into a committed plan, a
@@ -563,7 +585,7 @@ impl LineStats {
             return match mv {
                 BalatroMove::Play(h) => format!(
                     "Playing {} — no sampled line reaches the target from here.",
-                    type_phrase(HandType::classify_hand(*h))
+                    fmt::hand_phrase(HandType::classify_hand(*h))
                 ),
                 BalatroMove::Discard(_) => {
                     "No winning line found — every sampled line loses.".to_string()
@@ -578,7 +600,7 @@ impl LineStats {
                 if hands_left <= 1 {
                     // The final play ends the game; it's a commitment whatever
                     // the distribution says.
-                    return format!("Playing {} — last hand, going for the score.", type_phrase(played));
+                    return format!("Playing {} — last hand, going for the score.", fmt::hand_phrase(played));
                 }
                 // Only call it "fishing for X" when X is a genuinely dominant
                 // goal *stronger* than the hand being played; otherwise the move
@@ -586,33 +608,33 @@ impl LineStats {
                 // the hand the line wins with.
                 match shape {
                     GoalShape::Committed(t) if t > played => {
-                        format!("Playing {} now — fishing for {}.", type_phrase(played), type_phrase(t))
+                        format!("Playing {} now — fishing for {}.", fmt::hand_phrase(played), fmt::hand_phrase(t))
                     }
                     GoalShape::TwoWay(a, b) if a > played && b > played => {
                         format!(
                             "Playing {} now — fishing for {} or {}.",
-                            type_phrase(played),
-                            type_phrase(a),
-                            type_phrase(b)
+                            fmt::hand_phrase(played),
+                            fmt::hand_phrase(a),
+                            fmt::hand_phrase(b)
                         )
                     }
                     GoalShape::TwoWay(a, b) if a > played || b > played => {
                         let up = if a > played { a } else { b };
-                        format!("Playing {} now — fishing for {}.", type_phrase(played), type_phrase(up))
+                        format!("Playing {} now — fishing for {}.", fmt::hand_phrase(played), fmt::hand_phrase(up))
                     }
                     _ if self.upside_above(played) >= 0.25 => {
                         // Diffuse, or a committed/two-way goal no stronger than
                         // what's being played, but a meaningful share of wins
                         // still upgrade — banking now, no single target.
-                        format!("Playing {} now — banking points, fishing for a bigger hand.", type_phrase(played))
+                        format!("Playing {} now — banking points, fishing for a bigger hand.", fmt::hand_phrase(played))
                     }
-                    _ => format!("Committing to {}.", type_phrase(played)),
+                    _ => format!("Committing to {}.", fmt::hand_phrase(played)),
                 }
             }
             BalatroMove::Discard(_) => match shape {
-                GoalShape::Committed(t) => format!("Discarding to hunt {}.", type_phrase(t)),
+                GoalShape::Committed(t) => format!("Discarding to hunt {}.", fmt::hand_phrase(t)),
                 GoalShape::TwoWay(a, b) => {
-                    format!("Discarding to keep both {} and {} open.", type_phrase(a), type_phrase(b))
+                    format!("Discarding to keep both {} and {} open.", fmt::hand_phrase(a), fmt::hand_phrase(b))
                 }
                 GoalShape::Diffuse => {
                     "This hand points nowhere — discarding to churn for a better direction.".to_string()
@@ -649,39 +671,6 @@ impl LineStats {
             ),
             format!("hunting: {hunting}"),
         ]
-    }
-}
-
-/// Noun phrase for a hand type as it reads mid-sentence in the intent line
-/// ("a flush", "two pair", "trips") — articles baked in so callers interpolate
-/// directly.
-fn type_phrase(ht: HandType) -> &'static str {
-    match ht {
-        HandType::HighCard => "a high card",
-        HandType::Pair => "a pair",
-        HandType::TwoPair => "two pair",
-        HandType::ThreeOfAKind => "trips",
-        HandType::Straight => "a straight",
-        HandType::Flush => "a flush",
-        HandType::FullHouse => "a full house",
-        HandType::FourOfAKind => "quads",
-        HandType::StraightFlush => "a straight flush",
-    }
-}
-
-/// Bare name for a hand type, for the `hunting:` breakdown list where each row
-/// is "<name> <pct>%" (no article).
-fn type_name(ht: HandType) -> &'static str {
-    match ht {
-        HandType::HighCard => "high card",
-        HandType::Pair => "pair",
-        HandType::TwoPair => "two pair",
-        HandType::ThreeOfAKind => "trips",
-        HandType::Straight => "straight",
-        HandType::Flush => "flush",
-        HandType::FullHouse => "full house",
-        HandType::FourOfAKind => "quads",
-        HandType::StraightFlush => "straight flush",
     }
 }
 
@@ -804,14 +793,19 @@ fn collect_line_stats(
                 if let Some(h) = s.goal {
                     let ht = HandType::classify_hand(h);
                     stats.goal_by_type[ht as usize] += 1;
-                    // For flush goals, remember the suit so the breakdown can
-                    // annotate which flush to chase (the one specific that
-                    // teaches something); rank specifics are intentionally
-                    // dropped as fragmentation noise.
-                    if ht == HandType::Flush {
-                        if let Some(c) = ht.matching_cards(h).unwrap_or(h).iter().next() {
+                    // Remember the goal's dominant specific so the breakdown can
+                    // annotate what to chase — the suit for flushes, the defining
+                    // rank for everything else — without splitting the
+                    // distribution by it (that fragmentation was the bug coarse
+                    // grouping fixed).
+                    let scoring = ht.matching_cards(h).unwrap_or(h);
+                    if matches!(ht, HandType::Flush | HandType::StraightFlush) {
+                        if let Some(c) = scoring.iter().next() {
                             stats.flush_suits[c.suit() as usize] += 1;
                         }
+                    }
+                    if let Some(r) = fmt::primary_rank(ht, scoring) {
+                        stats.goal_ranks[ht as usize][r as usize] += 1;
                     }
                 }
             }
@@ -1074,13 +1068,13 @@ impl MonteCarloTreeSearch {
     fn best_move_impl(&mut self, state: &BalatroState, limit: SearchLimit, seed: u64) -> BalatroMove {
         if let Some(best_move) = state.try_enumerate_best_move() {
             if self.verbose {
-                eprintln!("[MCTS] Immediate win found, skipping search");
+                eprintln!("[MCTS] immediate win — skipping search");
             }
             return best_move;
         }
         if let Some(loss_move) = state.try_enumerate_definitive_loss() {
             if self.verbose {
-                eprintln!("[MCTS] Definitive loss at root, skipping search");
+                eprintln!("[MCTS] definitive loss at root — skipping search");
             }
             return loss_move;
         }
@@ -1213,18 +1207,21 @@ impl MonteCarloTreeSearch {
         if self.verbose {
             let s = &self.last_search_stats;
             eprintln!(
-                "[MCTS] Search complete: {} simulations in {:.2}s ({:.0} sims/sec)",
-                s.total_simulations,
+                "[MCTS] {} simulations in {:.2}s ({} sims/sec)",
+                fmt::commas(s.total_simulations),
                 s.elapsed.as_secs_f64(),
-                s.simulations_per_second()
+                fmt::commas(s.simulations_per_second().round() as u64),
             );
             eprintln!(
-                "[MCTS] Tree stats: {} nodes, {} transposition hits",
-                s.tree_nodes, s.tree_hits
+                "[MCTS] tree: {} nodes · {} transposition hits",
+                fmt::commas(s.tree_nodes as u64),
+                fmt::commas(s.tree_hits),
             );
             eprintln!(
-                "[MCTS] Pruning stats: {} hopeless branches skipped, {} instant wins, {} instant losses",
-                s.pruned_moves, s.instant_wins, s.instant_losses
+                "[MCTS] pruning: {} hopeless · {} instant wins · {} instant losses",
+                fmt::commas(s.pruned_moves),
+                fmt::commas(s.instant_wins),
+                fmt::commas(s.instant_losses),
             );
         }
 
@@ -1239,8 +1236,8 @@ impl MonteCarloTreeSearch {
             if let Some((v, w)) = self.last_root_stats.get(&best) {
                 let avg = if *v > 0 { *w / *v as f64 } else { 0.0 };
                 eprintln!(
-                    "[MCTS] Best move has {} visits, {:.2}% win rate",
-                    v,
+                    "[MCTS] best move: {} visits, {:.2}% win rate",
+                    fmt::commas(*v as u64),
                     avg * 100.0
                 );
             }

@@ -1,4 +1,5 @@
 use balatro::cli::{ExecConfig, GameShape, SearchConfig};
+use balatro::fmt;
 use balatro::game::{self, BalatroState, Outcome};
 use balatro::low_level::CardSet;
 use balatro::mcts;
@@ -8,6 +9,11 @@ use itertools::Itertools;
 use rand::RngCore;
 use std::time::Duration;
 use wyrand::WyRand;
+
+/// Space-joined card string, e.g. "2♠ 2♥ 6♥".
+fn cards_str(set: CardSet) -> String {
+    set.iter().map(|c| c.to_string()).join(" ")
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "balatro")]
@@ -81,7 +87,7 @@ fn main() {
     println!("  Initial discards: {}", args.shape.initial_discards);
     println!("  Exploration constant: {}", args.search.exploration_constant);
     if let Some(sims) = args.num_simulations {
-        println!("  MCTS simulations: {}", sims);
+        println!("  MCTS simulations: {}", fmt::commas(sims as u64));
     }
     if let Some(time) = args.max_thinking_time {
         println!("  Max thinking time: {:.2}s", time);
@@ -112,23 +118,27 @@ fn main() {
 
     loop {
         use Outcome::*;
+        println!("\n{}", "─".repeat(60));
         println!(
-            "\nTarget: {}, Score: {}, hands left: {}, discards left: {}",
-            state.target_score, state.score, state.hands_left, state.discards_left
+            "  Score {} / {}      Hands left: {}      Discards left: {}",
+            fmt::commas(state.score as u64),
+            fmt::commas(state.target_score as u64),
+            state.hands_left,
+            state.discards_left,
         );
         match state.outcome() {
             Win => {
-                println!("You win!");
+                println!("\n  ★ You win!  ({} / {})", fmt::commas(state.score as u64), fmt::commas(state.target_score as u64));
                 return;
             }
             Loss => {
-                println!("You lose!");
+                println!("\n  ✗ You lose.  ({} / {})", fmt::commas(state.score as u64), fmt::commas(state.target_score as u64));
                 break;
             }
             Undecided => {}
         }
 
-        println!("Current hand: {}", state.hand.iter().join(", "));
+        println!("  Hand:  {}", state.hand.iter().map(|c| c.to_string()).join("  "));
         let mut mcts = mcts::MonteCarloTreeSearch::with_options(
             args.search.exploration_constant,
             args.search.hopeless_config(),
@@ -178,23 +188,29 @@ fn main() {
                 }
                 for (i, mv) in winners.iter().enumerate() {
                     if let game::BalatroMove::Play(h) = mv {
-                        let ht = HandType::classify_hand(*h);
                         println!(
-                            "  {}. {:50} {:?} for {} pts (guaranteed win)",
+                            "  {:>2}. Play     {:<22}  {} for {} pts (guaranteed win)",
                             i + 1,
-                            format!("Play: {}", h.iter().join(", ")),
-                            ht,
-                            game::score_hand(*h),
+                            cards_str(*h),
+                            fmt::describe_hand(*h),
+                            fmt::commas(game::score_hand(*h) as u64),
                         );
                     }
                 }
             }
             for (i, (mv, win_rate, visits)) in top.iter().enumerate() {
-                let mv_str = match mv {
-                    game::BalatroMove::Play(hand) => format!("Play: {}", hand.iter().join(", ")),
-                    game::BalatroMove::Discard(hand) => format!("Discard: {}", hand.iter().join(", ")),
+                let (label, cards) = match mv {
+                    game::BalatroMove::Play(h) => ("Play", cards_str(*h)),
+                    game::BalatroMove::Discard(h) => ("Discard", cards_str(*h)),
                 };
-                println!("  {}. {:50} win_rate={:.1}% visits={}", i + 1, mv_str, win_rate * 100.0, visits);
+                println!(
+                    "  {:>2}. {:<8} {:<22}  win {:>5.1}%   visits {}",
+                    i + 1,
+                    label,
+                    cards,
+                    win_rate * 100.0,
+                    fmt::commas(*visits as u64),
+                );
                 if let Some(ls) = mcts.line_stats(mv) {
                     for l in ls.summary_lines(mv, state.hands_left) {
                         println!("      {l}");
@@ -207,9 +223,9 @@ fn main() {
         // Projected line for the move the AI actually chose.
         if args.top_moves.is_none() {
             if let Some(ls) = mcts.line_stats(&best_move) {
-                println!("Projected line for the chosen move:");
+                println!("  Projected line:");
                 for l in ls.summary_lines(&best_move, state.hands_left) {
-                    println!("  {l}");
+                    println!("    {l}");
                 }
             }
         }
@@ -218,7 +234,6 @@ fn main() {
 
         match &best_move {
             Play(hand) => {
-                println!("AI chooses to play hand: {}", hand.iter().join(", "));
                 let ht = HandType::classify_hand(*hand);
                 let hand_score = game::score_hand(*hand);
                 let base_chips = ht.base_chips();
@@ -230,14 +245,19 @@ fn main() {
                 let scoring = ht.matching_cards(*hand).unwrap_or(*hand);
                 let bonus: u32 = scoring.iter().map(|c| c.value()).sum();
                 println!(
-                    "This is a {:?} worth {} points: ({} + {}) * {} ",
-                    ht, hand_score, base_chips, bonus, mult
+                    "\n  ▶ Play {} — {} for {} points  ({} + {}) × {}",
+                    cards_str(*hand),
+                    fmt::describe_hand(*hand),
+                    fmt::commas(hand_score as u64),
+                    base_chips,
+                    bonus,
+                    mult,
                 );
                 state = state.apply_move(best_move, &mut rng);
             }
 
             Discard(hand) => {
-                println!("AI chooses to discard hand: {}", hand.iter().join(", "));
+                println!("\n  ▶ Discard {} ({} cards)", cards_str(*hand), hand.len());
                 state = state.apply_move(best_move, &mut rng);
             }
         }

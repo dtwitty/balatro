@@ -18,10 +18,10 @@
 
 use balatro::card::{Card, Rank, Suit};
 use balatro::cli::{ExecConfig, GameShape, SearchConfig};
+use balatro::fmt;
 use balatro::game::{self, BalatroMove, BalatroState, Outcome};
 use balatro::low_level::CardSet;
 use balatro::mcts;
-use balatro::played_hand::HandType;
 use clap::Parser;
 use itertools::Itertools;
 use std::io::{self, BufRead, Write};
@@ -215,23 +215,22 @@ fn display_top_moves(top: &[(BalatroMove, f64, u32)], lines: &[Vec<String>]) {
         // the (uninformative) 100%/0 columns.
         if *visits == 0 {
             if let BalatroMove::Play(h) = mv {
-                let ht = HandType::classify_hand(*h);
                 println!(
-                    "  {:>2}. {:50}  {:?} for {} pts (guaranteed win)",
+                    "  {:>2}. {:32}  {} for {} pts (guaranteed win)",
                     i + 1,
                     format_move(mv),
-                    ht,
-                    game::score_hand(*h),
+                    fmt::describe_hand(*h),
+                    fmt::commas(game::score_hand(*h) as u64),
                 );
                 continue;
             }
         }
         println!(
-            "  {:>2}. {:50}  win_rate={:5.1}%  visits={}",
+            "  {:>2}. {:32}  win {:>5.1}%   visits {}",
             i + 1,
             format_move(mv),
             rate * 100.0,
-            visits
+            fmt::commas(*visits as u64),
         );
         if let Some(summary) = lines.get(i) {
             for l in summary {
@@ -300,13 +299,16 @@ fn main() -> io::Result<()> {
             deck,
         );
 
-        println!("--------------------------------------------------------");
+        println!("{}", "─".repeat(56));
         println!(
-            "Score: {} / {}   Hands left: {}   Discards left: {}",
-            state.score, state.target_score, state.hands_left, state.discards_left
+            "  Score {} / {}      Hands left: {}      Discards left: {}",
+            fmt::commas(state.score as u64),
+            fmt::commas(state.target_score as u64),
+            state.hands_left,
+            state.discards_left,
         );
-        println!("Hand ({} cards): {}", hand.len(), format_cards(hand));
-        println!("Deck ({} cards unseen)", deck.len());
+        println!("  Hand ({} cards):  {}", hand.len(), format_cards(hand));
+        println!("  Deck:  {} cards unseen", deck.len());
 
         match state.outcome() {
             Outcome::Win => {
@@ -339,9 +341,9 @@ fn main() -> io::Result<()> {
         let stats = mcts.last_search_stats();
         if stats.total_simulations > 0 {
             println!(
-                "  {} simulations  ({:.0} sims/sec)",
-                stats.total_simulations,
-                stats.simulations_per_second(),
+                "  {} simulations  ({} sims/sec)",
+                fmt::commas(stats.total_simulations),
+                fmt::commas(stats.simulations_per_second().round() as u64),
             );
         } else {
             println!("  (instant win detected — search skipped)");
@@ -430,11 +432,10 @@ fn main() -> io::Result<()> {
         // Apply the move to score / counters / hand (deck handled by `revealed`).
         let played_cards = match played_move {
             BalatroMove::Play(h) => {
-                let ht = HandType::classify_hand(h);
                 let inc = game::score_hand(h);
                 score = score.saturating_add(inc);
                 hands_left = hands_left.saturating_sub(1);
-                println!("  You played {:?} for {} points.", ht, inc);
+                println!("  You played {} for {} points.", fmt::describe_hand(h), fmt::commas(inc as u64));
                 h
             }
             BalatroMove::Discard(h) => {

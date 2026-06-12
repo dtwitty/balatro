@@ -420,12 +420,14 @@ pub struct LineStats {
     pub total_discards: u64,
     /// Count of Play moves of each hand type, summed over all samples.
     pub plays_by_type: [u64; 9],
-    /// Count of *lines* whose strongest played hand was this type — the "goal"
-    /// the line was effectively hunting (one tally per sampled play-out).
+    /// Count of *winning* lines whose strongest played hand was this type — the
+    /// "goal" the move wins with (one tally per winning play-out). Conditioned
+    /// on wins: a losing line's best play is debris, not a target, so it is not
+    /// counted here. Sums to `wins`.
     pub goal_by_type: [u64; 9],
-    /// Count of lines by *specific* goal description — e.g. "Heart Flush",
-    /// "K-7 Full House" — the strongest hand each line played, characterized by
-    /// its suit/ranks. The teaching headline.
+    /// Count of winning lines by *specific* goal description — e.g. "Heart
+    /// Flush", "K-7 Full House" — the strongest hand each winning line played,
+    /// characterized by its suit/ranks. The teaching headline. Sums to `wins`.
     pub goal_labels: FxHashMap<String, u64>,
 }
 
@@ -449,10 +451,12 @@ impl LineStats {
         v
     }
 
-    /// Per-line "goal" hand (strongest hand the line played), as a fraction of
-    /// sampled lines — the cleanest "what is this move hunting?" signal.
+    /// Per-line "goal" hand (strongest hand a *winning* line played), as a
+    /// fraction of winning lines — "when this move wins, what does it win
+    /// with?". Conditioned on wins, so losing-line debris doesn't masquerade as
+    /// a target; the win *rate* is reported separately.
     pub fn goals_ranked(&self) -> Vec<(HandType, f64)> {
-        Self::ranked(&self.goal_by_type, self.samples.max(1) as f64)
+        Self::ranked(&self.goal_by_type, self.wins.max(1) as f64)
     }
     /// Each hand type as a fraction of all Play moves made down this line.
     pub fn plays_ranked(&self) -> Vec<(HandType, f64)> {
@@ -460,10 +464,10 @@ impl LineStats {
     }
 
     /// Specific goal descriptions ("Heart Flush", "K-7 Full House") as a
-    /// fraction of sampled lines, most common first. Ties broken by label for
+    /// fraction of *winning* lines, most common first. Ties broken by label for
     /// deterministic output.
     pub fn specific_goals_ranked(&self) -> Vec<(String, f64)> {
-        let denom = self.samples.max(1) as f64;
+        let denom = self.wins.max(1) as f64;
         let mut v: Vec<(String, f64)> = self
             .goal_labels
             .iter()
@@ -498,7 +502,22 @@ impl LineStats {
         const TWOWAY_MIN: f64 = 0.25;
         const TWOWAY_CLOSE: f64 = 0.60;
 
-        let g = self.goals_ranked(); // coarse, sorted desc, fraction of samples
+        // No sampled line wins → there is no goal distribution to read. Say so
+        // plainly rather than inventing a plan (the goal stats are conditioned
+        // on wins, so they're empty here).
+        if self.wins == 0 {
+            return match mv {
+                BalatroMove::Play(h) => format!(
+                    "Playing {} — no sampled line reaches the target from here.",
+                    type_phrase(HandType::classify_hand(*h))
+                ),
+                BalatroMove::Discard(_) => {
+                    "No winning line found — every sampled line loses.".to_string()
+                }
+            };
+        }
+
+        let g = self.goals_ranked(); // coarse, sorted desc, fraction of winning lines
         match mv {
             BalatroMove::Play(h) => {
                 let played = HandType::classify_hand(*h);
@@ -728,11 +747,18 @@ fn collect_line_stats(
                     stats.total_plays += s.plays[i];
                 }
             }
-            // The strongest hand the line played, both coarse (by type) and
-            // specific (by suit/ranks) — the latter is the teaching headline.
-            if let Some(h) = s.goal {
-                stats.goal_by_type[HandType::classify_hand(h) as usize] += 1;
-                *stats.goal_labels.entry(describe_goal(h)).or_insert(0) += 1;
+            // The strongest hand the line played — the move's "goal" — but only
+            // for lines that WON. A losing line's strongest play is debris (it
+            // churned, found nothing, and dumped a sub-target hand on its last
+            // play); counting it would label "2 High" as an aspiration. The
+            // teaching question is "when this move wins, what does it win with?"
+            // so the distribution is conditioned on wins; the win *rate* is
+            // tracked separately above.
+            if s.won {
+                if let Some(h) = s.goal {
+                    stats.goal_by_type[HandType::classify_hand(h) as usize] += 1;
+                    *stats.goal_labels.entry(describe_goal(h)).or_insert(0) += 1;
+                }
             }
         }
         out.insert(first, stats);
@@ -1402,33 +1428,43 @@ mod tests {
     fn test_intent_line_classifies_shape() {
         use Rank::*;
         use Suit::*;
-        // Helper: a LineStats with a given coarse-goal distribution.
-        let with_goals = |samples: usize, goals: &[(HandType, u64)]| {
-            let mut ls = LineStats { samples, ..Default::default() };
+        // Helper: a LineStats whose winning lines have the given coarse-goal
+        // distribution. Goals are conditioned on wins, so `wins` is the sum of
+        // the goal counts (every winning line contributes exactly one goal).
+        let with_goals = |goals: &[(HandType, u64)]| {
+            let mut ls = LineStats::default();
             for &(t, n) in goals {
                 ls.goal_by_type[t as usize] = n;
+                ls.wins += n as usize;
             }
+            ls.samples = ls.wins + 10; // some losing lines too; irrelevant to goals
             ls
         };
         let discard = BalatroMove::Discard(cs(&[(Spades, Two)]));
 
-        // One coarse goal carrying most lines → committed plan.
-        let committed = with_goals(100, &[(HandType::Flush, 80), (HandType::Straight, 10)]);
+        // One coarse goal carrying most winning lines → committed plan.
+        let committed = with_goals(&[(HandType::Flush, 80), (HandType::Straight, 10)]);
         assert_eq!(committed.intent_line(&discard, 3), "Discarding to hunt a flush.");
 
-        // Two co-dominant goals → keeping options open. Flush (idx 5) outranks
-        // Straight (idx 4) so it leads when counts are close.
-        let twoway = with_goals(100, &[(HandType::Flush, 40), (HandType::Straight, 35)]);
+        // Two co-dominant goals (each < 50% of wins, close to each other) →
+        // keeping options open. Flush (idx 5) outranks Straight (idx 4) so it
+        // leads when counts are close. The third bucket keeps both below the
+        // dominant threshold.
+        let twoway =
+            with_goals(&[(HandType::Flush, 38), (HandType::Straight, 36), (HandType::Pair, 26)]);
         assert_eq!(
             twoway.intent_line(&discard, 3),
             "Discarding to keep both a flush and a straight open."
         );
 
-        // Flat distribution → no direction, churning.
-        let fishing = with_goals(
-            100,
-            &[(HandType::Pair, 20), (HandType::TwoPair, 18), (HandType::Flush, 15), (HandType::Straight, 12)],
-        );
+        // Flat distribution (top goal < 25% of wins) → no direction, churning.
+        let fishing = with_goals(&[
+            (HandType::Pair, 24),
+            (HandType::TwoPair, 22),
+            (HandType::Flush, 20),
+            (HandType::Straight, 18),
+            (HandType::ThreeOfAKind, 16),
+        ]);
         assert_eq!(
             fishing.intent_line(&discard, 3),
             "This hand points nowhere — discarding to churn for a better direction."
@@ -1436,7 +1472,7 @@ mod tests {
 
         // Play a weak hand while the line's modal goal is stronger → stepping stone.
         let play_pair = BalatroMove::Play(cs(&[(Spades, King), (Hearts, King)]));
-        let stepping = with_goals(100, &[(HandType::FullHouse, 60)]);
+        let stepping = with_goals(&[(HandType::FullHouse, 60)]);
         assert_eq!(
             stepping.intent_line(&play_pair, 3),
             "Playing a pair now — fishing for a full house."
@@ -1451,8 +1487,16 @@ mod tests {
         // Playing the hand the line was built around → commitment.
         let play_flush =
             BalatroMove::Play(cs(&[(Hearts, Two), (Hearts, Five), (Hearts, Eight), (Hearts, Jack), (Hearts, King)]));
-        let commit = with_goals(100, &[(HandType::Flush, 70)]);
+        let commit = with_goals(&[(HandType::Flush, 70)]);
         assert_eq!(commit.intent_line(&play_flush, 3), "Committing to a flush.");
+
+        // No winning line sampled → no goal distribution to read; say so plainly
+        // rather than naming a phantom plan.
+        let hopeless = LineStats { samples: 100, wins: 0, ..Default::default() };
+        assert_eq!(
+            hopeless.intent_line(&discard, 3),
+            "No winning line found — every sampled line loses."
+        );
     }
 
     #[test]

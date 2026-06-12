@@ -11,8 +11,11 @@
 //! provably-losing children, and a size-gated instant-win check resolves a node
 //! whose hand already clears the target.
 
+use crate::card::{Rank, Suit};
 use crate::game::{BalatroMove, BalatroState, Outcome};
 use crate::low_level::CardSet;
+use crate::played_hand::HandType;
+use strum::VariantArray;
 use dashmap::DashMap;
 use ordered_float::OrderedFloat;
 use rand::RngCore;
@@ -397,6 +400,347 @@ fn is_hopeless_atomic(
 }
 
 // ---------------------------------------------------------------------------
+// Line projection — what the recommended move tends to play out as
+// ---------------------------------------------------------------------------
+
+/// Aggregate over many sampled play-outs of the search's own greedy policy,
+/// starting from a fixed first move. Built for the advisor/teaching surface
+/// (`assist`, `balatro`): it answers "if I make this move, what hands do I
+/// tend to end up playing, and how often does the line win?" rather than
+/// driving search. Distributions are over `HandType` (index = `HandType as u8`).
+#[derive(Clone, Default)]
+pub struct LineStats {
+    /// Number of play-outs sampled for this move.
+    pub samples: usize,
+    /// How many of those play-outs reached the target.
+    pub wins: usize,
+    /// Total Play moves made across all samples.
+    pub total_plays: u64,
+    /// Total Discard moves made across all samples.
+    pub total_discards: u64,
+    /// Count of Play moves of each hand type, summed over all samples.
+    pub plays_by_type: [u64; 9],
+    /// Count of *lines* whose strongest played hand was this type — the "goal"
+    /// the line was effectively hunting (one tally per sampled play-out).
+    pub goal_by_type: [u64; 9],
+    /// Count of lines by *specific* goal description — e.g. "Heart Flush",
+    /// "K-7 Full House" — the strongest hand each line played, characterized by
+    /// its suit/ranks. The teaching headline.
+    pub goal_labels: FxHashMap<String, u64>,
+}
+
+impl LineStats {
+    pub fn win_rate(&self) -> f64 {
+        if self.samples == 0 { 0.0 } else { self.wins as f64 / self.samples as f64 }
+    }
+    pub fn avg_plays(&self) -> f64 {
+        if self.samples == 0 { 0.0 } else { self.total_plays as f64 / self.samples as f64 }
+    }
+    pub fn avg_discards(&self) -> f64 {
+        if self.samples == 0 { 0.0 } else { self.total_discards as f64 / self.samples as f64 }
+    }
+
+    fn ranked(arr: &[u64; 9], denom: f64) -> Vec<(HandType, f64)> {
+        let mut v: Vec<(HandType, f64)> = (0..9u8)
+            .filter(|&i| arr[i as usize] > 0)
+            .map(|i| (HandType::from_u8(i), arr[i as usize] as f64 / denom))
+            .collect();
+        v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        v
+    }
+
+    /// Per-line "goal" hand (strongest hand the line played), as a fraction of
+    /// sampled lines — the cleanest "what is this move hunting?" signal.
+    pub fn goals_ranked(&self) -> Vec<(HandType, f64)> {
+        Self::ranked(&self.goal_by_type, self.samples.max(1) as f64)
+    }
+    /// Each hand type as a fraction of all Play moves made down this line.
+    pub fn plays_ranked(&self) -> Vec<(HandType, f64)> {
+        Self::ranked(&self.plays_by_type, self.total_plays.max(1) as f64)
+    }
+
+    /// Specific goal descriptions ("Heart Flush", "K-7 Full House") as a
+    /// fraction of sampled lines, most common first. Ties broken by label for
+    /// deterministic output.
+    pub fn specific_goals_ranked(&self) -> Vec<(String, f64)> {
+        let denom = self.samples.max(1) as f64;
+        let mut v: Vec<(String, f64)> = self
+            .goal_labels
+            .iter()
+            .map(|(k, &c)| (k.clone(), c as f64 / denom))
+            .collect();
+        v.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        v
+    }
+
+    /// One first-person sentence describing what this move is reaching for,
+    /// inferred from the *shape* of the goal distribution over sampled lines —
+    /// the teaching headline. A concentrated distribution reads as a committed
+    /// plan ("hunting a flush"); two co-dominant goals as deliberately keeping
+    /// options open; a flat distribution as an uncommitted fish with no
+    /// direction. For a Play, the move's own hand is contrasted against the
+    /// line's modal goal so a weak hand played en route to a stronger one reads
+    /// as a stepping stone rather than the target.
+    ///
+    /// `mv` is the move this `LineStats` was collected for; `hands_left` is the
+    /// root count, so the final play reads as a commitment, not a fish. Stays
+    /// at the coarse `HandType` level for clean prose — the suit/rank specifics
+    /// live in the `hunting:` detail line.
+    pub fn intent_line(&self, mv: &BalatroMove, hands_left: u8) -> String {
+        // One coarse goal carrying at least half the lines reads as committed.
+        const DOMINANT: f64 = 0.50;
+        // Two goals each this common, and close enough in weight, read as a
+        // deliberate fork ("keep both open") rather than one plan plus noise.
+        const TWOWAY_MIN: f64 = 0.25;
+        const TWOWAY_CLOSE: f64 = 0.60;
+
+        let g = self.goals_ranked(); // coarse, sorted desc, fraction of samples
+        match mv {
+            BalatroMove::Play(h) => {
+                let played = HandType::classify_hand(*h);
+                let modal = g.first().map(|&(t, _)| t);
+                if hands_left <= 1 {
+                    format!("Playing {} — last hand, going for the score.", type_phrase(played))
+                } else if let Some(goal) = modal.filter(|&goal| goal > played) {
+                    format!(
+                        "Playing {} now — fishing for {}.",
+                        type_phrase(played),
+                        type_phrase(goal)
+                    )
+                } else {
+                    format!("Committing to {}.", type_phrase(played))
+                }
+            }
+            BalatroMove::Discard(_) => match (g.first(), g.get(1)) {
+                (Some(&(t1, f1)), _) if f1 >= DOMINANT => {
+                    format!("Discarding to hunt {}.", type_phrase(t1))
+                }
+                (Some(&(t1, f1)), Some(&(t2, f2)))
+                    if f1 >= TWOWAY_MIN && f2 >= TWOWAY_MIN && f2 >= TWOWAY_CLOSE * f1 =>
+                {
+                    format!(
+                        "Discarding to keep both {} and {} open.",
+                        type_phrase(t1),
+                        type_phrase(t2)
+                    )
+                }
+                (Some(_), _) => {
+                    "This hand points nowhere — discarding to churn for a better direction.".to_string()
+                }
+                (None, _) => "Discarding — nothing playable in sight yet, fishing for a start.".to_string(),
+            },
+        }
+    }
+
+    /// Compact human-readable lines for the advisor to print under a move: the
+    /// narrated intent (headline), the line's win/length stats, and the
+    /// specific goal breakdown as a secondary detail.
+    pub fn summary_lines(&self, mv: &BalatroMove, hands_left: u8) -> Vec<String> {
+        let hunting = self
+            .specific_goals_ranked()
+            .iter()
+            .take(4)
+            .map(|(h, f)| format!("{h} {:.0}%", f * 100.0))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        vec![
+            self.intent_line(mv, hands_left),
+            format!(
+                "line: win {:.0}%   {:.1} plays / {:.1} discards   ({} samples)",
+                self.win_rate() * 100.0,
+                self.avg_plays(),
+                self.avg_discards(),
+                self.samples
+            ),
+            format!("hunting: {hunting}"),
+        ]
+    }
+}
+
+/// Noun phrase for a hand type as it reads mid-sentence in the intent line
+/// ("a flush", "two pair", "trips") — articles baked in so callers interpolate
+/// directly.
+fn type_phrase(ht: HandType) -> &'static str {
+    match ht {
+        HandType::HighCard => "a high card",
+        HandType::Pair => "a pair",
+        HandType::TwoPair => "two pair",
+        HandType::ThreeOfAKind => "trips",
+        HandType::Straight => "a straight",
+        HandType::Flush => "a flush",
+        HandType::FullHouse => "a full house",
+        HandType::FourOfAKind => "quads",
+        HandType::StraightFlush => "a straight flush",
+    }
+}
+
+/// Word name for a suit ("Heart", "Spade", …) for the advisor's specific goal
+/// labels — `Display` gives the symbol, but "Heart Flush" reads better than
+/// "♥ Flush" in a teaching line.
+fn suit_name(s: Suit) -> &'static str {
+    match s {
+        Suit::Spades => "Spade",
+        Suit::Clubs => "Club",
+        Suit::Hearts => "Heart",
+        Suit::Diamonds => "Diamond",
+    }
+}
+
+/// A specific, human-readable description of a played hand: the hand type plus
+/// the suit/ranks that define it. "Heart Flush", "K-7 Full House", "Pair of Ks",
+/// "Straight (to T)". Used to characterize the strongest hand a line plays so
+/// the advisor can say what the move is really hunting.
+fn describe_goal(played: CardSet) -> String {
+    let ht = HandType::classify_hand(played);
+    let scoring = ht.matching_cards(played).unwrap_or(played);
+    // Rank histogram over the scoring cards (Two=0 .. Ace=12).
+    let mut counts = [0u32; 13];
+    for c in scoring.iter() {
+        counts[c.rank() as usize] += 1;
+    }
+    // Highest rank appearing exactly `n` times, if any.
+    let top_rank = |n: u32| (0..13).rev().find(|&i| counts[i] == n).map(|i| Rank::VARIANTS[i]);
+    let high_rank = || scoring.iter().map(|c| c.rank()).max();
+    let suit = scoring.iter().next().map(|c| c.suit());
+    match ht {
+        HandType::Flush => format!("{} Flush", suit_name(suit.unwrap())),
+        HandType::StraightFlush => format!("{} Straight Flush", suit_name(suit.unwrap())),
+        HandType::FullHouse => match (top_rank(3), top_rank(2)) {
+            (Some(t), Some(p)) => format!("{t}-{p} Full House"),
+            _ => "Full House".to_string(),
+        },
+        HandType::FourOfAKind => top_rank(4).map_or("Four of a Kind".to_string(), |r| format!("Four {r}s")),
+        HandType::ThreeOfAKind => top_rank(3).map_or("Three of a Kind".to_string(), |r| format!("Trip {r}s")),
+        HandType::TwoPair => {
+            let pairs: Vec<Rank> = (0..13).rev().filter(|&i| counts[i] == 2).map(|i| Rank::VARIANTS[i]).collect();
+            if pairs.len() == 2 {
+                format!("{}-{} Two Pair", pairs[0], pairs[1])
+            } else {
+                "Two Pair".to_string()
+            }
+        }
+        HandType::Pair => top_rank(2).map_or("Pair".to_string(), |r| format!("Pair of {r}s")),
+        HandType::Straight => high_rank().map_or("Straight".to_string(), |r| format!("Straight (to {r})")),
+        HandType::HighCard => high_rank().map_or("High Card".to_string(), |r| format!("{r} High")),
+    }
+}
+
+/// One sampled play-out's tally: outcome, hand-type counts, discard count, and
+/// the strongest hand the line played (its "goal", `None` if it played none).
+struct LineSample {
+    won: bool,
+    plays: [u64; 9],
+    discards: u32,
+    goal: Option<CardSet>,
+}
+
+/// The move the search would actually make at this node: the most-visited
+/// child (the same argmax `best_move` uses), win rate breaking ties. Returns
+/// `None` if no child has been visited (a just-expanded leaf), so the caller
+/// can fall back to the greedy policy.
+#[inline]
+fn tree_policy_move(node: &Node) -> Option<BalatroMove> {
+    let mut best: Option<(BalatroMove, u32, f64)> = None;
+    for (m, s) in node.children.iter() {
+        let (v, w) = s.load();
+        if v == 0 {
+            continue;
+        }
+        let wr = w / v as f64;
+        let take = match best {
+            None => true,
+            Some((_, bv, bwr)) => v > bv || (v == bv && wr > bwr),
+        };
+        if take {
+            best = Some((*m, v, wr));
+        }
+    }
+    best.map(|(m, _, _)| m)
+}
+
+/// Sample one play-out: apply `first`, then follow the tree's greedy policy
+/// (most-visited child) at every state still in the tree, sampling draws with
+/// `rng`, until terminal. Where the line leaves the tree the search built, fall
+/// back to the discard-aware greedy policy — exactly the rollout MCTS itself
+/// uses — so the projection stays faithful past the tree's frontier.
+fn walk_line(tree: &SharedTree, root: &BalatroState, first: BalatroMove, rng: &mut WyRand) -> LineSample {
+    let mut plays = [0u64; 9];
+    let mut discards = 0u32;
+    // Strongest hand played so far: (type, score, cards), type-then-score order.
+    let mut goal: Option<(HandType, u16, CardSet)> = None;
+    let mut state = root.clone();
+    let mut mv = first;
+    loop {
+        match mv {
+            BalatroMove::Play(h) => {
+                let ht = HandType::classify_hand(h);
+                plays[ht as usize] += 1;
+                let sc = crate::game::score_hand(h);
+                let stronger = goal.map_or(true, |(gt, gs, _)| ht > gt || (ht == gt && sc > gs));
+                if stronger {
+                    goal = Some((ht, sc, h));
+                }
+            }
+            BalatroMove::Discard(_) => discards += 1,
+        }
+        state = state.apply_move(mv, rng);
+        let goal_cards = goal.map(|(_, _, h)| h);
+        match state.outcome() {
+            Outcome::Win => return LineSample { won: true, plays, discards, goal: goal_cards },
+            Outcome::Loss => return LineSample { won: false, plays, discards, goal: goal_cards },
+            Outcome::Undecided => {}
+        }
+        let node = tree.get(&state).map(|r| *r);
+        mv = node
+            .and_then(tree_policy_move)
+            .unwrap_or_else(|| discard_aware_greedy_move(&state));
+    }
+}
+
+/// For each candidate first move, sample `samples` play-outs and aggregate into
+/// a `LineStats`. Cheap relative to the search itself (samples × depth ≤ a few
+/// thousand `apply_move`s per move), and runs while the tree is still alive.
+fn collect_line_stats(
+    tree: &SharedTree,
+    root: &BalatroState,
+    candidates: &[BalatroMove],
+    samples: usize,
+    seed: u64,
+) -> FxHashMap<BalatroMove, LineStats> {
+    let mut out = FxHashMap::default();
+    let mut rng = WyRand::new(seed);
+    for &first in candidates {
+        let mut stats = LineStats::default();
+        for _ in 0..samples {
+            let s = walk_line(tree, root, first, &mut rng);
+            stats.samples += 1;
+            if s.won {
+                stats.wins += 1;
+            }
+            stats.total_discards += s.discards as u64;
+            for i in 0..9 {
+                if s.plays[i] > 0 {
+                    stats.plays_by_type[i] += s.plays[i];
+                    stats.total_plays += s.plays[i];
+                }
+            }
+            // The strongest hand the line played, both coarse (by type) and
+            // specific (by suit/ranks) — the latter is the teaching headline.
+            if let Some(h) = s.goal {
+                stats.goal_by_type[HandType::classify_hand(h) as usize] += 1;
+                *stats.goal_labels.entry(describe_goal(h)).or_insert(0) += 1;
+            }
+        }
+        out.insert(first, stats);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Search — one simulation's worth of tree descent
 // ---------------------------------------------------------------------------
 
@@ -558,6 +902,13 @@ pub struct MonteCarloTreeSearch {
     /// Root visit distribution from the last search, exposed via `top_moves`,
     /// `estimated_value`, and `total_visits`: per move, `(visits, win_count)`.
     last_root_stats: FxHashMap<BalatroMove, (u32, f64)>,
+    /// Line-projection config (advisor/teaching): sample this many play-outs of
+    /// the search's greedy policy per move, for the top `line_top` moves by
+    /// visits. `line_samples == 0` disables it (the default — pure search pays
+    /// nothing). Populated into `last_line_stats` at the end of a search.
+    line_samples: usize,
+    line_top: usize,
+    last_line_stats: FxHashMap<BalatroMove, LineStats>,
 }
 
 impl MonteCarloTreeSearch {
@@ -574,6 +925,9 @@ impl MonteCarloTreeSearch {
             single_threaded: false,
             last_search_stats: SearchStats::default(),
             last_root_stats: FxHashMap::default(),
+            line_samples: 0,
+            line_top: 0,
+            last_line_stats: FxHashMap::default(),
         }
     }
 
@@ -583,6 +937,20 @@ impl MonteCarloTreeSearch {
 
     pub fn set_single_threaded(&mut self, single_threaded: bool) {
         self.single_threaded = single_threaded;
+    }
+
+    /// Enable line projection: after the search, sample `samples` greedy
+    /// play-outs for each of the top `top_moves` root moves (by visits) and
+    /// expose the aggregates via `line_stats`. `samples == 0` disables it.
+    pub fn set_line_samples(&mut self, samples: usize, top_moves: usize) {
+        self.line_samples = samples;
+        self.line_top = top_moves;
+    }
+
+    /// Projected-line aggregates for `mv` from the last search, if line
+    /// projection was enabled and `mv` was among the projected top moves.
+    pub fn line_stats(&self, mv: &BalatroMove) -> Option<&LineStats> {
+        self.last_line_stats.get(mv)
     }
 
     pub fn best_move(&mut self, state: &BalatroState, num_simulations: usize, seed: u64) -> BalatroMove {
@@ -723,6 +1091,25 @@ impl MonteCarloTreeSearch {
                 let (v, w) = s.load();
                 self.last_root_stats.insert(*m, (v, w));
             }
+        }
+
+        // Line projection (advisor/teaching): while the tree is still alive,
+        // sample greedy play-outs for the top moves so callers can show what
+        // each recommended move tends to develop into. Off by default.
+        self.last_line_stats.clear();
+        if self.line_samples > 0 && self.line_top > 0 && !self.last_root_stats.is_empty() {
+            let mut cands: Vec<(BalatroMove, u32)> = self
+                .last_root_stats
+                .iter()
+                .filter(|(_, (v, _))| *v > 0)
+                .map(|(m, (v, _))| (*m, *v))
+                .collect();
+            cands.sort_by(|a, b| b.1.cmp(&a.1));
+            cands.truncate(self.line_top);
+            let moves: Vec<BalatroMove> = cands.into_iter().map(|(m, _)| m).collect();
+            // Deterministic given `seed`, independent of the worker streams.
+            let line_seed = seed ^ 0x9E37_79B9_7F4A_7C15;
+            self.last_line_stats = collect_line_stats(&tree, state, &moves, self.line_samples, line_seed);
         }
 
         let tree_nodes = tree.len();
@@ -959,6 +1346,126 @@ mod tests {
         let _ = mcts.best_move(&state, 1000, 42);
         let stats = mcts.last_search_stats();
         assert!(stats.total_simulations >= 1000);
+    }
+
+    #[test]
+    fn test_line_stats_collected_when_enabled() {
+        use Rank::*;
+        use Suit::*;
+        let hand = cs(&[
+            (Spades, Two),
+            (Hearts, Three),
+            (Clubs, Four),
+            (Diamonds, Five),
+            (Hearts, Six),
+            (Spades, Seven),
+        ]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        let state = BalatroState::new(300, 0, 3, 4, hand, deck);
+        let mut mcts = MonteCarloTreeSearch::new(0.5);
+        mcts.set_single_threaded(true);
+        mcts.set_line_samples(200, 3);
+        let best = mcts.best_move(&state, 1000, 42);
+        // The chosen move is among the top-by-visits, so it has a projection.
+        let ls = mcts.line_stats(&best).expect("best move should have line stats");
+        assert_eq!(ls.samples, 200);
+        assert!(ls.wins <= ls.samples);
+        // Every sampled line plays at least one hand, so totals are populated
+        // and a goal hand type was recorded for each line.
+        assert!(ls.total_plays >= ls.samples as u64);
+        // Every line that plays a hand records one goal (coarse and specific).
+        assert!(ls.goal_by_type.iter().sum::<u64>() <= ls.samples as u64);
+        assert_eq!(
+            ls.goal_labels.values().sum::<u64>(),
+            ls.goal_by_type.iter().sum::<u64>()
+        );
+        assert!(!ls.specific_goals_ranked().is_empty());
+        assert_eq!(ls.summary_lines(&best, state.hands_left).len(), 3);
+    }
+
+    #[test]
+    fn test_describe_goal_specifics() {
+        use Rank::*;
+        use Suit::*;
+        // Heart flush.
+        let flush = cs(&[(Hearts, Two), (Hearts, Five), (Hearts, Eight), (Hearts, Jack), (Hearts, King)]);
+        assert_eq!(describe_goal(flush), "Heart Flush");
+        // Kings full of sevens.
+        let fh = cs(&[(Spades, King), (Hearts, King), (Clubs, King), (Diamonds, Seven), (Hearts, Seven)]);
+        assert_eq!(describe_goal(fh), "K-7 Full House");
+        // Pair of queens (plus chaff that isn't part of the scoring hand).
+        let pair = cs(&[(Spades, Queen), (Hearts, Queen), (Clubs, Three)]);
+        assert_eq!(describe_goal(pair), "Pair of Qs");
+    }
+
+    #[test]
+    fn test_intent_line_classifies_shape() {
+        use Rank::*;
+        use Suit::*;
+        // Helper: a LineStats with a given coarse-goal distribution.
+        let with_goals = |samples: usize, goals: &[(HandType, u64)]| {
+            let mut ls = LineStats { samples, ..Default::default() };
+            for &(t, n) in goals {
+                ls.goal_by_type[t as usize] = n;
+            }
+            ls
+        };
+        let discard = BalatroMove::Discard(cs(&[(Spades, Two)]));
+
+        // One coarse goal carrying most lines → committed plan.
+        let committed = with_goals(100, &[(HandType::Flush, 80), (HandType::Straight, 10)]);
+        assert_eq!(committed.intent_line(&discard, 3), "Discarding to hunt a flush.");
+
+        // Two co-dominant goals → keeping options open. Flush (idx 5) outranks
+        // Straight (idx 4) so it leads when counts are close.
+        let twoway = with_goals(100, &[(HandType::Flush, 40), (HandType::Straight, 35)]);
+        assert_eq!(
+            twoway.intent_line(&discard, 3),
+            "Discarding to keep both a flush and a straight open."
+        );
+
+        // Flat distribution → no direction, churning.
+        let fishing = with_goals(
+            100,
+            &[(HandType::Pair, 20), (HandType::TwoPair, 18), (HandType::Flush, 15), (HandType::Straight, 12)],
+        );
+        assert_eq!(
+            fishing.intent_line(&discard, 3),
+            "This hand points nowhere — discarding to churn for a better direction."
+        );
+
+        // Play a weak hand while the line's modal goal is stronger → stepping stone.
+        let play_pair = BalatroMove::Play(cs(&[(Spades, King), (Hearts, King)]));
+        let stepping = with_goals(100, &[(HandType::FullHouse, 60)]);
+        assert_eq!(
+            stepping.intent_line(&play_pair, 3),
+            "Playing a pair now — fishing for a full house."
+        );
+
+        // The final hand reads as a commitment regardless of the distribution.
+        assert_eq!(
+            stepping.intent_line(&play_pair, 1),
+            "Playing a pair — last hand, going for the score."
+        );
+
+        // Playing the hand the line was built around → commitment.
+        let play_flush =
+            BalatroMove::Play(cs(&[(Hearts, Two), (Hearts, Five), (Hearts, Eight), (Hearts, Jack), (Hearts, King)]));
+        let commit = with_goals(100, &[(HandType::Flush, 70)]);
+        assert_eq!(commit.intent_line(&play_flush, 3), "Committing to a flush.");
+    }
+
+    #[test]
+    fn test_line_stats_empty_when_disabled() {
+        use Rank::*;
+        use Suit::*;
+        let hand = cs(&[(Spades, Two), (Hearts, Three), (Clubs, Four), (Diamonds, Five)]);
+        let deck = CardSet::new_deck().remove_all(hand);
+        let state = BalatroState::new(300, 0, 3, 4, hand, deck);
+        let mut mcts = MonteCarloTreeSearch::new(0.5);
+        mcts.set_single_threaded(true);
+        let best = mcts.best_move(&state, 500, 42);
+        assert!(mcts.line_stats(&best).is_none(), "disabled by default");
     }
 
     #[test]

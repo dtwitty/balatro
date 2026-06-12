@@ -43,6 +43,9 @@ struct Args {
     #[arg(long, default_value_t = 10, help = "Number of top moves to display")]
     top_n: usize,
 
+    #[arg(long, default_value_t = 1000, help = "Sampled play-outs per move to project the typical line (0 = off)")]
+    line_samples: usize,
+
     #[command(flatten)]
     search: SearchConfig,
 
@@ -204,7 +207,7 @@ fn parse_move_input(line: &str) -> Result<MoveInput, String> {
     }
 }
 
-fn display_top_moves(top: &[(BalatroMove, f64, u32)]) {
+fn display_top_moves(top: &[(BalatroMove, f64, u32)], lines: &[Vec<String>]) {
     println!("\nTop {} moves:", top.len());
     for (i, (mv, rate, visits)) in top.iter().enumerate() {
         // visits==0 means the search was skipped and these are exhaustively
@@ -230,6 +233,11 @@ fn display_top_moves(top: &[(BalatroMove, f64, u32)]) {
             rate * 100.0,
             visits
         );
+        if let Some(summary) = lines.get(i) {
+            for l in summary {
+                println!("      {l}");
+            }
+        }
     }
     println!();
 }
@@ -318,6 +326,9 @@ fn main() -> io::Result<()> {
         );
         mcts.set_verbose(args.verbose);
         mcts.set_single_threaded(args.single_threaded);
+        if args.line_samples > 0 {
+            mcts.set_line_samples(args.line_samples, args.top_n);
+        }
 
         println!("\nThinking for {:.1}s...", args.thinking_time);
         let chosen = mcts.best_move_timed(
@@ -361,7 +372,16 @@ fn main() -> io::Result<()> {
         } else {
             top_raw
         };
-        display_top_moves(&top);
+        // Project each displayed move's typical line from the search tree.
+        let line_summaries: Vec<Vec<String>> = top
+            .iter()
+            .map(|(mv, _, _)| {
+                mcts.line_stats(mv)
+                    .map(|ls| ls.summary_lines(mv, state.hands_left))
+                    .unwrap_or_default()
+            })
+            .collect();
+        display_top_moves(&top, &line_summaries);
 
         // Prompt for the move the human actually played.
         let played_move = loop {
@@ -372,7 +392,7 @@ fn main() -> io::Result<()> {
             };
             match parse_move_input(&line) {
                 Ok(MoveInput::ReDisplay) => {
-                    display_top_moves(&top);
+                    display_top_moves(&top, &line_summaries);
                     continue;
                 }
                 Ok(MoveInput::Quit) => return Ok(()),

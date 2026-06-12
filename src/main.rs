@@ -37,6 +37,9 @@ struct Args {
     #[arg(long, help = "Show top N moves with win rates")]
     top_moves: Option<usize>,
 
+    #[arg(long, default_value_t = 1000, help = "Sampled play-outs per move to project the typical line (0 = off)")]
+    line_samples: usize,
+
     #[command(flatten)]
     exec: ExecConfig,
 
@@ -132,6 +135,12 @@ fn main() {
         );
         mcts.set_verbose(args.verbose);
         mcts.set_single_threaded(args.single_threaded);
+        // Project lines for the moves we'll display (top-N if requested, else
+        // just the chosen move).
+        let line_top = args.top_moves.unwrap_or(1).max(1);
+        if args.line_samples > 0 {
+            mcts.set_line_samples(args.line_samples, line_top);
+        }
         // Draw a per-turn seed from the CLI-seeded RNG so MCTS is fully
         // reproducible whenever --seed is set. Each turn consumes one u64
         // from `rng`, alongside the u64s consumed by deck draws in
@@ -154,8 +163,23 @@ fn main() {
                     game::BalatroMove::Discard(hand) => format!("Discard: {}", hand.iter().join(", ")),
                 };
                 println!("  {}. {:50} win_rate={:.1}% visits={}", i + 1, mv_str, win_rate * 100.0, visits);
+                if let Some(ls) = mcts.line_stats(mv) {
+                    for l in ls.summary_lines(mv, state.hands_left) {
+                        println!("      {l}");
+                    }
+                }
             }
             println!();
+        }
+
+        // Projected line for the move the AI actually chose.
+        if args.top_moves.is_none() {
+            if let Some(ls) = mcts.line_stats(&best_move) {
+                println!("Projected line for the chosen move:");
+                for l in ls.summary_lines(&best_move, state.hands_left) {
+                    println!("  {l}");
+                }
+            }
         }
 
         use game::BalatroMove::*;

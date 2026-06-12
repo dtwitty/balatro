@@ -42,6 +42,25 @@ impl HandType {
         }
     }
 
+    /// Human-friendly name for display (advisor/teaching output). `Debug`
+    /// gives `FullHouse`/`ThreeOfAKind`; this spaces them for readers.
+    /// `#[allow(dead_code)]` because build.rs includes this file but never
+    /// calls it (same reason as `from_u8`).
+    #[allow(dead_code)]
+    pub fn label(&self) -> &'static str {
+        match self {
+            HandType::HighCard => "High Card",
+            HandType::Pair => "Pair",
+            HandType::TwoPair => "Two Pair",
+            HandType::ThreeOfAKind => "Three of a Kind",
+            HandType::Straight => "Straight",
+            HandType::Flush => "Flush",
+            HandType::FullHouse => "Full House",
+            HandType::FourOfAKind => "Four of a Kind",
+            HandType::StraightFlush => "Straight Flush",
+        }
+    }
+
     pub fn base_chips(&self) -> u32 {
         match self {
             HandType::HighCard => 5,

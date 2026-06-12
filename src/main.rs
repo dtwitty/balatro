@@ -120,7 +120,7 @@ fn main() {
         use Outcome::*;
         println!("\n{}", "─".repeat(60));
         println!(
-            "  Score {} / {}      Hands left: {}      Discards left: {}",
+            "  Score {}  (target {})      Hands left: {}      Discards left: {}",
             fmt::commas(state.score as u64),
             fmt::commas(state.target_score as u64),
             state.hands_left,
@@ -128,11 +128,19 @@ fn main() {
         );
         match state.outcome() {
             Win => {
-                println!("\n  ★ You win!  ({} / {})", fmt::commas(state.score as u64), fmt::commas(state.target_score as u64));
+                println!(
+                    "\n  ★ You win!   Final score {}  (target {})",
+                    fmt::commas(state.score as u64),
+                    fmt::commas(state.target_score as u64),
+                );
                 return;
             }
             Loss => {
-                println!("\n  ✗ You lose.  ({} / {})", fmt::commas(state.score as u64), fmt::commas(state.target_score as u64));
+                println!(
+                    "\n  ✗ You lose.   Final score {}  (target {})",
+                    fmt::commas(state.score as u64),
+                    fmt::commas(state.target_score as u64),
+                );
                 break;
             }
             Undecided => {}

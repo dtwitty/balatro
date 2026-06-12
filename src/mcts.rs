@@ -505,12 +505,17 @@ impl LineStats {
     /// flush suit, or the dominant defining rank rendered to taste per type.
     fn goal_specifier(&self, ht: HandType) -> Option<String> {
         match ht {
+            // Single-identity types: one rank or one suit names the whole hand.
             HandType::Flush | HandType::StraightFlush => self.dominant_flush_suit().map(|s| s.to_string()),
-            HandType::FourOfAKind | HandType::ThreeOfAKind | HandType::Pair | HandType::FullHouse => {
+            HandType::FourOfAKind | HandType::ThreeOfAKind | HandType::Pair => {
                 self.dominant_rank(ht).map(|r| format!("{r}s"))
             }
             HandType::Straight => self.dominant_rank(ht).map(|r| format!("to {r}")),
-            HandType::TwoPair | HandType::HighCard => None,
+            // Two-rank hands: a single dominant rank can't name them honestly
+            // (a full house is "tens full of nines", not "tens"), and the second
+            // rank varies across the aggregated winning lines, so leave them
+            // plain rather than print a misleading tag.
+            HandType::FullHouse | HandType::TwoPair | HandType::HighCard => None,
         }
     }
 
@@ -663,7 +668,7 @@ impl LineStats {
         vec![
             self.intent_line(mv, hands_left),
             format!(
-                "line: win {:.0}%   {:.1} plays / {:.1} discards   ({} samples)",
+                "line: win {:.0}%   {:.1} plays · {:.1} discards   ({} samples)",
                 self.win_rate() * 100.0,
                 self.avg_plays(),
                 self.avg_discards(),

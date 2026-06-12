@@ -265,7 +265,7 @@ fn main() -> io::Result<()> {
     println!("  Thinking time: {:.1}s  |  Top-N: {}  |  c={}",
         args.thinking_time, args.top_n, args.search.exploration_constant);
     println!("  Card shorthand: rank+suit, e.g. 'AH KS TC 9D 5S'");
-    println!("  Move shorthand: '<n>' picks from the list, or 'P <cards>' / 'D <cards>'");
+    println!("  Move shorthand: '<n>' picks from the list, or 'P <cards>' or 'D <cards>'");
     println!("  Type 'show' to redisplay top moves, 'quit' to exit.\n");
 
     let starting_hand = match prompt_card_set(
@@ -301,7 +301,7 @@ fn main() -> io::Result<()> {
 
         println!("{}", "─".repeat(56));
         println!(
-            "  Score {} / {}      Hands left: {}      Discards left: {}",
+            "  Score {}  (target {})      Hands left: {}      Discards left: {}",
             fmt::commas(state.score as u64),
             fmt::commas(state.target_score as u64),
             state.hands_left,

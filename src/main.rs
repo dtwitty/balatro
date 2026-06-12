@@ -157,7 +157,39 @@ fn main() {
         // Display top moves if requested
         if let Some(n) = args.top_moves {
             println!("\nTop {} moves:", n);
-            for (i, (mv, win_rate, visits)) in mcts.top_moves(n).iter().enumerate() {
+            let top = mcts.top_moves(n);
+            if top.is_empty() {
+                // Search was skipped because a single play already wins (028
+                // instant-win / definitive-loss path), so there are no visit
+                // stats. Enumerate the guaranteed-winning plays by score so the
+                // decisive last move isn't shown as an empty list.
+                let needed = state.target_score.saturating_sub(state.score);
+                let mut winners: Vec<game::BalatroMove> = state
+                    .legal_moves()
+                    .filter(|mv| matches!(mv, game::BalatroMove::Play(h) if game::score_hand(*h) >= needed))
+                    .collect();
+                winners.sort_by_key(|mv| match mv {
+                    game::BalatroMove::Play(h) => std::cmp::Reverse(game::score_hand(*h)),
+                    _ => std::cmp::Reverse(0),
+                });
+                winners.truncate(n);
+                if winners.is_empty() {
+                    println!("  (no winning move — this hand is a definitive loss)");
+                }
+                for (i, mv) in winners.iter().enumerate() {
+                    if let game::BalatroMove::Play(h) = mv {
+                        let ht = HandType::classify_hand(*h);
+                        println!(
+                            "  {}. {:50} {:?} for {} pts (guaranteed win)",
+                            i + 1,
+                            format!("Play: {}", h.iter().join(", ")),
+                            ht,
+                            game::score_hand(*h),
+                        );
+                    }
+                }
+            }
+            for (i, (mv, win_rate, visits)) in top.iter().enumerate() {
                 let mv_str = match mv {
                     game::BalatroMove::Play(hand) => format!("Play: {}", hand.iter().join(", ")),
                     game::BalatroMove::Discard(hand) => format!("Discard: {}", hand.iter().join(", ")),
